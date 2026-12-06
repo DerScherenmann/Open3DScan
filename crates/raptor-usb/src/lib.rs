@@ -7,6 +7,7 @@
 pub mod discovery;
 pub mod hid;
 pub mod orbbec_xu;
+pub mod rle;
 pub mod v4l2;
 pub mod xu;
 

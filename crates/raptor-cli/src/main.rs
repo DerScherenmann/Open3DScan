@@ -8,28 +8,34 @@ use std::time::Duration;
 
 use raptor_cal::orbbec_flash;
 use raptor_cal::triangulate::{extract_vertical_stripes_gray_gravity, triangulate_laser_pixel};
-use raptor_io::mesh_export::write_ply_points;
+use raptor_io::mesh_export::{write_dxf_cross_section, write_obj_mesh, write_ply_points, write_stl_binary};
+use raptor_io::raw_recording::{RawRecord, RawWriter, StreamKind};
+use raptor_slam::{Pose3, TsdfVolume, metrology};
 use raptor_usb::discovery::{self, CameraRole, RaptorDevice};
 use raptor_usb::hid::HidImu;
 use raptor_usb::orbbec_xu::{
     self, OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_EMITTER_ENABLE, PROP_LASER_ENABLE,
     PROP_LASER_EXPOSURE, PROP_LASER_POWER, PROP_LASER_STREAM_SYNC, PROP_LASER_STROBE,
     PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE, PROP_RAW_IMU_CFG, PROP_VERSION_INFO,
-    PROP_WORK_MODE,
+    PROP_WORK_MODE, WorkMode,
 };
+use raptor_usb::rle;
 use raptor_usb::v4l2::{FOURCC_GREY, FOURCC_MJPG, V4l2Camera, fourcc_to_string};
 use raptor_usb::xu::XuHandle;
 
 fn print_usage() {
     eprintln!(
-        "raptor-cli — Creality CR-Scan Raptor Linux hardware tool\n\
+        "raptor-cli — Creality CR-Scan Raptor Linux hardware & headless pipeline tool\n\
          \n\
          Usage:\n\
          \x20 raptor-cli survey\n\
          \x20 raptor-cli info                  # Firmware version, active work mode, emitter state\n\
+         \x20 raptor-cli mode laser|nir|binned # Switch Raptor firmware work mode\n\
          \x20 raptor-cli dump-cal [OUT_DIR]    # Dump factory calibration & flash blocks (read-only)\n\
          \x20 raptor-cli parse-cal [CAL_DIR]   # Parse dumped flash_0x200000.bin into intrinsics & 7 laser planes\n\
-         \x20 raptor-cli scan-frame [OUT.ply]  # Capture 1 blue-laser frame, triangulate 3D points -> PLY\n\
+         \x20 raptor-cli scan-frame [OUT.ply]  # Capture 1 blue-laser RLE frame, unpack & triangulate -> PLY\n\
+         \x20 raptor-cli record <OUT.raptor-raw> [--frames N] # Record raw IR1 frames for offline replay\n\
+         \x20 raptor-cli demo-pipeline [DIR]   # Offline end-to-end TSDF -> C++20 mesh/smooth -> PLY/STL/OBJ/DXF\n\
          \x20 raptor-cli laser on|off          # Toggle blue laser emitter safely\n\
          \x20 raptor-cli xu-probe [--cam ir1|ir2|rgb] [--read-cur]\n\
          \x20 raptor-cli hid-info [--packets N]\n\
@@ -522,42 +528,32 @@ fn cmd_scan_frame(args: &[String]) -> Result<(), String> {
         .or_else(|| frames.last())
         .ok_or("No frame captured")?;
 
-    let out_img = if fmt.pixelformat == FOURCC_MJPG {
-        out_ply.with_extension("jpg")
+    // Unpack Orbbec RLE if MJPG descriptor was used
+    let gray_data: Vec<u8> = if fmt.pixelformat == FOURCC_MJPG {
+        rle::extract_gray8_from_rle(&frame.data, fmt.width as usize, fmt.height as usize)
+            .map_err(|e| format!("Orbbec RLE decode failed: {e}"))?
     } else {
-        out_pgm.clone()
+        frame.data.clone()
     };
+
     {
-        let mut f = File::create(&out_img)
-            .map_err(|e| format!("Failed to create {}: {e}", out_img.display()))?;
-        if fmt.pixelformat == FOURCC_GREY {
-            write!(f, "P5\n{} {}\n255\n", fmt.width, fmt.height)
-                .map_err(|e| format!("PGM header write failed: {e}"))?;
-        }
-        f.write_all(&frame.data)
-            .map_err(|e| format!("Image data write failed: {e}"))?;
-    }
-    println!(
-        "Saved {}x{} {} ({} B, head={:02x?}) -> {}",
-        fmt.width,
-        fmt.height,
-        fourcc_to_string(fmt.pixelformat),
-        frame.data.len(),
-        &frame.data[..frame.data.len().min(4)],
-        out_img.display()
-    );
-    if fmt.pixelformat == FOURCC_MJPG {
-        return Ok(());
+        let mut f = File::create(&out_pgm)
+            .map_err(|e| format!("Failed to create {}: {e}", out_pgm.display()))?;
+        write!(f, "P5\n{} {}\n255\n", fmt.width, fmt.height)
+            .map_err(|e| format!("PGM header write failed: {e}"))?;
+        f.write_all(&gray_data)
+            .map_err(|e| format!("PGM data write failed: {e}"))?;
     }
 
-    let max_val = frame.data.iter().copied().max().unwrap_or(0);
+    let max_val = gray_data.iter().copied().max().unwrap_or(0);
     let mean_val =
-        frame.data.iter().map(|&b| b as f64).sum::<f64>() / frame.data.len().max(1) as f64;
+        gray_data.iter().map(|&b| b as f64).sum::<f64>() / gray_data.len().max(1) as f64;
     println!(
-        "Captured {}x{} GREY ({} B) max={} mean={:.1} -> {}",
+        "Unpacked {}x{} ({} B -> {} B gray8) max={} mean={:.1} -> {}",
         fmt.width,
         fmt.height,
         frame.data.len(),
+        gray_data.len(),
         max_val,
         mean_val,
         out_pgm.display()
@@ -565,7 +561,7 @@ fn cmd_scan_frame(args: &[String]) -> Result<(), String> {
 
     // Adaptive threshold above background
     let thresh = ((mean_val + 45.0).clamp(50.0, 180.0)) as u8;
-    let rows = extract_vertical_stripes_gray_gravity(&frame.data, fmt.width, fmt.height, thresh, 2);
+    let rows = extract_vertical_stripes_gray_gravity(&gray_data, fmt.width, fmt.height, thresh, 2);
 
     let mut rows_with_7 = 0usize;
     let mut rows_with_any = 0usize;
@@ -624,14 +620,161 @@ fn cmd_scan_frame(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_mode(args: &[String]) -> Result<(), String> {
+    let mode_str = args
+        .first()
+        .map(String::as_str)
+        .ok_or("Usage: raptor-cli mode laser|nir|binned")?;
+    let mode = match mode_str {
+        "laser" => WorkMode::LaserLines,
+        "nir" => WorkMode::ChipScaleSpeckle,
+        "binned" => WorkMode::SensorBinnedSpeckle,
+        _ => return Err(format!("Unknown mode '{mode_str}' (expected laser, nir, binned)")),
+    };
+    let dev = require_device()?;
+    let cam = dev
+        .camera(CameraRole::Ir1)
+        .ok_or("IR1 camera (/dev/video0) not found")?;
+    let xu = XuHandle::open(&cam.dev_path)
+        .map_err(|e| format!("Failed to open {}: {e}", cam.dev_path.display()))?;
+    let client = OrbbecXuClient::new(&xu);
+    client
+        .set_work_mode(mode)
+        .map_err(|e| format!("set_work_mode failed: {e}"))?;
+    println!("Switched work mode to: {}", mode.as_str());
+    Ok(())
+}
+
+fn cmd_record(args: &[String]) -> Result<(), String> {
+    let out_path = PathBuf::from(
+        args.first()
+            .map(String::as_str)
+            .ok_or("Usage: raptor-cli record <OUT.raptor-raw> [--frames N]")?,
+    );
+    let mut frames_n: usize = 30;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--frames" {
+            i += 1;
+            frames_n = args
+                .get(i)
+                .ok_or("--frames requires a number")?
+                .parse()
+                .map_err(|_| "invalid frame count")?;
+        }
+        i += 1;
+    }
+
+    let dev = require_device()?;
+    let cam = dev
+        .camera(CameraRole::Ir1)
+        .ok_or("IR1 camera (/dev/video0) not found")?;
+    let v4l = V4l2Camera::open(&cam.dev_path)
+        .map_err(|e| format!("Failed to open {}: {e}", cam.dev_path.display()))?;
+    let captured = v4l
+        .capture_frames(frames_n)
+        .map_err(|e| format!("Capture failed: {e}"))?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut writer = RawWriter::create(file).map_err(|e| e.to_string())?;
+    for f in &captured {
+        writer
+            .write_record(&RawRecord {
+                kind: StreamKind::Ir1,
+                width: f.format.width as u16,
+                height: f.format.height as u16,
+                fourcc: f.format.pixelformat,
+                sequence: f.sequence,
+                timestamp_us: f.timestamp_us,
+                payload: f.data.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    println!("Recorded {} IR1 frames -> {}", captured.len(), out_path.display());
+    Ok(())
+}
+
+fn cmd_demo_pipeline(args: &[String]) -> Result<(), String> {
+    let out_dir = PathBuf::from(args.first().map(String::as_str).unwrap_or("captures/demo_out"));
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    // Synthesize a scanned hemisphere, fuse into TSDF, extract Surface Nets mesh,
+    // fill holes & Taubin smooth in C++20, slice equator DXF, and export PLY/STL/OBJ/DXF.
+    let mut pts = Vec::new();
+    let mut nrms = Vec::new();
+    let r = 30.0f64;
+    for i in 0..40 {
+        let theta = (i as f64 / 40.0) * std::f64::consts::TAU;
+        for j in 1..20 {
+            let phi = (j as f64 / 20.0) * std::f64::consts::FRAC_PI_2;
+            let nx = phi.sin() * theta.cos();
+            let ny = phi.cos();
+            let nz = phi.sin() * theta.sin();
+            pts.push([nx * r, ny * r, nz * r]);
+            nrms.push([nx, ny, nz]);
+        }
+    }
+
+    let mut vol = TsdfVolume::new(2.0);
+    vol.integrate_points(&pts, &nrms, None, &Pose3::identity());
+    let mut mesh = vol.extract_mesh(1.0);
+    let holes_filled = raptor_geom_cpp::fill_holes(&mut mesh.vertices, &mut mesh.indices, 150.0);
+    raptor_geom_cpp::taubin_smooth(&mut mesh.vertices, &mesh.indices, 3, 0.5, -0.53);
+    let normals = raptor_geom_cpp::recompute_normals(&mesh.vertices, &mesh.indices);
+
+    let slice = metrology::slice_cross_section_2d(&pts, [0.0, 1.0, 0.0], 15.0, 1.5);
+
+    write_ply_points(
+        File::create(out_dir.join("cloud.ply")).map_err(|e| e.to_string())?,
+        &mesh.vertices,
+        Some(&normals),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    write_stl_binary(
+        File::create(out_dir.join("mesh.stl")).map_err(|e| e.to_string())?,
+        &mesh.vertices,
+        &mesh.indices,
+    )
+    .map_err(|e| e.to_string())?;
+    write_obj_mesh(
+        File::create(out_dir.join("mesh.obj")).map_err(|e| e.to_string())?,
+        &mesh.vertices,
+        Some(&normals),
+        &mesh.indices,
+    )
+    .map_err(|e| e.to_string())?;
+    write_dxf_cross_section(
+        File::create(out_dir.join("slice.dxf")).map_err(|e| e.to_string())?,
+        &slice,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "Pipeline complete -> {} ({} verts, {} tris, {} hole-fill tris, {} DXF slice pts)",
+        out_dir.display(),
+        mesh.vertices.len(),
+        mesh.indices.len(),
+        holes_filled,
+        slice.len()
+    );
+    Ok(())
+}
+
 fn cmd_laser(args: &[String]) -> Result<(), String> {
     let state = args
         .first()
         .map(String::as_str)
         .ok_or("Usage: raptor-cli laser on|off")?;
-    let (en, pwr) = match state {
-        "on" => (1, 4),
-        "off" => (0, 0),
+    let en = match state {
+        "on" => 1,
+        "off" => 0,
         _ => return Err("Expected 'on' or 'off'".into()),
     };
 
@@ -643,20 +786,28 @@ fn cmd_laser(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Failed to open {}: {e}", cam.dev_path.display()))?;
     let client = OrbbecXuClient::new(&xu);
 
+    // Keep white LEDs (prop 192) OFF in blue-laser mode (matches CrealityScan [267.854s])
+    client
+        .set_int(PROP_LASER_POWER, 0)
+        .map_err(|e| format!("set white LEDs off failed: {e}"))?;
+    if en == 1 {
+        let _ = client.set_int(PROP_LASER_EXPOSURE, 2403);
+        let _ = client.set_int(PROP_LED_LEVEL, 0);
+    }
     client
         .set_int(PROP_BLUE_LASER_MODE, en)
         .map_err(|e| format!("set blue laser mode failed: {e}"))?;
     client
-        .set_int(PROP_LASER_POWER, pwr)
-        .map_err(|e| format!("set laser power failed: {e}"))?;
+        .set_int(PROP_LASER_STREAM_SYNC, en)
+        .map_err(|e| format!("set laser stream sync failed: {e}"))?;
     client
-        .set_int(PROP_LASER_ENABLE, en)
-        .map_err(|e| format!("set laser enable failed: {e}"))?;
+        .set_int(PROP_LASER_ENABLE, 0)
+        .map_err(|e| format!("set prop 239 off failed: {e}"))?;
     if en == 0 {
         let _ = client.set_int(PROP_LASER_STROBE, 0);
         let _ = client.set_int(PROP_EMITTER_ENABLE, 0);
     }
-    println!("Blue laser set to {state} (enable={en}, power={pwr})");
+    println!("Blue laser set to {state} (prop 158={en}, white LEDs prop 192=0)");
     Ok(())
 }
 
@@ -670,9 +821,12 @@ fn main() -> ExitCode {
     let res = match cmd {
         "survey" => cmd_survey(),
         "info" => cmd_info(),
+        "mode" => cmd_mode(&args[1..]),
         "dump-cal" => cmd_dump_cal(&args[1..]),
         "parse-cal" => cmd_parse_cal(&args[1..]),
         "scan-frame" => cmd_scan_frame(&args[1..]),
+        "record" => cmd_record(&args[1..]),
+        "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
         "laser" => cmd_laser(&args[1..]),
         "xu-probe" => cmd_xu_probe(&args[1..]),
         "hid-info" => cmd_hid_info(&args[1..]),

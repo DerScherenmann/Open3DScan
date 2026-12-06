@@ -130,6 +130,40 @@ pub fn parse_laser_flash_blob(data: &[u8]) -> Result<Vec<RaptorCalibration>, Str
     Ok(out)
 }
 
+/// Parsed entry from the 760-byte `prop_4027` (`0x0fbb`) runtime camera param table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeCameraParam {
+    pub depth_intrinsics: CameraIntrinsics,
+    pub rgb_intrinsics: CameraIntrinsics,
+    pub depth_distortion: BrownDistortion,
+    pub rgb_distortion: BrownDistortion,
+    pub depth_to_rgb: RigidTransform,
+}
+
+/// Parse all 152-byte `ObCameraParam` records from `prop_4027` (`0x0fbb`).
+pub fn parse_prop_4027_table(data: &[u8]) -> Result<Vec<RuntimeCameraParam>, String> {
+    const RECORD_LEN: usize = 152;
+    if data.len() < RECORD_LEN || !data.len().is_multiple_of(RECORD_LEN) {
+        return Err(format!(
+            "unexpected prop_4027 size {} (expected multiple of {RECORD_LEN})",
+            data.len()
+        ));
+    }
+    let count = data.len() / RECORD_LEN;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = i * RECORD_LEN;
+        out.push(RuntimeCameraParam {
+            depth_intrinsics: parse_intrinsics(data, off),
+            rgb_intrinsics: parse_intrinsics(data, off + 0x14),
+            depth_distortion: parse_distortion(data, off + 0x28),
+            rgb_distortion: parse_distortion(data, off + 0x48),
+            depth_to_rgb: parse_transform(data, off + 0x68),
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

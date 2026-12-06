@@ -73,9 +73,11 @@ Read in 768-byte (`0x0180` words) chunks:
 - `0x20a000..0x20c000` (8 KB)
 
 ### Observed Control Integer Properties (`0x0001` / `0x0002`)
-- `3` (`0x0003`): `1` -> `0` (Emitter / LDP enable)
-- `164` (`0x00a4`): `0..6` (Illumination / LED brightness level)
-- `192` (`0x00c0`): `4` -> `0` (Blue laser power level)
-- `239` (`0x00ef`): `1` -> `0` (Blue laser enable)
-- `151` (`0x0097`), `158` (`0x009e`), `183` (`0x00b7`): Mode/LED/sync flags
-- `2019`, `2020`, `2022`, `2024`, `2026`: Exposure / gain / sensor timing controls
+- `3` (`0x0003`): `1` -> `0` (NIR structured-light / LDP emitter enable)
+- `151` (`0x0097`): `0..1` (Hardware frame sync / strobe enable)
+- `157` (`0x009d`): `0..1` (IR flood LED enable)
+- `158` (`0x009e`): `0..1` (**7-line blue laser enable**)
+- `164` (`0x00a4`): `0..6` (LED / illumination brightness level)
+- `192` (`0x00c0`): `0..4` (**12 white texture LEDs brightness** — kept `0` in pure blue-laser mode)
+- `239` (`0x00ef`): `0..1` (Secondary white/color illumination enable)
+- `2019`, `2020`, `2022`, `2024`, `2026`: Exposure / gain / stream sync controls (`2020 = 1` active stream sync, `2026 = 2403` laser exposure)

@@ -6,5 +6,7 @@ license.workspace = true
 
 [dependencies]
 raptor-cal = { path = "../raptor-cal" }
+raptor-geom-cpp = { path = "../raptor-geom-cpp" }
 raptor-io = { path = "../raptor-io" }
+raptor-slam = { path = "../raptor-slam" }
 raptor-usb = { path = "../raptor-usb" }

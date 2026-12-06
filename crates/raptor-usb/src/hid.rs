@@ -19,6 +19,42 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
+/// Parsed IMU sample from an Orbbec/Raptor HID interrupt packet.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImuSample {
+    /// Device timestamp in microseconds.
+    pub timestamp_us: u64,
+    /// Linear acceleration in m/s² (`[ax, ay, az]`).
+    pub accel_mps2: [f32; 3],
+    /// Angular velocity in rad/s (`[gx, gy, gz]`).
+    pub gyro_rads: [f32; 3],
+    /// Sensor die temperature in °C.
+    pub temperature_c: f32,
+}
+
+impl ImuSample {
+    /// Best-effort decode of a raw 248-byte Orbbec HID IMU packet.
+    ///
+    /// Returns `None` if the packet is shorter than 36 bytes or all zeros.
+    pub fn decode_raw(pkt: &[u8]) -> Option<Self> {
+        if pkt.len() < 36 || pkt.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let ts = u64::from_le_bytes([
+            pkt[4], pkt[5], pkt[6], pkt[7], pkt[8], pkt[9], pkt[10], pkt[11],
+        ]);
+        let f = |off: usize| -> f32 {
+            f32::from_le_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]])
+        };
+        Some(Self {
+            timestamp_us: ts,
+            accel_mps2: [f(12), f(16), f(20)],
+            gyro_rads: [f(24), f(28), f(32)],
+            temperature_c: if pkt.len() >= 40 { f(36) } else { 0.0 },
+        })
+    }
+}
+
 pub struct HidImu {
     file: File,
 }

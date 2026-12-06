@@ -33,9 +33,14 @@ pub const OP_FINISH_RAW_READ: u16 = 0x001f;
 
 // Verified CR-Scan Raptor property IDs
 pub const PROP_EMITTER_ENABLE: u32 = 3;
+pub const PROP_SYNC_CONFIG: u32 = 5;
 pub const PROP_LASER_STROBE: u32 = 151;
+pub const PROP_IR_LED_ENABLE: u32 = 157;
 pub const PROP_BLUE_LASER_MODE: u32 = 158;
 pub const PROP_LED_LEVEL: u32 = 164;
+/// 12 white texture LEDs brightness (`0` = off, `1..=4` = on). Kept `0` in pure blue-laser mode.
+pub const PROP_WHITE_LED_LEVEL: u32 = 192;
+/// Backwards-compatible alias for `PROP_WHITE_LED_LEVEL`.
 pub const PROP_LASER_POWER: u32 = 192;
 pub const PROP_LASER_ENABLE: u32 = 239;
 pub const PROP_LASER_STREAM_SYNC: u32 = 2020;
@@ -46,6 +51,50 @@ pub const PROP_RAW_IMU_CFG: u32 = 4024;
 pub const PROP_RAW_BASELINE: u32 = 4026;
 pub const PROP_RAW_CALIB_TABLE: u32 = 4027;
 pub const PROP_RAW_MODE_PARAMS: u32 = 4034;
+
+/// Verified CR-Scan Raptor firmware work modes (`op = 0x001c`, `prop = 1043`, 54-byte payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkMode {
+    /// 7-line blue laser metrology mode (`1920x1200` / `1520x1200`).
+    LaserLines,
+    /// Full-resolution NIR structured light speckle mode.
+    ChipScaleSpeckle,
+    /// Binned high-speed NIR structured light mode.
+    SensorBinnedSpeckle,
+}
+
+impl WorkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LaserLines => "Laser Lines Scan",
+            Self::ChipScaleSpeckle => "Chip Scale Speckle Scan",
+            Self::SensorBinnedSpeckle => "Sensor Binned Speckle Scan",
+        }
+    }
+
+    pub fn payload_bytes(self) -> [u8; 54] {
+        match self {
+            Self::LaserLines => [
+                0x00, 0x00, 0x55, 0x1c, 0xc6, 0xb7, 0x85, 0xdf, 0x98, 0x8e, 0x24, 0x3c, 0x44, 0x9d,
+                0x3d, 0x38, 0x08, 0x6c, b'L', b'a', b's', b'e', b'r', b' ', b'L', b'i', b'n', b'e',
+                b's', b' ', b'S', b'c', b'a', b'n', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x2e, 0x00, 0x00, 0x00,
+            ],
+            Self::ChipScaleSpeckle => [
+                0x00, 0x00, 0x38, 0xe1, 0xe9, 0x89, 0x63, 0xed, 0x54, 0xbb, 0x3d, 0x48, 0xe6, 0xa1,
+                0x8e, 0xd2, 0x8d, 0xd2, b'C', b'h', b'i', b'p', b' ', b'S', b'c', b'a', b'l', b'e',
+                b' ', b'S', b'p', b'e', b'c', b'k', b'l', b'e', b' ', b'S', b'c', b'a', b'n', 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x00, 0x00,
+            ],
+            Self::SensorBinnedSpeckle => [
+                0x00, 0x00, 0x9b, 0x5f, 0x83, 0x17, 0x39, 0x3d, 0xf8, 0xbe, 0x13, 0x81, 0x05, 0x53,
+                0x0b, 0x83, 0xdb, 0x76, b'S', b'e', b'n', b's', b'o', b'r', b' ', b'B', b'i', b'n',
+                b'n', b'e', b'd', b' ', b'S', b'p', b'e', b'c', b'k', b'l', b'e', b' ', b'S', b'c',
+                b'a', b'n', 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x00, 0x00,
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct XuResponse {
@@ -185,6 +234,38 @@ impl<'a> OrbbecXuClient<'a> {
             )));
         }
         Ok(resp.payload)
+    }
+
+    pub fn set_struct_ext(&self, prop_id: u32, data: &[u8]) -> io::Result<()> {
+        let mut buf = Vec::with_capacity(4 + data.len());
+        buf.extend_from_slice(&prop_id.to_le_bytes());
+        buf.extend_from_slice(data);
+        let resp = self.transact(OP_SET_STRUCT_EXT, &buf, XU_SEL_64)?;
+        if resp.status != 0 {
+            return Err(io::Error::other(format!(
+                "set_struct_ext({prop_id}) status=0x{:04x}",
+                resp.status
+            )));
+        }
+        Ok(())
+    }
+
+    /// Switch the CR-Scan Raptor firmware work mode (`LaserLines`, `ChipScaleSpeckle`, `SensorBinnedSpeckle`).
+    pub fn set_work_mode(&self, mode: WorkMode) -> io::Result<()> {
+        let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
+        let _ = self.set_int(2019, 0);
+        self.set_struct_ext(PROP_WORK_MODE, &mode.payload_bytes())
+    }
+
+    /// Safely turn off all laser and LED emitters.
+    pub fn stop_emitters(&self) {
+        let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
+        let _ = self.set_int(PROP_LASER_STROBE, 0);
+        let _ = self.set_int(PROP_BLUE_LASER_MODE, 0);
+        let _ = self.set_int(PROP_LASER_ENABLE, 0);
+        let _ = self.set_int(PROP_LASER_POWER, 0);
+        let _ = self.set_int(PROP_EMITTER_ENABLE, 0);
+        let _ = self.set_int(PROP_LED_LEVEL, 0);
     }
 
     /// Read a raw data property (`0x001d` -> `0x001e` chunks on Sel 3 -> `0x001f`).

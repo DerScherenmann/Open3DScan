@@ -3,7 +3,78 @@
 //! Serves as the deterministic ground-truth oracle for Phase 2 Vulkan compute shaders.
 
 use crate::geometry::undistort_pixel;
-use crate::model::{BrownDistortion, CameraIntrinsics, LaserPlane};
+use crate::model::{BrownDistortion, CameraIntrinsics, LaserPlane, RigidTransform};
+
+/// Triangulate a 3D point in the IR1 frame from two undistorted unit/normalized camera rays
+/// `r1` (in IR1 frame) and `r2` (in IR2 frame), given `ir1_to_ir2` (`p2 = R * p1 + t`).
+///
+/// Uses linear midpoint of the closest approach between the two 3D skew rays.
+/// Returns `Some((point_ir1_mm, reprojection_skew_mm))` if `z > 0`.
+pub fn triangulate_stereo_rays(
+    r1: [f64; 3],
+    r2: [f64; 3],
+    ir1_to_ir2: &RigidTransform,
+) -> Option<([f64; 3], f64)> {
+    // Express IR2 origin and ray direction in IR1 frame:
+    // p1 = R^T * (p2 - t) => o2 = -R^T * t, d2 = R^T * r2
+    let inv = ir1_to_ir2.inverse();
+    let o2 = inv.translation;
+    let r = &inv.rotation;
+    let d2 = [
+        r[0][0] * r2[0] + r[0][1] * r2[1] + r[0][2] * r2[2],
+        r[1][0] * r2[0] + r[1][1] * r2[1] + r[1][2] * r2[2],
+        r[2][0] * r2[0] + r[2][1] * r2[1] + r[2][2] * r2[2],
+    ];
+    let d1 = r1;
+
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let a = dot(d1, d1);
+    let b = dot(d1, d2);
+    let c = dot(d2, d2);
+    let d = dot(d1, o2);
+    let e = dot(d2, o2);
+    let denom = a * c - b * b;
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+
+    // Closest points: p1 = s * d1, p2 = o2 + t * d2
+    let s = (c * d - b * e) / denom;
+    let t = (b * d - a * e) / denom;
+    if s <= 0.0 || t <= 0.0 {
+        return None;
+    }
+
+    let p1 = [s * d1[0], s * d1[1], s * d1[2]];
+    let p2 = [o2[0] + t * d2[0], o2[1] + t * d2[1], o2[2] + t * d2[2]];
+    let mid = [
+        0.5 * (p1[0] + p2[0]),
+        0.5 * (p1[1] + p2[1]),
+        0.5 * (p1[2] + p2[2]),
+    ];
+    let skew = ((p1[0] - p2[0]).powi(2) + (p1[1] - p2[1]).powi(2) + (p1[2] - p2[2]).powi(2)).sqrt();
+    if mid[2] <= 0.0 {
+        return None;
+    }
+    Some((mid, skew))
+}
+
+/// Convert NIR disparity (in pixels) to 3D point `(X, Y, Z)` in mm using calibrated baseline and focal length.
+pub fn disparity_to_point(
+    u: f64,
+    v: f64,
+    disparity_px: f64,
+    baseline_mm: f64,
+    k: &CameraIntrinsics,
+) -> Option<[f64; 3]> {
+    if disparity_px <= 1e-3 {
+        return None;
+    }
+    let z = (k.fx * baseline_mm.abs()) / disparity_px;
+    let x = (u - k.cx) * z / k.fx;
+    let y = (v - k.cy) * z / k.fy;
+    Some([x, y, z])
+}
 
 /// Intersect an undistorted camera ray `t * [rx, ry, 1]` with a calibrated laser plane
 /// `a*x + b*y + c*z + d = 0`. Returns the 3D point in mm if in front of the camera (`z > 0`).

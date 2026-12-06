@@ -5,5 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Offline geometry/meshing/CAD static library targets will be added in Phases 4-5
-# (PoissonRecon, CGAL/libigl, xatlas/mvs-texturing, OpenCASCADE).
+add_library(raptor_geom_cpp STATIC
+    mesh_ops.cpp
+    mesh_ops.hpp
+)
+target_include_directories(raptor_geom_cpp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

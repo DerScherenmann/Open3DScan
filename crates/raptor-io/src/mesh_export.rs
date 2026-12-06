@@ -105,6 +105,55 @@ fn face_normal(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Write a Wavefront OBJ triangle mesh (with optional vertex normals).
+pub fn write_obj_mesh<W: Write>(
+    mut w: W,
+    vertices: &[[f32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    indices: &[[u32; 3]],
+) -> io::Result<()> {
+    writeln!(w, "# CrealityRaptorReverse OBJ export")?;
+    for v in vertices {
+        writeln!(w, "v {:.6} {:.6} {:.6}", v[0], v[1], v[2])?;
+    }
+    if let Some(ns) = normals {
+        for n in ns {
+            writeln!(w, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2])?;
+        }
+        for &[i0, i1, i2] in indices {
+            writeln!(
+                w,
+                "f {}//{} {}//{} {}//{}",
+                i0 + 1,
+                i0 + 1,
+                i1 + 1,
+                i1 + 1,
+                i2 + 1,
+                i2 + 1
+            )?;
+        }
+    } else {
+        for &[i0, i1, i2] in indices {
+            writeln!(w, "f {} {} {}", i0 + 1, i1 + 1, i2 + 1)?;
+        }
+    }
+    w.flush()
+}
+
+/// Write a 2D cross-section point/polyline slice as standard ASCII DXF (CAD import ready).
+pub fn write_dxf_cross_section<W: Write>(mut w: W, points_2d: &[[f64; 2]]) -> io::Result<()> {
+    writeln!(w, "0\nSECTION\n2\nENTITIES")?;
+    for p in points_2d {
+        writeln!(
+            w,
+            "0\nPOINT\n8\nCROSS_SECTION\n10\n{:.6}\n20\n{:.6}\n30\n0.0",
+            p[0], p[1]
+        )?;
+    }
+    writeln!(w, "0\nENDSEC\n0\nEOF")?;
+    w.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
