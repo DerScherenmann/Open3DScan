@@ -18,9 +18,10 @@ Keep dependencies unidirectional:
 
 | Crate | Responsibility | Allowed Internal Deps |
 | :--- | :--- | :--- |
+| `raptor-api` | Shared zero-dep UI ↔ GPU ↔ Backend types, domain commands, `RaptorBackend` trait | None |
 | `raptor-usb` | USB 3.0 control/bulk transfers, V4L2/UVC streams, laser/LED/IMU packets | None |
 | `raptor-cal` | Factory calibration parser, intrinsics, stereo extrinsics, laser planes | None |
-| `raptor-gpu` | WGSL/SPIR-V compute shaders (laser extraction, ICP, sparse TSDF) & viewport | `raptor-cal` |
+| `raptor-gpu` | WGSL/SPIR-V compute shaders (laser extraction, ICP, sparse TSDF) & viewport | `raptor-api`, `raptor-cal` |
 | `raptor-slam` | Marker ellipse detection, PnP, IMU fusion, pose graph, multi-scan alignment | `raptor-cal`, `raptor-gpu` |
 | `raptor-geom-cpp` | C++20 `cxx` FFI bridge for offline meshing, repair, texturing, CAD | None |
 | `raptor-io` | Chunked project storage, `.raptor-raw` recordings, PLY/STL/OBJ/3MF/GLB/E57 | `raptor-cal` |

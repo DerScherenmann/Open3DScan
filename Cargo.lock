@@ -3,8 +3,16 @@
 version = 4
 
 [[package]]
+name = "raptor-api"
+version = "0.1.0"
+
+[[package]]
 name = "raptor-app"
 version = "0.1.0"
+dependencies = [
+ "raptor-api",
+ "raptor-usb",
+]
 
 [[package]]
 name = "raptor-cal"
@@ -26,6 +34,9 @@ version = "0.1.0"
 [[package]]
 name = "raptor-gpu"
 version = "0.1.0"
+dependencies = [
+ "raptor-api",
+]
 
 [[package]]
 name = "raptor-io"
