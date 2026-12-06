@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/raptor-usb",
+    "crates/raptor-cal",
+    "crates/raptor-gpu",
+    "crates/raptor-slam",
+    "crates/raptor-geom-cpp",
+    "crates/raptor-io",
+    "crates/raptor-cli",
+    "crates/raptor-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"

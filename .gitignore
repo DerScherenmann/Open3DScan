@@ -1,0 +1,34 @@
+# Rust & C++ build artifacts
+/target/
+**/build/
+CMakeCache.txt
+CMakeFiles/
+*.o
+*.a
+*.so
+
+# Proprietary reference installers & extracted binaries
+docs/original/
+*.exe
+*.msi
+*.dll
+*.pdb
+
+# Large hardware captures & scan datasets
+*.pcap
+*.pcapng
+*.usbmon
+*.raptor-raw
+*.ply
+*.stl
+*.obj
+*.e57
+/captures/
+/recordings/
+
+# IDE, Python & OS files
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.DS_Store

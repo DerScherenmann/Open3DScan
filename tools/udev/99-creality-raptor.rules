@@ -1,0 +1,5 @@
+# Creality CR-Scan Raptor (Orbbec VID 2bc5, PID 06a8)
+# Grant non-root user access to USB/HIDRAW and disable USB autosuspend for 60 fps stability.
+
+SUBSYSTEM=="usb", ATTR{idVendor}=="2bc5", ATTR{idProduct}=="06a8", MODE="0666", GROUP="plugdev", TEST=="power/control", ATTR{power/control}="on"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2bc5", ATTRS{idProduct}=="06a8", MODE="0666", GROUP="plugdev"
