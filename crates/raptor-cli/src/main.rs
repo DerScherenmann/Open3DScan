@@ -1,3 +1,5 @@
+mod tui_scan;
+
 use std::env;
 use std::fs::File;
 use std::io::Write;
@@ -32,6 +34,9 @@ fn print_usage() {
          \x20 raptor-cli mode laser|nir|binned # Switch Raptor firmware work mode\n\
          \x20 raptor-cli dump-cal [OUT_DIR]    # Dump factory calibration & flash blocks (read-only)\n\
          \x20 raptor-cli parse-cal [CAL_DIR]   # Parse dumped flash_0x200000.bin into intrinsics & 7 laser planes\n\
+         \x20 raptor-cli scan [--out PREFIX] [--seconds S] # Stage 1: live scan -> point cloud -> post-scan mesh menu\n\
+         \x20 raptor-cli mesh <INPUT.ply> [--out PREFIX]     # Stage 2/3: interactive mesh & export of a point cloud\n\
+         \x20 raptor-cli calibrate [--qr PAYLOAD] # Live CBR1 38-dot & laser flatness verification (read-only)\n\
          \x20 raptor-cli scan-frame [OUT.ply]  # Capture 1 blue-laser RLE frame, unpack & triangulate -> PLY\n\
          \x20 raptor-cli record <OUT.raptor-raw> [--frames N] # Record raw IR1 frames for offline replay\n\
          \x20 raptor-cli demo-pipeline [DIR]   # Offline end-to-end TSDF -> C++20 mesh/smooth -> PLY/STL/OBJ/DXF\n\
@@ -39,6 +44,7 @@ fn print_usage() {
          \x20 raptor-cli prop get|set <ID> [V] # Read or write a single Orbbec XU int property\n\
          \x20 raptor-cli xu-probe [--cam ir1|ir2|rgb] [--read-cur]\n\
          \x20 raptor-cli hid-info [--packets N]\n\
+         \x20 raptor-cli button-sniff [EVENTS]   # Log hardware button HID packets (pkt[0]==0x02)\n\
          \x20 raptor-cli grab [--cam ir1|ir2|rgb] [--frames N] [--out FILE]\n"
     );
 }
@@ -180,6 +186,33 @@ fn cmd_xu_probe(args: &[String]) -> Result<(), String> {
                 }
             }
             println!();
+        }
+    }
+    Ok(())
+}
+
+fn cmd_button_sniff(args: &[String]) -> Result<(), String> {
+    let target: usize = args
+        .first()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let dev = require_device()?;
+    let path = dev
+        .hidraw_path
+        .ok_or("No hidraw device found for CR-Scan Raptor")?;
+    let mut hid = HidImu::open_readonly(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    println!(
+        "Listening on {} for {target} button/event packets (pkt[0] != 0x01)...",
+        path.display()
+    );
+    println!("Press: Start/Pause, Zoom +, Zoom -, Brightness +, Brightness -");
+    let mut buf = [0u8; 256];
+    let mut seen = 0usize;
+    while seen < target {
+        let n = hid.read_packet(&mut buf).map_err(|e| e.to_string())?;
+        if n > 0 && buf[0] != 0x01 {
+            seen += 1;
+            println!("  event {seen:02} ({n} B): {}", fmt_hex(&buf[..n.min(32)]));
         }
     }
     Ok(())
@@ -855,6 +888,9 @@ fn main() -> ExitCode {
         "mode" => cmd_mode(&args[1..]),
         "dump-cal" => cmd_dump_cal(&args[1..]),
         "parse-cal" => cmd_parse_cal(&args[1..]),
+        "scan" => tui_scan::cmd_scan(&args[1..]),
+        "mesh" => tui_scan::cmd_mesh(&args[1..]),
+        "calibrate" => tui_scan::cmd_calibrate(&args[1..]),
         "scan-frame" => cmd_scan_frame(&args[1..]),
         "record" => cmd_record(&args[1..]),
         "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
@@ -862,6 +898,7 @@ fn main() -> ExitCode {
         "prop" => cmd_prop(&args[1..]),
         "xu-probe" => cmd_xu_probe(&args[1..]),
         "hid-info" => cmd_hid_info(&args[1..]),
+        "button-sniff" => cmd_button_sniff(&args[1..]),
         "grab" => cmd_grab(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();

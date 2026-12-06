@@ -37,7 +37,10 @@ pub const PROP_SYNC_CONFIG: u32 = 5;
 pub const PROP_LASER_STROBE: u32 = 151;
 pub const PROP_IR_LED_ENABLE: u32 = 157;
 pub const PROP_BLUE_LASER_MODE: u32 = 158;
+/// Distance / status ring LED color & mode (`0` = off, `2..=6` = status colors).
 pub const PROP_LED_LEVEL: u32 = 164;
+/// Start button light ring (`0` = off, `1` = on; pulsed in standby, solid ON while scanning).
+pub const PROP_BUTTON_LED: u32 = 183;
 /// 12 white texture LEDs brightness (`0` = off, `1..=4` = on). Kept `0` in pure blue-laser mode.
 pub const PROP_WHITE_LED_LEVEL: u32 = 192;
 /// Backwards-compatible alias for `PROP_WHITE_LED_LEVEL`.
@@ -257,15 +260,17 @@ impl<'a> OrbbecXuClient<'a> {
         self.set_struct_ext(PROP_WORK_MODE, &mode.payload_bytes())
     }
 
-    /// Safely turn off all laser and LED emitters.
+    /// Safely turn off all laser, LED, and button ring emitters.
     pub fn stop_emitters(&self) {
         let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
         let _ = self.set_int(PROP_LASER_STROBE, 0);
         let _ = self.set_int(PROP_BLUE_LASER_MODE, 0);
+        let _ = self.set_int(PROP_IR_LED_ENABLE, 0);
         let _ = self.set_int(PROP_LASER_ENABLE, 0);
         let _ = self.set_int(PROP_LASER_POWER, 0);
         let _ = self.set_int(PROP_EMITTER_ENABLE, 0);
         let _ = self.set_int(PROP_LED_LEVEL, 0);
+        let _ = self.set_int(PROP_BUTTON_LED, 0);
     }
 
     /// Read a raw data property (`0x001d` -> `0x001e` chunks on Sel 3 -> `0x001f`).

@@ -9,11 +9,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use crate::discovery::{CameraRole, RaptorDevice};
-use crate::hid::{HidImu, ImuSample};
+use crate::hid::{ButtonEvent, HidImu, ImuSample};
 use crate::orbbec_xu::{
-    OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_EMITTER_ENABLE, PROP_IR_LED_ENABLE,
+    OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_BUTTON_LED, PROP_EMITTER_ENABLE, PROP_IR_LED_ENABLE,
     PROP_LASER_ENABLE, PROP_LASER_EXPOSURE, PROP_LASER_POWER, PROP_LASER_STREAM_SYNC,
-    PROP_LASER_STROBE, PROP_SYNC_CONFIG, WorkMode,
+    PROP_LASER_STROBE, PROP_LED_LEVEL, PROP_SYNC_CONFIG, WorkMode,
 };
 use crate::rle;
 use crate::v4l2::{FOURCC_MJPG, V4l2Camera};
@@ -31,6 +31,9 @@ pub struct ScanSessionConfig {
     pub exposure_us: u32,
     pub enable_ir2: bool,
     pub enable_imu: bool,
+    /// When `true`, start V4L2 + HID buttons in standby with laser/emitters OFF until
+    /// `ScanSession::set_emitters_active(true)` is called (e.g. on physical Start button press).
+    pub start_armed: bool,
 }
 
 impl Default for ScanSessionConfig {
@@ -46,6 +49,7 @@ impl Default for ScanSessionConfig {
             exposure_us: 2403,
             enable_ir2: false,
             enable_imu: true,
+            start_armed: false,
         }
     }
 }
@@ -70,6 +74,7 @@ pub enum SessionPacket {
         gray8: Vec<u8>,
     },
     Imu(ImuSample),
+    Button(ButtonEvent),
 }
 
 /// Active multi-threaded Raptor capture session. Dropping it cleanly stops all threads
@@ -77,6 +82,7 @@ pub enum SessionPacket {
 pub struct ScanSession {
     stop: Arc<AtomicBool>,
     ir1_dev_path: PathBuf,
+    cfg: ScanSessionConfig,
     rx: Receiver<SessionPacket>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -90,41 +96,38 @@ impl ScanSession {
             .dev_path
             .clone();
 
-        // Configure firmware work mode & emitters on Unit 4
+        // 1. Switch firmware work mode and wait ~350 ms for MX6600 mode reload (matches CrealityScan)
         let xu = XuHandle::open(&ir1_path)?;
         let client = OrbbecXuClient::new(&xu);
         client.set_work_mode(cfg.mode)?;
+        thread::sleep(std::time::Duration::from_millis(360));
+
+        // 2. Pre-stream sensor & illumination configuration
+        let _ = client.set_int(85, 0);
+        let _ = client.set_int(81, 0);
         let _ = client.set_int(PROP_SYNC_CONFIG, 0x4743_5000);
-        let _ = client.set_int(PROP_LASER_EXPOSURE, cfg.exposure_us as i32);
+        let _ = client.set_int(160, 25);
+        let _ = client.set_int(161, 20);
         let _ = client.set_int(PROP_IR_LED_ENABLE, i32::from(cfg.enable_white_leds));
         let _ = client.set_int(PROP_BLUE_LASER_MODE, i32::from(cfg.enable_blue_markers));
-
-        match cfg.mode {
-            WorkMode::LaserLines => {
-                let _ = client.set_int(PROP_EMITTER_ENABLE, 0);
-                let _ = client.set_int(PROP_LASER_POWER, cfg.laser_power.min(4) as i32);
-                let _ = client.set_int(PROP_LASER_STREAM_SYNC, 1);
-                let _ = client.set_int(PROP_LASER_ENABLE, 1);
-                let _ = client.set_int(PROP_LASER_STROBE, 1);
-            }
-            WorkMode::ChipScaleSpeckle | WorkMode::SensorBinnedSpeckle => {
-                let _ = client.set_int(PROP_LASER_ENABLE, 0);
-                let _ = client.set_int(PROP_LASER_POWER, 0);
-                let _ = client.set_int(PROP_LASER_STREAM_SYNC, 1);
-                let _ = client.set_int(PROP_EMITTER_ENABLE, 1);
-            }
+        let _ = client.set_int(PROP_LASER_EXPOSURE, cfg.exposure_us as i32);
+        if cfg.mode == WorkMode::LaserLines {
+            let _ = client.set_int(PROP_LASER_POWER, cfg.laser_power.min(4) as i32);
+        } else {
+            let _ = client.set_int(PROP_LASER_POWER, 0);
         }
 
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<SessionPacket>(32);
         let mut workers = Vec::new();
 
-        // Worker 1: Continuous IR1 V4L2 ring-buffer stream + on-the-fly RLE decode
+        // 3. Start V4L2 IR1 streaming FIRST so Class I laser interlock sees active frames
         {
             let stop_c = Arc::clone(&stop);
             let tx_c = tx.clone();
             let path = ir1_path.clone();
             let (w, h, fps) = (cfg.width, cfg.height, cfg.fps);
+            let strobe_markers = cfg.enable_blue_markers && cfg.mode == WorkMode::LaserLines;
             workers.push(thread::spawn(move || {
                 let Ok(cam) = V4l2Camera::open(&path) else {
                     return;
@@ -133,14 +136,27 @@ impl ScanSession {
                     return;
                 }
                 let _ = cam.set_fps(fps);
+                let mut prev_mean: Option<f32> = None;
                 let _ = cam.stream_loop(&stop_c, |frame| {
-                    if frame.data.len() < 400_000 {
+                    if frame.data.len() < 100_000 {
                         return;
                     }
-                    let is_laser_frame = frame.data.len() < 1_750_000;
                     if let Ok(gray8) =
                         rle::extract_gray8_from_rle(&frame.data, w as usize, h as usize)
                     {
+                        let is_laser_frame = if !strobe_markers {
+                            true
+                        } else {
+                            let sample_count = (gray8.len() / 256).max(1);
+                            let sum: u64 = gray8.iter().step_by(256).map(|&b| u64::from(b)).sum();
+                            let mean = sum as f32 / sample_count as f32;
+                            let res = match prev_mean {
+                                Some(pm) if (mean - pm).abs() > 1.5 => mean < pm,
+                                _ => frame.sequence.is_multiple_of(2),
+                            };
+                            prev_mean = Some(mean);
+                            res
+                        };
                         let _ = tx_c.try_send(SessionPacket::Ir1 {
                             sequence: frame.sequence,
                             timestamp_us: frame.timestamp_us,
@@ -152,6 +168,16 @@ impl ScanSession {
                     }
                 });
             }));
+        }
+
+        // 4. Post-STREAMON laser/strobe activation (exact CrealityScan sequence [219.687s..219.694s])
+        thread::sleep(std::time::Duration::from_millis(120));
+        let _ = client.set_int(2022, 8);
+        let _ = client.set_int(2024, 2);
+        if !cfg.start_armed {
+            Self::apply_emitters(&client, &cfg, true);
+        } else {
+            Self::apply_emitters(&client, &cfg, false);
         }
 
         // Worker 2 (optional): Continuous IR2 V4L2 stereo stream
@@ -189,7 +215,7 @@ impl ScanSession {
             }));
         }
 
-        // Worker 3 (optional): HID IMU reader
+        // Worker 3 (optional): HID IMU + physical button reader
         if cfg.enable_imu
             && let Some(hr_path) = dev.hidraw_path.clone()
         {
@@ -202,7 +228,12 @@ impl ScanSession {
                 let mut buf = [0u8; 256];
                 while !stop_c.load(Ordering::Relaxed) {
                     match hid.read_packet(&mut buf) {
-                        Ok(n) if n >= 36 => {
+                        Ok(n) if n >= 20 && buf[0] == 0x02 => {
+                            if let Some(ev) = ButtonEvent::decode_raw(&buf[..n]) {
+                                let _ = tx_c.try_send(SessionPacket::Button(ev));
+                            }
+                        }
+                        Ok(n) if n >= 36 && buf[0] == 0x01 => {
                             if let Some(sample) = ImuSample::decode_raw(&buf[..n]) {
                                 let _ = tx_c.try_send(SessionPacket::Imu(sample));
                             }
@@ -217,9 +248,56 @@ impl ScanSession {
         Ok(Self {
             stop,
             ir1_dev_path: ir1_path,
+            cfg,
             rx,
             workers,
         })
+    }
+
+    fn apply_emitters(client: &OrbbecXuClient<'_>, cfg: &ScanSessionConfig, active: bool) {
+        if !active {
+            let _ = client.set_int(PROP_LASER_STREAM_SYNC, 0);
+            let _ = client.set_int(PROP_LASER_STROBE, 0);
+            let _ = client.set_int(PROP_LASER_ENABLE, 0);
+            let _ = client.set_int(PROP_EMITTER_ENABLE, 0);
+            let _ = client.set_int(PROP_BLUE_LASER_MODE, 0);
+            let _ = client.set_int(PROP_IR_LED_ENABLE, 0);
+            // Constant green ring in armed/standby mode (no flashing)
+            let _ = client.set_int(PROP_BUTTON_LED, 1);
+            let _ = client.set_int(PROP_LED_LEVEL, 3);
+            return;
+        }
+        let _ = client.set_int(PROP_IR_LED_ENABLE, i32::from(cfg.enable_white_leds));
+        let _ = client.set_int(PROP_BLUE_LASER_MODE, i32::from(cfg.enable_blue_markers));
+        let _ = client.set_int(PROP_LASER_STREAM_SYNC, 1);
+        let _ = client.set_int(PROP_BUTTON_LED, 1);
+        match cfg.mode {
+            WorkMode::LaserLines => {
+                // Constant blue ring while scanning in blue-laser mode
+                let _ = client.set_int(PROP_LED_LEVEL, 4);
+                // Exact CrealityScan Laser Lines activation: prop 3=1, prop 239=1, prop 151=1
+                let _ = client.set_int(PROP_LASER_POWER, cfg.laser_power.min(4) as i32);
+                let _ = client.set_int(PROP_EMITTER_ENABLE, 1);
+                let _ = client.set_int(PROP_LASER_ENABLE, 1);
+                let _ = client.set_int(PROP_LASER_STROBE, 1);
+            }
+            WorkMode::ChipScaleSpeckle | WorkMode::SensorBinnedSpeckle => {
+                // Constant purple ring while scanning in infrared mode
+                let _ = client.set_int(PROP_LED_LEVEL, 6);
+                let _ = client.set_int(PROP_LASER_ENABLE, 0);
+                let _ = client.set_int(PROP_LASER_STROBE, 0);
+                let _ = client.set_int(PROP_EMITTER_ENABLE, 1);
+            }
+        }
+    }
+
+    /// Enable or disable the active scan emitters (blue laser / NIR projector + marker LEDs)
+    /// while keeping V4L2 frames and HID buttons alive.
+    pub fn set_emitters_active(&self, active: bool) -> io::Result<()> {
+        let xu = XuHandle::open(&self.ir1_dev_path)?;
+        let client = OrbbecXuClient::new(&xu);
+        Self::apply_emitters(&client, &self.cfg, active);
+        Ok(())
     }
 
     /// Non-blocking poll for the next decoded camera or IMU packet.

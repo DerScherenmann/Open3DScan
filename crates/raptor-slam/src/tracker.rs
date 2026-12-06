@@ -231,6 +231,254 @@ pub fn icp_point_to_plane(
     })
 }
 
+/// Reason why real-time tracking dropped on a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackingLossReason {
+    InsufficientMarkers { seen: usize, required: usize },
+    InsufficientPoints { count: usize, required: usize },
+    HighRmsError { rms_mm: f64, limit_mm: f64 },
+    OutOfWorkingRange,
+    ExcessiveMotion { delta_mm: f64 },
+}
+
+impl std::fmt::Display for TrackingLossReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::InsufficientMarkers { seen, required } => {
+                write!(f, "too few markers ({seen}/{required})")
+            }
+            Self::InsufficientPoints { count, required } => {
+                write!(f, "too few surface points ({count}/{required})")
+            }
+            Self::HighRmsError { rms_mm, limit_mm } => {
+                write!(f, "ICP residual too high ({rms_mm:.2} > {limit_mm:.2} mm)")
+            }
+            Self::OutOfWorkingRange => write!(f, "target outside 150-400 mm working range"),
+            Self::ExcessiveMotion { delta_mm } => {
+                write!(f, "scanner moved too fast ({delta_mm:.1} mm/frame)")
+            }
+        }
+    }
+}
+
+/// Live tracking health state (mirrors `raptor_api::TrackingHealth`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackingState {
+    Idle,
+    Locked,
+    Degraded(TrackingLossReason),
+    Lost(TrackingLossReason),
+}
+
+/// Timestamped state-transition trace entry for diagnostics and post-scan review.
+#[derive(Debug, Clone)]
+pub struct TrackingEvent {
+    pub frame_index: u64,
+    pub timestamp_secs: f64,
+    pub from: TrackingState,
+    pub to: TrackingState,
+    pub message: String,
+}
+
+/// Per-frame tracking quality observation fed into `TrackingMonitor`.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTrackingObs {
+    pub valid_points: usize,
+    pub markers_seen: usize,
+    pub in_working_range: bool,
+    pub icp_rms_mm: Option<f64>,
+    pub motion_delta_mm: Option<f64>,
+}
+
+/// Configuration thresholds for tracking-loss detection and automatic relocalization.
+#[derive(Debug, Clone, Copy)]
+pub struct TrackingMonitorConfig {
+    pub require_markers: bool,
+    pub min_markers: usize,
+    pub min_points: usize,
+    pub max_icp_rms_mm: f64,
+    pub max_motion_mm: f64,
+    pub lost_after_bad_frames: u32,
+    pub relocalize_after_good_frames: u32,
+}
+
+impl Default for TrackingMonitorConfig {
+    fn default() -> Self {
+        Self {
+            require_markers: false,
+            min_markers: 3,
+            min_points: 20,
+            max_icp_rms_mm: 1.5,
+            max_motion_mm: 35.0,
+            lost_after_bad_frames: 3,
+            relocalize_after_good_frames: 2,
+        }
+    }
+}
+
+/// Stateful tracking-health monitor and event tracer.
+///
+/// Never aborts a scan on tracking loss: instead it transitions to `TrackingState::Lost`,
+/// freezes point integration (`update_frame` returns `false`), records a `TrackingEvent`,
+/// and automatically relocalizes once good frames return.
+#[derive(Debug, Clone)]
+pub struct TrackingMonitor {
+    cfg: TrackingMonitorConfig,
+    state: TrackingState,
+    consecutive_bad: u32,
+    consecutive_good: u32,
+    pub lost_count: u32,
+    pub relocalized_count: u32,
+    pub dropped_frames: u64,
+    pub trace: Vec<TrackingEvent>,
+}
+
+impl TrackingMonitor {
+    pub fn new(cfg: TrackingMonitorConfig) -> Self {
+        Self {
+            cfg,
+            state: TrackingState::Idle,
+            consecutive_bad: 0,
+            consecutive_good: 0,
+            lost_count: 0,
+            relocalized_count: 0,
+            dropped_frames: 0,
+            trace: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> TrackingState {
+        self.state
+    }
+
+    pub fn is_lost(&self) -> bool {
+        matches!(self.state, TrackingState::Lost(_))
+    }
+
+    pub fn reset(&mut self) {
+        self.state = TrackingState::Idle;
+        self.consecutive_bad = 0;
+        self.consecutive_good = 0;
+    }
+
+    fn evaluate_failure(&self, obs: &FrameTrackingObs) -> Option<TrackingLossReason> {
+        if let Some(delta) = obs.motion_delta_mm
+            && delta > self.cfg.max_motion_mm
+        {
+            return Some(TrackingLossReason::ExcessiveMotion { delta_mm: delta });
+        }
+        if let Some(rms) = obs.icp_rms_mm
+            && rms > self.cfg.max_icp_rms_mm
+        {
+            return Some(TrackingLossReason::HighRmsError {
+                rms_mm: rms,
+                limit_mm: self.cfg.max_icp_rms_mm,
+            });
+        }
+        if self.cfg.require_markers && obs.markers_seen < self.cfg.min_markers {
+            return Some(TrackingLossReason::InsufficientMarkers {
+                seen: obs.markers_seen,
+                required: self.cfg.min_markers,
+            });
+        }
+        if obs.valid_points < self.cfg.min_points {
+            return Some(TrackingLossReason::InsufficientPoints {
+                count: obs.valid_points,
+                required: self.cfg.min_points,
+            });
+        }
+        if !obs.in_working_range {
+            return Some(TrackingLossReason::OutOfWorkingRange);
+        }
+        None
+    }
+
+    fn record_transition(
+        &mut self,
+        frame_index: u64,
+        timestamp_secs: f64,
+        next: TrackingState,
+        message: String,
+    ) {
+        if self.state != next {
+            self.trace.push(TrackingEvent {
+                frame_index,
+                timestamp_secs,
+                from: self.state,
+                to: next,
+                message,
+            });
+            self.state = next;
+        }
+    }
+
+    /// Update monitor with latest frame observations.
+    /// Returns `true` if the frame is tracked and safe to integrate into the point cloud/TSDF;
+    /// returns `false` when tracking is lost so corrupted frames are frozen out without stopping the scan.
+    pub fn update_frame(
+        &mut self,
+        frame_index: u64,
+        timestamp_secs: f64,
+        obs: FrameTrackingObs,
+    ) -> bool {
+        if let Some(reason) = self.evaluate_failure(&obs) {
+            self.consecutive_good = 0;
+            self.consecutive_bad = self.consecutive_bad.saturating_add(1);
+            if self.consecutive_bad >= self.cfg.lost_after_bad_frames {
+                if !self.is_lost() {
+                    self.lost_count += 1;
+                }
+                self.dropped_frames += 1;
+                self.record_transition(
+                    frame_index,
+                    timestamp_secs,
+                    TrackingState::Lost(reason),
+                    format!("TRACKING LOST: {reason}"),
+                );
+                return false;
+            }
+            self.record_transition(
+                frame_index,
+                timestamp_secs,
+                TrackingState::Degraded(reason),
+                format!("Tracking degraded: {reason}"),
+            );
+            // Allow cautious integration only if we were already locked (not while recovering from Lost)
+            return !matches!(self.state, TrackingState::Lost(_));
+        }
+
+        self.consecutive_bad = 0;
+        self.consecutive_good = self.consecutive_good.saturating_add(1);
+        match self.state {
+            TrackingState::Lost(_) => {
+                if self.consecutive_good >= self.cfg.relocalize_after_good_frames {
+                    self.relocalized_count += 1;
+                    self.record_transition(
+                        frame_index,
+                        timestamp_secs,
+                        TrackingState::Locked,
+                        "Tracking relocalized — resuming fusion".to_string(),
+                    );
+                    true
+                } else {
+                    self.dropped_frames += 1;
+                    false
+                }
+            }
+            TrackingState::Idle | TrackingState::Degraded(_) => {
+                self.record_transition(
+                    frame_index,
+                    timestamp_secs,
+                    TrackingState::Locked,
+                    "Tracking locked".to_string(),
+                );
+                true
+            }
+            TrackingState::Locked => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +537,53 @@ mod tests {
         for i in 0..3 {
             assert!((res.pose.t[i] - gt.t[i]).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn tracking_monitor_freezes_on_loss_and_relocalizes() {
+        let mut mon = TrackingMonitor::new(TrackingMonitorConfig {
+            require_markers: true,
+            min_markers: 3,
+            min_points: 20,
+            lost_after_bad_frames: 2,
+            relocalize_after_good_frames: 2,
+            ..Default::default()
+        });
+        let good = FrameTrackingObs {
+            valid_points: 500,
+            markers_seen: 5,
+            in_working_range: true,
+            icp_rms_mm: Some(0.1),
+            motion_delta_mm: Some(1.0),
+        };
+        let bad_markers = FrameTrackingObs {
+            valid_points: 500,
+            markers_seen: 1,
+            in_working_range: true,
+            icp_rms_mm: None,
+            motion_delta_mm: None,
+        };
+
+        assert!(mon.update_frame(1, 0.1, good));
+        assert_eq!(mon.state(), TrackingState::Locked);
+
+        // 1st bad frame -> Degraded
+        assert!(mon.update_frame(2, 0.2, bad_markers));
+        assert!(matches!(mon.state(), TrackingState::Degraded(_)));
+
+        // 2nd bad frame -> Lost (freezes integration, never aborts)
+        assert!(!mon.update_frame(3, 0.3, bad_markers));
+        assert!(mon.is_lost());
+        assert_eq!(mon.lost_count, 1);
+
+        // 1st good frame after loss -> still waiting for relocalize_after_good_frames
+        assert!(!mon.update_frame(4, 0.4, good));
+        assert!(mon.is_lost());
+
+        // 2nd good frame -> relocalized!
+        assert!(mon.update_frame(5, 0.5, good));
+        assert_eq!(mon.state(), TrackingState::Locked);
+        assert_eq!(mon.relocalized_count, 1);
+        assert_eq!(mon.trace.len(), 4);
     }
 }

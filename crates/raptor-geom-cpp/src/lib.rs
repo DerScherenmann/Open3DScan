@@ -47,6 +47,44 @@ unsafe extern "C" {
     ) -> usize;
 }
 
+/// Dynamic smoothing strength presets (volume-preserving Taubin parameters).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SmoothStrength {
+    /// Light de-noising preserving crisp metrology edges (`2` iters, `λ=0.35, μ=-0.37`).
+    Low,
+    /// Balanced surface fairing (`5` iters, `λ=0.50, μ=-0.53`).
+    Medium,
+    /// Strong smoothing for organic/noisy scans (`12` iters, `λ=0.60, μ=-0.64`).
+    High,
+    /// Explicit Taubin parameters.
+    Custom { iterations: u32, lambda: f32, mu: f32 },
+}
+
+impl SmoothStrength {
+    pub fn params(self) -> (u32, f32, f32) {
+        match self {
+            Self::Low => (2, 0.35, -0.37),
+            Self::Medium => (5, 0.50, -0.53),
+            Self::High => (12, 0.60, -0.64),
+            Self::Custom {
+                iterations,
+                lambda,
+                mu,
+            } => (iterations, lambda, mu),
+        }
+    }
+}
+
+/// Apply volume-preserving Taubin smoothing using a [`SmoothStrength`] preset.
+pub fn taubin_smooth_preset(
+    vertices: &mut [[f32; 3]],
+    indices: &[[u32; 3]],
+    strength: SmoothStrength,
+) {
+    let (iterations, lambda, mu) = strength.params();
+    taubin_smooth(vertices, indices, iterations, lambda, mu);
+}
+
 /// Apply volume-preserving Taubin smoothing (`lambda ≈ 0.5`, `mu ≈ -0.53`) in-place.
 pub fn taubin_smooth(
     vertices: &mut [[f32; 3]],
@@ -125,17 +163,16 @@ pub fn fill_holes(
     added_t
 }
 
-/// Decimate a triangle mesh to approximately `keep_ratio` (`0.05..=1.0`) of its original
-/// triangle count using Garland-Heckbert Quadric Error Metrics (QEM) in C++20.
-pub fn decimate_qem(
+/// Decimate a triangle mesh to an exact `target_triangles` budget using C++20 QEM edge collapse.
+pub fn decimate_qem_to_target(
     vertices: &[[f32; 3]],
     indices: &[[u32; 3]],
-    keep_ratio: f32,
+    target_triangles: usize,
 ) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    if vertices.is_empty() || indices.is_empty() || keep_ratio >= 0.999 {
+    if vertices.is_empty() || indices.is_empty() || target_triangles >= indices.len() {
         return (vertices.to_vec(), indices.to_vec());
     }
-    let target = ((indices.len() as f32) * keep_ratio.clamp(0.05, 1.0)).max(4.0) as usize;
+    let target = target_triangles.max(4);
     let mut out_v = vec![[0.0f32; 3]; vertices.len()];
     let mut out_i = vec![[0u32; 3]; indices.len()];
     let mut out_v_count = 0usize;
@@ -155,6 +192,20 @@ pub fn decimate_qem(
     out_v.truncate(out_v_count);
     out_i.truncate(out_t_count);
     (out_v, out_i)
+}
+
+/// Decimate a triangle mesh to approximately `keep_ratio` (`0.05..=1.0`) of its original
+/// triangle count using Garland-Heckbert Quadric Error Metrics (QEM) in C++20.
+pub fn decimate_qem(
+    vertices: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    keep_ratio: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    if vertices.is_empty() || indices.is_empty() || keep_ratio >= 0.999 {
+        return (vertices.to_vec(), indices.to_vec());
+    }
+    let target = ((indices.len() as f32) * keep_ratio.clamp(0.05, 1.0)).max(4.0) as usize;
+    decimate_qem_to_target(vertices, indices, target)
 }
 
 #[cfg(test)]
@@ -207,8 +258,10 @@ mod tests {
             }
         }
         let orig = tris.len(); // 162 tris
-        let (dv, dt) = decimate_qem(&verts, &tris, 0.4);
+        let (dv, dt) = decimate_qem_to_target(&verts, &tris, 60);
         assert!(dt.len() < orig && dt.len() >= 10, "orig={orig}, dec={}", dt.len());
         assert!(!dv.is_empty());
+        let mut sm = dv.clone();
+        taubin_smooth_preset(&mut sm, &dt, SmoothStrength::Medium);
     }
 }

@@ -154,6 +154,114 @@ pub fn write_dxf_cross_section<W: Write>(mut w: W, points_2d: &[[f64; 2]]) -> io
     w.flush()
 }
 
+/// Write a self-contained binary glTF 2.0 (`.glb`) triangle mesh (compatible with Blender,
+/// Three.js, and standard 3D viewers).
+pub fn write_glb_mesh<W: Write>(
+    mut w: W,
+    vertices: &[[f32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    indices: &[[u32; 3]],
+) -> io::Result<()> {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for p in vertices {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+    }
+    if vertices.is_empty() {
+        min_p = [0.0; 3];
+        max_p = [0.0; 3];
+    }
+
+    let pos_bytes = vertices.len() * 12;
+    let has_normals = normals.is_some_and(|n| n.len() == vertices.len());
+    let nrm_bytes = if has_normals { vertices.len() * 12 } else { 0 };
+    let idx_count = indices.len() * 3;
+    let idx_bytes = idx_count * 4;
+
+    let mut bin = Vec::with_capacity(pos_bytes + nrm_bytes + idx_bytes + 4);
+    for p in vertices {
+        for &c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let nrm_off = bin.len();
+    if let Some(ns) = normals.filter(|_| has_normals) {
+        for n in ns {
+            for &c in n {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    let idx_off = bin.len();
+    for tri in indices {
+        for &i in tri {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let json = if has_normals {
+        format!(
+            r#"{{"asset":{{"version":"2.0","generator":"CrealityRaptorReverse"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2}}]}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":2,"componentType":5125,"count":{},"type":"SCALAR"}}]}}"#,
+            bin.len(),
+            pos_bytes,
+            nrm_off,
+            nrm_bytes,
+            idx_off,
+            idx_bytes,
+            vertices.len(),
+            min_p[0],
+            min_p[1],
+            min_p[2],
+            max_p[0],
+            max_p[1],
+            max_p[2],
+            vertices.len(),
+            idx_count
+        )
+    } else {
+        format!(
+            r#"{{"asset":{{"version":"2.0","generator":"CrealityRaptorReverse"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5125,"count":{},"type":"SCALAR"}}]}}"#,
+            bin.len(),
+            pos_bytes,
+            idx_off,
+            idx_bytes,
+            vertices.len(),
+            min_p[0],
+            min_p[1],
+            min_p[2],
+            max_p[0],
+            max_p[1],
+            max_p[2],
+            idx_count
+        )
+    };
+
+    let mut json_bytes = json.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    w.write_all(b"glTF")?;
+    w.write_all(&2u32.to_le_bytes())?;
+    w.write_all(&(total_len as u32).to_le_bytes())?;
+    // JSON chunk
+    w.write_all(&(json_bytes.len() as u32).to_le_bytes())?;
+    w.write_all(&0x4E4F_534Au32.to_le_bytes())?; // "JSON"
+    w.write_all(&json_bytes)?;
+    // BIN chunk
+    w.write_all(&(bin.len() as u32).to_le_bytes())?;
+    w.write_all(&0x004E_4942u32.to_le_bytes())?; // "BIN\0"
+    w.write_all(&bin)?;
+    w.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +285,17 @@ mod tests {
         let mut out = Vec::new();
         write_stl_binary(&mut out, &verts, &tris).unwrap();
         assert_eq!(out.len(), 80 + 4 + 50);
+    }
+
+    #[test]
+    fn binary_glb_magic_and_total_length() {
+        let verts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let nrms = [[0.0, 0.0, 1.0]; 3];
+        let tris = [[0, 1, 2]];
+        let mut out = Vec::new();
+        write_glb_mesh(&mut out, &verts, Some(&nrms), &tris).unwrap();
+        assert_eq!(&out[0..4], b"glTF");
+        let declared = u32::from_le_bytes([out[8], out[9], out[10], out[11]]) as usize;
+        assert_eq!(declared, out.len());
     }
 }

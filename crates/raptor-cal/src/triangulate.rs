@@ -234,6 +234,64 @@ pub fn extract_vertical_stripes_gray_gravity(
     rows
 }
 
+/// Triangulate a row of extracted vertical laser stripe peaks against the calibrated laser planes.
+///
+/// Handles both full 7-line rows (1-to-1 ordered match) and partial/occluded rows (1..N peaks)
+/// by matching each peak monotonically to the plane whose ray intersection lies closest to the
+/// nominal working distance (`275 mm`) within `[z_min_mm, z_max_mm]`.
+pub fn triangulate_row_peaks(
+    peaks: &[VerticalStripePeak],
+    k: &CameraIntrinsics,
+    d: &BrownDistortion,
+    planes: &[LaserPlane],
+    z_min_mm: f64,
+    z_max_mm: f64,
+) -> Vec<[f64; 3]> {
+    if peaks.is_empty() || planes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(peaks.len().min(planes.len()));
+
+    if peaks.len() == planes.len() {
+        for (plane, peak) in planes.iter().zip(peaks.iter()) {
+            if let Some(pt) = triangulate_laser_pixel(peak.subpixel_col, peak.row as f64, k, d, plane)
+                && pt[2] >= z_min_mm
+                && pt[2] <= z_max_mm
+            {
+                out.push(pt);
+            }
+        }
+        return out;
+    }
+
+    // Partial or noisy row: assign each peak monotonically to the best matching plane
+    let nominal_z = 275.0f64;
+    let mut next_plane = 0usize;
+    for peak in peaks {
+        if next_plane >= planes.len() {
+            break;
+        }
+        let ray = undistort_pixel(peak.subpixel_col, peak.row as f64, k, d);
+        let mut best: Option<(usize, [f64; 3], f64)> = None;
+        for (pi, plane) in planes.iter().enumerate().skip(next_plane) {
+            if let Some(pt) = intersect_ray_plane(ray, plane)
+                && pt[2] >= z_min_mm
+                && pt[2] <= z_max_mm
+            {
+                let cost = (pt[2] - nominal_z).abs();
+                if best.is_none_or(|(_, _, c)| cost < c) {
+                    best = Some((pi, pt, cost));
+                }
+            }
+        }
+        if let Some((pi, pt, _)) = best {
+            out.push(pt);
+            next_plane = pi + 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

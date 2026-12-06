@@ -19,6 +19,65 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
+/// Physical buttons on the back of the CR-Scan Raptor (HID report `0x02`, magic `0x4321`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaptorButton {
+    /// Center Start / Pause button (code `1`).
+    StartPause,
+    /// Brightness / exposure `-` button (code `2`).
+    BrightnessDown,
+    /// Brightness / exposure `+` button (code `3`).
+    BrightnessUp,
+    /// Viewport Zoom `+` button (code `4`).
+    ZoomIn,
+    /// Viewport Zoom `-` button (code `5`).
+    ZoomOut,
+}
+
+/// Decoded hardware button press event from `/dev/hidraw*` (`pkt[0] == 0x02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonEvent {
+    pub button: RaptorButton,
+    pub sequence: u32,
+    pub action: u16,
+}
+
+impl ButtonEvent {
+    /// Decode a 248-byte HID report `0x02` button event packet.
+    ///
+    /// Verified layout (little-endian):
+    /// - `pkt[0] == 0x02`
+    /// - `pkt[8..12] == 0x00004321`
+    /// - `pkt[12..16]`: monotonic sequence counter (`u32`)
+    /// - `pkt[16..18]`: button code (`1=StartPause, 2=BrightnessDown, 3=BrightnessUp, 4=ZoomIn, 5=ZoomOut`)
+    /// - `pkt[18..20]`: action (`1=press`)
+    pub fn decode_raw(pkt: &[u8]) -> Option<Self> {
+        if pkt.len() < 20 || pkt[0] != 0x02 {
+            return None;
+        }
+        let magic = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        if magic != 0x0000_4321 {
+            return None;
+        }
+        let sequence = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+        let code = u16::from_le_bytes([pkt[16], pkt[17]]);
+        let action = u16::from_le_bytes([pkt[18], pkt[19]]);
+        let button = match code {
+            1 => RaptorButton::StartPause,
+            2 => RaptorButton::BrightnessDown,
+            3 => RaptorButton::BrightnessUp,
+            4 => RaptorButton::ZoomIn,
+            5 => RaptorButton::ZoomOut,
+            _ => return None,
+        };
+        Some(Self {
+            button,
+            sequence,
+            action,
+        })
+    }
+}
+
 /// Parsed IMU sample from an Orbbec/Raptor HID interrupt packet.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ImuSample {
@@ -103,5 +162,57 @@ mod tests {
     #[test]
     fn hidraw_descriptor_struct_matches_abi() {
         assert_eq!(size_of::<HidrawReportDescriptor>(), 4100);
+    }
+
+    #[test]
+    fn decodes_all_five_raptor_buttons() {
+        let cases: [([u8; 24], RaptorButton, u32); 5] = [
+            (
+                [
+                    0x02, 0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x07,
+                    0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x1e, 0xcd, 0x42, 0x0b,
+                ],
+                RaptorButton::StartPause,
+                7,
+            ),
+            (
+                [
+                    0x02, 0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x08,
+                    0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x80, 0x2f, 0xbc, 0xe5,
+                ],
+                RaptorButton::ZoomIn,
+                8,
+            ),
+            (
+                [
+                    0x02, 0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x09,
+                    0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00, 0x7b, 0x48, 0xaa, 0x91,
+                ],
+                RaptorButton::ZoomOut,
+                9,
+            ),
+            (
+                [
+                    0x02, 0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x0a,
+                    0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x44, 0x10, 0x4e, 0x3a,
+                ],
+                RaptorButton::BrightnessUp,
+                10,
+            ),
+            (
+                [
+                    0x02, 0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x0b,
+                    0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0xbf, 0x77, 0x58, 0x4e,
+                ],
+                RaptorButton::BrightnessDown,
+                11,
+            ),
+        ];
+        for (pkt, expected_btn, expected_seq) in cases {
+            let ev = ButtonEvent::decode_raw(&pkt).expect("button packet decoded");
+            assert_eq!(ev.button, expected_btn);
+            assert_eq!(ev.sequence, expected_seq);
+            assert_eq!(ev.action, 1);
+        }
     }
 }
