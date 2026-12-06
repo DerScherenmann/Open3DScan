@@ -8,6 +8,8 @@ pub mod discovery;
 pub mod hid;
 pub mod orbbec_xu;
 pub mod rle;
+pub mod session;
+pub mod texture;
 pub mod v4l2;
 pub mod xu;
 

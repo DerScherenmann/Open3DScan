@@ -14,10 +14,9 @@ use raptor_slam::{Pose3, TsdfVolume, metrology};
 use raptor_usb::discovery::{self, CameraRole, RaptorDevice};
 use raptor_usb::hid::HidImu;
 use raptor_usb::orbbec_xu::{
-    self, OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_EMITTER_ENABLE, PROP_LASER_ENABLE,
-    PROP_LASER_EXPOSURE, PROP_LASER_POWER, PROP_LASER_STREAM_SYNC, PROP_LASER_STROBE,
-    PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE, PROP_RAW_IMU_CFG, PROP_VERSION_INFO,
-    PROP_WORK_MODE, WorkMode,
+    self, OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_LASER_ENABLE, PROP_LASER_EXPOSURE,
+    PROP_LASER_POWER, PROP_LASER_STREAM_SYNC, PROP_LASER_STROBE, PROP_LED_LEVEL, PROP_RAW_BASELINE,
+    PROP_RAW_CALIB_TABLE, PROP_RAW_IMU_CFG, PROP_VERSION_INFO, PROP_WORK_MODE, WorkMode,
 };
 use raptor_usb::rle;
 use raptor_usb::v4l2::{FOURCC_GREY, FOURCC_MJPG, V4l2Camera, fourcc_to_string};
@@ -37,6 +36,7 @@ fn print_usage() {
          \x20 raptor-cli record <OUT.raptor-raw> [--frames N] # Record raw IR1 frames for offline replay\n\
          \x20 raptor-cli demo-pipeline [DIR]   # Offline end-to-end TSDF -> C++20 mesh/smooth -> PLY/STL/OBJ/DXF\n\
          \x20 raptor-cli laser on|off          # Toggle blue laser emitter safely\n\
+         \x20 raptor-cli prop get|set <ID> [V] # Read or write a single Orbbec XU int property\n\
          \x20 raptor-cli xu-probe [--cam ir1|ir2|rgb] [--read-cur]\n\
          \x20 raptor-cli hid-info [--packets N]\n\
          \x20 raptor-cli grab [--cam ir1|ir2|rgb] [--frames N] [--out FILE]\n"
@@ -767,6 +767,36 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_prop(args: &[String]) -> Result<(), String> {
+    let op = args.first().map(String::as_str).ok_or("Usage: raptor-cli prop get|set <ID> [VAL]")?;
+    let id: u32 = args
+        .get(1)
+        .ok_or("Missing property ID")?
+        .parse()
+        .map_err(|_| "Invalid property ID")?;
+    let dev = require_device()?;
+    let cam = dev.camera(CameraRole::Ir1).ok_or("IR1 camera not found")?;
+    let xu = XuHandle::open(&cam.dev_path).map_err(|e| e.to_string())?;
+    let client = OrbbecXuClient::new(&xu);
+    match op {
+        "get" => {
+            let v = client.get_int(id).map_err(|e| e.to_string())?;
+            println!("prop {id} = {v}");
+        }
+        "set" => {
+            let val: i32 = args
+                .get(2)
+                .ok_or("Missing value")?
+                .parse()
+                .map_err(|_| "Invalid integer value")?;
+            client.set_int(id, val).map_err(|e| e.to_string())?;
+            println!("prop {id} <- {val}");
+        }
+        _ => return Err("Expected 'get' or 'set'".into()),
+    }
+    Ok(())
+}
+
 fn cmd_laser(args: &[String]) -> Result<(), String> {
     let state = args
         .first()
@@ -804,8 +834,9 @@ fn cmd_laser(args: &[String]) -> Result<(), String> {
         .set_int(PROP_LASER_ENABLE, 0)
         .map_err(|e| format!("set prop 239 off failed: {e}"))?;
     if en == 0 {
-        let _ = client.set_int(PROP_LASER_STROBE, 0);
-        let _ = client.set_int(PROP_EMITTER_ENABLE, 0);
+        client.stop_emitters();
+        println!("All emitters turned off cleanly.");
+        return Ok(());
     }
     println!("Blue laser set to {state} (prop 158={en}, white LEDs prop 192=0)");
     Ok(())
@@ -828,6 +859,7 @@ fn main() -> ExitCode {
         "record" => cmd_record(&args[1..]),
         "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
         "laser" => cmd_laser(&args[1..]),
+        "prop" => cmd_prop(&args[1..]),
         "xu-probe" => cmd_xu_probe(&args[1..]),
         "hid-info" => cmd_hid_info(&args[1..]),
         "grab" => cmd_grab(&args[1..]),

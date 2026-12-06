@@ -5,6 +5,7 @@ pub mod board;
 pub mod geometry;
 pub mod model;
 pub mod orbbec_flash;
+pub mod texture;
 pub mod triangulate;
 
 pub use board::CalibrationBoard;

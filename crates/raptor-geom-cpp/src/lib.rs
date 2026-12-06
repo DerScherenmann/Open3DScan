@@ -34,6 +34,17 @@ unsafe extern "C" {
         out_new_indices_tri: *mut u32,
         max_new_triangles: usize,
     ) -> usize;
+
+    fn raptor_decimate_qem(
+        positions_xyz: *const f32,
+        vertex_count: usize,
+        indices_tri: *const u32,
+        triangle_count: usize,
+        target_triangle_count: usize,
+        out_vertices_xyz: *mut f32,
+        out_vertex_count: *mut usize,
+        out_indices_tri: *mut u32,
+    ) -> usize;
 }
 
 /// Apply volume-preserving Taubin smoothing (`lambda ≈ 0.5`, `mu ≈ -0.53`) in-place.
@@ -114,6 +125,38 @@ pub fn fill_holes(
     added_t
 }
 
+/// Decimate a triangle mesh to approximately `keep_ratio` (`0.05..=1.0`) of its original
+/// triangle count using Garland-Heckbert Quadric Error Metrics (QEM) in C++20.
+pub fn decimate_qem(
+    vertices: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    keep_ratio: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    if vertices.is_empty() || indices.is_empty() || keep_ratio >= 0.999 {
+        return (vertices.to_vec(), indices.to_vec());
+    }
+    let target = ((indices.len() as f32) * keep_ratio.clamp(0.05, 1.0)).max(4.0) as usize;
+    let mut out_v = vec![[0.0f32; 3]; vertices.len()];
+    let mut out_i = vec![[0u32; 3]; indices.len()];
+    let mut out_v_count = 0usize;
+
+    let out_t_count = unsafe {
+        raptor_decimate_qem(
+            vertices.as_ptr() as *const f32,
+            vertices.len(),
+            indices.as_ptr() as *const u32,
+            indices.len(),
+            target,
+            out_v.as_mut_ptr() as *mut f32,
+            &mut out_v_count,
+            out_i.as_mut_ptr() as *mut u32,
+        )
+    };
+    out_v.truncate(out_v_count);
+    out_i.truncate(out_t_count);
+    (out_v, out_i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +187,28 @@ mod tests {
         let nrms = recompute_normals(&verts, &tris);
         assert_eq!(nrms.len(), 9);
         taubin_smooth(&mut verts, &tris, 2, 0.5, -0.53);
+    }
+
+    #[test]
+    fn cpp20_qem_decimate_reduces_grid_mesh_cleanly() {
+        let n = 10u32;
+        let mut verts = Vec::new();
+        for y in 0..n {
+            for x in 0..n {
+                verts.push([x as f32 * 2.0, y as f32 * 2.0, 0.0]);
+            }
+        }
+        let mut tris = Vec::new();
+        for y in 0..(n - 1) {
+            for x in 0..(n - 1) {
+                let i = y * n + x;
+                tris.push([i, i + 1, i + n]);
+                tris.push([i + 1, i + n + 1, i + n]);
+            }
+        }
+        let orig = tris.len(); // 162 tris
+        let (dv, dt) = decimate_qem(&verts, &tris, 0.4);
+        assert!(dt.len() < orig && dt.len() >= 10, "orig={orig}, dec={}", dt.len());
+        assert!(!dv.is_empty());
     }
 }

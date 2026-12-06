@@ -4,6 +4,7 @@
 pub mod editing;
 pub mod math;
 pub mod metrology;
+pub mod multiscan;
 pub mod tracker;
 pub mod tsdf;
 

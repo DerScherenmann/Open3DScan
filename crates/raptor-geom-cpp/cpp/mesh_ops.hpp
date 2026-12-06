@@ -40,4 +40,18 @@ size_t raptor_fill_holes(
     size_t max_new_triangles
 );
 
+/// Quadric Error Metric (QEM) edge-collapse mesh decimation.
+/// Compacts decimated vertices/triangles into `out_vertices_xyz` and `out_indices_tri`,
+/// returning the resulting triangle count.
+size_t raptor_decimate_qem(
+    const float* positions_xyz,
+    size_t vertex_count,
+    const uint32_t* indices_tri,
+    size_t triangle_count,
+    size_t target_triangle_count,
+    float* out_vertices_xyz,
+    size_t* out_vertex_count,
+    uint32_t* out_indices_tri
+);
+
 } // extern "C"

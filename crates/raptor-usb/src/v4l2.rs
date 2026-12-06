@@ -15,6 +15,7 @@ const VIDIOC_QBUF: u64 = 0xc058_560f;
 const VIDIOC_DQBUF: u64 = 0xc058_5611;
 const VIDIOC_STREAMON: u64 = 0x4004_5612;
 const VIDIOC_STREAMOFF: u64 = 0x4004_5613;
+const VIDIOC_S_PARM: u64 = 0xc0cc_5616;
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
@@ -55,6 +56,16 @@ struct V4l2Format {
     _pad: u32,
     pix: V4l2PixFormat,
     _raw_tail: [u8; 200 - 48],
+}
+
+#[repr(C)]
+struct V4l2StreamParm {
+    type_: u32,
+    capability: u32,
+    capturemode: u32,
+    tpf_numerator: u32,
+    tpf_denominator: u32,
+    _tail: [u8; 204 - 20],
 }
 
 #[repr(C)]
@@ -162,6 +173,20 @@ impl V4l2Camera {
         })
     }
 
+    /// Request a target capture frame rate (e.g., `50` fps at `1920x1200` or `60` fps at `1520x1200`).
+    /// Returns the actual `(numerator, denominator)` accepted by the camera.
+    pub fn set_fps(&self, fps: u32) -> io::Result<(u32, u32)> {
+        let mut parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
+        parm.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        parm.tpf_numerator = 1;
+        parm.tpf_denominator = fps.max(1);
+        let ret = unsafe { ioctl(self.file.as_raw_fd(), VIDIOC_S_PARM, &mut parm) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((parm.tpf_numerator, parm.tpf_denominator))
+    }
+
     /// Stream and capture `count` frames via V4L2 mmap, cleanly stopping streaming afterward.
     pub fn capture_frames(&self, count: usize) -> io::Result<Vec<CapturedFrame>> {
         let format = self.get_format()?;
@@ -240,6 +265,90 @@ impl V4l2Camera {
         cleanup_mmap(&mappings);
         Ok(frames)
     }
+
+    /// Continuous zero-churn V4L2 mmap streaming loop until `stop` becomes `true`.
+    ///
+    /// Keeps the 4 kernel mmap ring buffers active without per-frame `STREAMON`/`STREAMOFF`
+    /// overhead, delivering full 50/60 fps camera frames to `on_frame`.
+    pub fn stream_loop(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        mut on_frame: impl FnMut(CapturedFrame),
+    ) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let format = self.get_format()?;
+        let fd = self.file.as_raw_fd();
+
+        let mut req = V4l2RequestBuffers {
+            count: 4,
+            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            memory: V4L2_MEMORY_MMAP,
+            capabilities: 0,
+            flags: 0,
+            reserved: [0; 3],
+        };
+        if unsafe { ioctl(fd, VIDIOC_REQBUFS, &mut req) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut mappings: Vec<(*mut c_void, usize)> = Vec::new();
+        for i in 0..req.count {
+            let mut buf = zero_v4l2_buffer(i);
+            if unsafe { ioctl(fd, VIDIOC_QUERYBUF, &mut buf) } < 0 {
+                cleanup_mmap(&mappings);
+                return Err(io::Error::last_os_error());
+            }
+            let ptr = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    buf.length as usize,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    buf.m_offset as i64,
+                )
+            };
+            if ptr == MAP_FAILED {
+                cleanup_mmap(&mappings);
+                return Err(io::Error::last_os_error());
+            }
+            mappings.push((ptr, buf.length as usize));
+            if unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
+                cleanup_mmap(&mappings);
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        let mut stream_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if unsafe { ioctl(fd, VIDIOC_STREAMON, &mut stream_type) } < 0 {
+            cleanup_mmap(&mappings);
+            return Err(io::Error::last_os_error());
+        }
+
+        while !stop.load(Ordering::Relaxed) {
+            let mut buf = zero_v4l2_buffer(0);
+            if unsafe { ioctl(fd, VIDIOC_DQBUF, &mut buf) } < 0 {
+                break;
+            }
+            let (ptr, map_len) = mappings[buf.index as usize];
+            let used = (buf.bytesused as usize).min(map_len);
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, used) };
+            on_frame(CapturedFrame {
+                format,
+                sequence: buf.sequence,
+                timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
+                data: slice.to_vec(),
+            });
+            if unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
+                break;
+            }
+        }
+
+        let _ = unsafe { ioctl(fd, VIDIOC_STREAMOFF, &mut stream_type) };
+        cleanup_mmap(&mappings);
+        Ok(())
+    }
 }
 
 fn cleanup_mmap(mappings: &[(*mut c_void, usize)]) {
@@ -277,5 +386,7 @@ mod tests {
         assert_eq!(offset_of!(V4l2Buffer, memory), 60);
         assert_eq!(offset_of!(V4l2Buffer, m_offset), 64);
         assert_eq!(offset_of!(V4l2Buffer, length), 72);
+        assert_eq!(size_of::<V4l2StreamParm>(), 204);
+        assert_eq!(offset_of!(V4l2StreamParm, tpf_numerator), 12);
     }
 }
