@@ -35,4 +35,14 @@ Each 1680-byte entry (Entry `i` starts at `0x3c + i * 0x0690`, payload offsets r
 | `0x0e4` | 32 | `8×f32` | **RGB** Brown-Conrady distortion (`k1..k6, p1, p2`) |
 | `0x104` | 48 | `9×f32, 3×f32` | Stereo extrinsics **IR1 -> IR2** (`R`, `t` mm; `||t|| ≈ 131.27 mm`) |
 | `0x134` | 48 | `9×f32, 3×f32` | Extrinsics **IR1 -> RGB** (`R`, `t` mm) |
-| `0x164` | `7 × 40` | `7 × [f32; 10]` | **7 parallel blue laser planes** (40-byte records; first 4 floats active) |
+| `0x164` | `7 × 40` | `7 × [f32; 10]` | **7 parallel blue laser sheets** (40-byte records; first 4 floats active: `[c0, c1, c2, c3]`) |
+| `0x664` | 36 | `9×f32` | Essential matrix `E = [t]_x R` (`IR1 -> IR2`, row-major) |
+| `0x688` | 36 | `9×f32` | Fundamental matrix `F = K_IR2^{-T} E K_IR1^{-1}` (row-major) |
+
+### Verified Laser Sheet Equation & Raw Frame Mapping
+- **Laser sheet surface (IR1 frame, mm)**: `x = c0 * y^2 + c1 * y + c2 * z + c3`.
+  Including the quadratic `c0 * y^2` curvature term reduces stereo stripe residuals from `0.124 mm` to `0.050 mm` (median stereo reprojection `0.165 px` across visible sheets).
+- **Camera assignment verified by `E` and `F`**: `0x068` is `IR1`, `0x09c` is `IR2`, and `0x104` is `IR1 -> IR2` (`max |E_blob - [t]_x R| < 1e-5`, `max |F_blob - K2^{-T} E K1^{-1}| < 1e-7`).
+- **Raw laser V4L2 mapping**: Unrectified `1920x1200` `GREY` laser streams from V4L2 (`cam1` = Interface 0/1, `cam2` = Interface 2/3) are swapped and horizontally mirrored relative to `flash_0x200000`:
+  `IR1 = flipX(cam2)` and `IR2 = flipX(cam1)` (`u_cal = (width - 1) - u_raw`).
+  Rectified NIR streams (`prop_4026`/`prop_4027`) already match `(cam1, cam2)` directly without swap or mirror.

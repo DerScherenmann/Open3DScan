@@ -1,15 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/raptor-api",
-    "crates/raptor-usb",
-    "crates/raptor-cal",
-    "crates/raptor-gpu",
-    "crates/raptor-slam",
-    "crates/raptor-geom-cpp",
-    "crates/raptor-io",
-    "crates/raptor-cli",
-    "crates/raptor-app",
+    "crates/scan-api",
+    "crates/scan-cal",
+    "crates/scan-driver",
+    "crates/scan-compute",
+    "crates/scan-slam",
+    "crates/scan-geom",
+    "crates/scan-io",
+    "crates/scan-backend",
+    "crates/scan-cli",
+    "crates/scan-app",
 ]
 
 [workspace.package]

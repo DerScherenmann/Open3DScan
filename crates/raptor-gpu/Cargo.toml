@@ -1,8 +1,0 @@
-[package]
-name = "raptor-gpu"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-raptor-api = { path = "../raptor-api" }

@@ -1,0 +1,184 @@
+//! The live backend owns capture/reconstruction on a Rust worker; the UI only consumes snapshots.
+use super::live::LiveScannerBackend;
+use super::performance::Stage;
+use scan_api::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+enum Request {
+    Command(UiCommand, Instant),
+    Snapshot,
+    Stop,
+}
+struct Snapshot {
+    state: AppStateSnapshot,
+    events: Vec<BackendEvent>,
+    previews: [Option<CameraPreviewFrame>; 3],
+    clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
+    meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
+}
+pub struct WorkerBackend {
+    tx: SyncSender<Request>,
+    rx: Receiver<Snapshot>,
+    worker: Option<JoinHandle<()>>,
+    data: Snapshot,
+    pending: bool,
+}
+impl WorkerBackend {
+    pub fn new() -> Self {
+        let (tx, requests) = mpsc::sync_channel(128);
+        let (snapshots, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let mut backend = LiveScannerBackend::new();
+            let mut last = Instant::now();
+            let mut revisions = HashMap::new();
+            let mut mesh_revisions = HashMap::new();
+            loop {
+                // After a bounded capture slice, check commands immediately before
+                // continuing the backlog. Only an idle capture queue needs a wait.
+                let timeout = if backend.capture_yielded {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(2)
+                };
+                let request = match requests.recv_timeout(timeout) {
+                    Ok(r) => Some(r),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => break,
+                };
+                if matches!(request, Some(Request::Stop)) {
+                    break;
+                }
+                if let Some(Request::Command(c, queued)) = request.as_ref() {
+                    backend.record_timing(Stage::CommandWait, queued.elapsed());
+                    let start = Instant::now();
+                    let result = backend.send(c.clone());
+                    backend.record_timing(Stage::CommandRun, start.elapsed());
+                    if let Err(e) = result {
+                        backend.report_error(e);
+                    }
+                }
+                let now = Instant::now();
+                backend.tick((now - last).as_secs_f32());
+                last = now;
+                if matches!(request, Some(Request::Snapshot)) {
+                    let start = Instant::now();
+                    let state = backend.snapshot();
+                    let mut clouds = HashMap::new();
+                    let mut meshes = HashMap::new();
+                    for n in &state.scene {
+                        if let Some(b) = backend.point_cloud_arc(n.id)
+                            && revisions.get(&n.id) != Some(&b.revision)
+                        {
+                            revisions.insert(n.id, b.revision);
+                            clouds.insert(n.id, b);
+                        }
+                        if let Some(b) = backend.mesh_arc(n.id)
+                            && mesh_revisions.get(&n.id) != Some(&b.revision)
+                        {
+                            mesh_revisions.insert(n.id, b.revision);
+                            meshes.insert(n.id, b);
+                        }
+                    }
+                    let previews = [PreviewCamera::Ir1, PreviewCamera::Ir2, PreviewCamera::Rgb]
+                        .map(|c| backend.camera_preview(c).cloned());
+                    backend.record_timing(Stage::SnapshotCopy, start.elapsed());
+                    if snapshots
+                        .send(Snapshot {
+                            state,
+                            events: backend.poll_events(),
+                            previews,
+                            clouds,
+                            meshes,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                backend.report_performance();
+            }
+            if let Err(e) = backend.send(UiCommand::Capture(CaptureCmd::StopScan)) {
+                eprintln!("Shutdown: {e}");
+            }
+        });
+        Self {
+            tx,
+            rx,
+            worker: Some(worker),
+            pending: false,
+            data: Snapshot {
+                state: AppStateSnapshot::default(),
+                events: Vec::new(),
+                previews: [None, None, None],
+                clouds: HashMap::new(),
+                meshes: HashMap::new(),
+            },
+        }
+    }
+}
+impl ScannerBackend for WorkerBackend {
+    fn tick(&mut self, _: f32) {
+        if let Ok(mut next) = self.rx.try_recv() {
+            self.data.clouds.extend(next.clouds);
+            self.data.meshes.extend(next.meshes);
+            self.data
+                .clouds
+                .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
+            self.data
+                .meshes
+                .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
+            self.data.state = next.state;
+            self.data.events.append(&mut next.events);
+            self.data.previews = next.previews;
+            self.pending = false;
+        }
+        if !self.pending && self.tx.try_send(Request::Snapshot).is_ok() {
+            self.pending = true;
+        }
+    }
+    fn snapshot(&self) -> AppStateSnapshot {
+        self.data.state.clone()
+    }
+    fn send(&mut self, c: UiCommand) -> Result<(), String> {
+        self.tx
+            .try_send(Request::Command(c, Instant::now()))
+            .map_err(|e| format!("Backend busy/disconnected: {e}"))
+    }
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        std::mem::take(&mut self.data.events)
+    }
+    fn camera_preview(&self, c: PreviewCamera) -> Option<&CameraPreviewFrame> {
+        self.data.previews[match c {
+            PreviewCamera::Ir1 => 0,
+            PreviewCamera::Ir2 => 1,
+            PreviewCamera::Rgb => 2,
+        }]
+        .as_ref()
+    }
+    fn point_cloud_buffer(&self, id: SceneNodeId) -> Option<&PointCloudBuffer> {
+        self.data.clouds.get(&id).map(Arc::as_ref)
+    }
+    fn mesh_buffer(&self, id: SceneNodeId) -> Option<&MeshBuffer> {
+        self.data.meshes.get(&id).map(Arc::as_ref)
+    }
+}
+impl Drop for WorkerBackend {
+    fn drop(&mut self) {
+        // Drain a pending response before joining, so the worker cannot block publishing.
+        let _ = self.rx.try_recv();
+        let _ = self.tx.send(Request::Stop);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Default for WorkerBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}

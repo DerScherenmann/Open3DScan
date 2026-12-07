@@ -1,0 +1,380 @@
+//! Right Camera HUD Panel:
+//! - Live Camera Preview (IR1 / IR2 / RGB) with distance-colored marker overlays
+//! - CrealityScan-compatible Working Distance Gauge (Red <150 mm, Green 150–400 mm, Blue >400 mm)
+//! - Always-visible Live Capture Telemetry (FPS, Points, Markers, IMU Temp)
+
+use egui::{
+    Color32, ColorImage, CornerRadius, Frame, Pos2, Rect, RichText, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Vec2,
+};
+use scan_api::{DetectedMarker, DeviceStatus, PreviewCamera, ScannerBackend, TrackingHealth};
+
+use crate::icons::Icon;
+use crate::theme::{
+    ACCENT_CYAN, BORDER_CRISP, BORDER_SUBTLE, STATUS_BLUE, STATUS_GREEN, STATUS_RED,
+    STATUS_YELLOW, TEXT_MUTED, WELL_BG, distance_color,
+};
+use crate::ui_kit::{
+    card, format_count, metric_tile, metric_tile_colored, section_title_with_icon, segmented_pills,
+    status_pill,
+};
+
+pub struct CameraPipPanel {
+    active_cam: PreviewCamera,
+    texture: Option<TextureHandle>,
+    last_ts: i64,
+    last_cam: PreviewCamera,
+}
+
+impl Default for CameraPipPanel {
+    fn default() -> Self {
+        Self {
+            active_cam: PreviewCamera::Ir1,
+            texture: None,
+            last_ts: i64::MIN,
+            last_cam: PreviewCamera::Ir1,
+        }
+    }
+}
+
+impl CameraPipPanel {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        backend: &dyn ScannerBackend,
+        dev: &DeviceStatus,
+        markers: &[DetectedMarker],
+    ) {
+        // Card 1: Live Camera Preview
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title_with_icon(ui, Icon::Camera, "Live Camera");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cams = [
+                        (PreviewCamera::Ir1, "IR1"),
+                        (PreviewCamera::Ir2, "IR2"),
+                        (PreviewCamera::Rgb, "RGB"),
+                    ];
+                    if let Some(c) = segmented_pills(ui, self.active_cam, &cams) {
+                        self.active_cam = c;
+                    }
+                });
+            });
+
+            if let Some(frame) = backend.camera_preview(self.active_cam) {
+                let needs_upload = self.texture.is_none()
+                    || self.last_ts != frame.timestamp_us
+                    || self.last_cam != self.active_cam;
+                if needs_upload
+                    && frame.width > 0
+                    && frame.height > 0
+                    && frame.rgba8.len() == (frame.width * frame.height * 4) as usize
+                {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba8,
+                    );
+                    match &mut self.texture {
+                        Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                        None => {
+                            self.texture = Some(ui.ctx().load_texture(
+                                "camera_pip_tex",
+                                img,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                    self.last_ts = frame.timestamp_us;
+                    self.last_cam = self.active_cam;
+                }
+            }
+
+            ui.add_space(4.0);
+            let avail_w = ui.available_width().max(140.0);
+            let preview_h = (avail_w * 0.625).clamp(110.0, 220.0);
+
+            let preview_rect = Frame::new()
+                .fill(WELL_BG)
+                .stroke(Stroke::new(1.0, BORDER_CRISP))
+                .corner_radius(CornerRadius::same(5))
+                .show(ui, |ui| {
+                    if let Some(tex) = &self.texture
+                        && backend.camera_preview(self.active_cam).is_some()
+                    {
+                        ui.add(egui::Image::new((tex.id(), Vec2::new(avail_w - 2.0, preview_h))))
+                            .rect
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(avail_w - 2.0, preview_h),
+                            egui::Sense::hover(),
+                        );
+                        let msg = if self.active_cam == PreviewCamera::Rgb
+                            && dev.tracking_mode != scan_api::TrackingMode::Texture
+                        {
+                            "Enable Color Mapping for RGB stream"
+                        } else {
+                            "No camera stream"
+                        };
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(11.5),
+                            TEXT_MUTED,
+                        );
+                        rect
+                    }
+                })
+                .inner;
+
+            // Distance-colored marker overlays (live 2D blobs while armed or actively scanning)
+            if matches!(
+                dev.session_state,
+                scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused
+            ) && !markers.is_empty()
+            {
+                let p = ui.painter_at(preview_rect);
+                for m in markers {
+                    if !m.visible
+                        || ((m.image_uv[0] - 0.5).abs() < 1e-4
+                            && (m.image_uv[1] - 0.5).abs() < 1e-4)
+                    {
+                        continue;
+                    }
+                    let col = distance_color(m.distance_mm);
+                    let pos = Pos2::new(
+                        preview_rect.left()
+                            + m.image_uv[0].clamp(0.0, 1.0) * preview_rect.width(),
+                        preview_rect.top()
+                            + m.image_uv[1].clamp(0.0, 1.0) * preview_rect.height(),
+                    );
+                    let glow = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 65);
+                    p.circle_filled(pos, 8.0, glow);
+                    p.circle_stroke(pos, 5.5, Stroke::new(1.6, col));
+                    p.circle_filled(pos, 1.8, Color32::WHITE);
+                }
+            }
+
+            // Subtle camera info footer
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                let cam_name = match self.active_cam {
+                    PreviewCamera::Ir1 => "IR Left (IR1)",
+                    PreviewCamera::Ir2 => "IR Right (IR2)",
+                    PreviewCamera::Rgb => "RGB Color",
+                };
+                ui.label(RichText::new(cam_name).size(10.5).color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} markers in view", markers.len()))
+                            .monospace()
+                            .size(10.5)
+                            .color(if markers.is_empty() {
+                                TEXT_MUTED
+                            } else {
+                                ACCENT_CYAN
+                            }),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Card 2: Working Distance Gauge
+        card(ui, |ui| {
+            paint_distance_hud(ui, dev);
+        });
+
+        ui.add_space(8.0);
+
+        // Card 3: Live Capture Telemetry
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title_with_icon(ui, Icon::Scan, "Live Telemetry");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (t_label, t_col) = match dev.tracking_health {
+                        TrackingHealth::Idle => ("Idle", TEXT_MUTED),
+                        TrackingHealth::Locked => ("Locked", STATUS_GREEN),
+                        TrackingHealth::Degraded => ("Degraded", STATUS_YELLOW),
+                        TrackingHealth::Lost => ("Lost", STATUS_RED),
+                    };
+                    status_pill(ui, t_label, t_col);
+                });
+            });
+            ui.add_space(4.0);
+            let temp = dev
+                .imu_temp_c
+                .map(|t| format!("{t:.1} °C"))
+                .unwrap_or_else(|| "—".into());
+            ui.columns(2, |cols| {
+                metric_tile_colored(
+                    &mut cols[0],
+                    "FRAME RATE",
+                    &format!("{:.1} fps", dev.fps),
+                    if dev.fps >= 30.0 {
+                        STATUS_GREEN
+                    } else if dev.fps > 0.0 {
+                        STATUS_YELLOW
+                    } else {
+                        TEXT_MUTED
+                    },
+                );
+                cols[0].add_space(5.0);
+                metric_tile(
+                    &mut cols[0],
+                    "MARKERS",
+                    &format!("{}", dev.detected_markers),
+                );
+
+                metric_tile_colored(
+                    &mut cols[1],
+                    "POINTS",
+                    &format_count(dev.total_points),
+                    ACCENT_CYAN,
+                );
+                cols[1].add_space(5.0);
+                metric_tile(&mut cols[1], "IMU TEMP", &temp);
+            });
+        });
+    }
+}
+
+fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
+    let (zone_label, zone_color) = match dev.working_distance_mm {
+        None => ("NO TARGET", TEXT_MUTED),
+        Some(d) if d < 150.0 => ("TOO NEAR (<150 mm)", STATUS_RED),
+        Some(d) if d <= 400.0 => ("OPTIMAL (150–400 mm)", STATUS_GREEN),
+        Some(_) => ("TOO FAR (>400 mm)", STATUS_BLUE),
+    };
+
+    ui.horizontal(|ui| {
+        section_title_with_icon(ui, Icon::Metrology, "Working Distance");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let dist_str = dev
+                .working_distance_mm
+                .map(|d| format!("{d:.0} mm"))
+                .unwrap_or_else(|| "— mm".into());
+            ui.label(
+                RichText::new(dist_str)
+                    .monospace()
+                    .size(15.0)
+                    .strong()
+                    .color(zone_color),
+            );
+        });
+    });
+    ui.add_space(2.0);
+    status_pill(ui, zone_label, zone_color);
+    ui.add_space(6.0);
+
+    let bar_w = ui.available_width().max(120.0);
+    let bar_h = 56.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, bar_h), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+
+    p.rect_filled(rect, 5.0, WELL_BG);
+
+    // Zone backdrop bands across 100..500 mm: [100..150]=12.5% Red, [150..400]=62.5% Green, [400..500]=25% Blue
+    let x_150 = rect.left() + rect.width() * 0.125;
+    let x_400 = rect.left() + rect.width() * 0.75;
+    p.rect_filled(
+        Rect::from_min_max(rect.min, Pos2::new(x_150, rect.bottom())),
+        0.0,
+        Color32::from_rgba_unmultiplied(239, 68, 68, 30),
+    );
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(x_150, rect.top()), Pos2::new(x_400, rect.bottom())),
+        0.0,
+        Color32::from_rgba_unmultiplied(34, 197, 94, 24),
+    );
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(x_400, rect.top()), rect.max),
+        0.0,
+        Color32::from_rgba_unmultiplied(59, 130, 246, 30),
+    );
+
+    // Crisp zone divider hairlines
+    let div_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    p.line_segment(
+        [Pos2::new(x_150, rect.top()), Pos2::new(x_150, rect.bottom())],
+        div_stroke,
+    );
+    p.line_segment(
+        [Pos2::new(x_400, rect.top()), Pos2::new(x_400, rect.bottom())],
+        div_stroke,
+    );
+
+    // 16-bin histogram bars
+    let bin_w = rect.width() / 16.0;
+    for (i, &val) in dev.distance_histogram.iter().enumerate() {
+        let h = (val.clamp(0.0, 1.0) * (rect.height() - 8.0)).max(0.0);
+        if h <= 0.5 {
+            continue;
+        }
+        let bin_center_mm = 100.0 + (i as f32 + 0.5) * 25.0;
+        let col = distance_color(bin_center_mm);
+        let x0 = rect.left() + i as f32 * bin_w + 1.5;
+        let x1 = x0 + (bin_w - 3.0).max(1.0);
+        p.rect_filled(
+            Rect::from_min_max(Pos2::new(x0, rect.bottom() - h), Pos2::new(x1, rect.bottom())),
+            1.5,
+            col,
+        );
+    }
+
+    // Median distance needle with subtle glow halo
+    if let Some(d) = dev.working_distance_mm {
+        let norm = ((d - 100.0) / 400.0).clamp(0.0, 1.0);
+        let nx = rect.left() + norm * rect.width();
+        p.line_segment(
+            [Pos2::new(nx, rect.top()), Pos2::new(nx, rect.bottom())],
+            Stroke::new(5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        );
+        p.line_segment(
+            [Pos2::new(nx, rect.top()), Pos2::new(nx, rect.bottom())],
+            Stroke::new(2.0, Color32::WHITE),
+        );
+    }
+
+    p.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
+
+    // Scale tick labels
+    ui.add_space(2.0);
+    let (tick_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), egui::Sense::hover());
+    let tp = ui.painter();
+    let font = egui::FontId::monospace(9.5);
+    tp.text(
+        Pos2::new(tick_rect.left(), tick_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "100",
+        font.clone(),
+        TEXT_MUTED,
+    );
+    tp.text(
+        Pos2::new(x_150, tick_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "150",
+        font.clone(),
+        STATUS_RED,
+    );
+    tp.text(
+        Pos2::new(x_400, tick_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "400",
+        font.clone(),
+        STATUS_BLUE,
+    );
+    tp.text(
+        Pos2::new(tick_rect.right(), tick_rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        "500 mm",
+        font,
+        TEXT_MUTED,
+    );
+}

@@ -61,8 +61,11 @@ cargo run -p raptor-cli -- mode laser
 # Capture 1 blue-laser RLE frame, unpack, triangulate, and export PLY
 cargo run -p raptor-cli -- scan-frame captures/first_scan.ply
 
-# Record raw IR1 frames to deterministic .raptor-raw container for offline replay
+# Record stereo + HID + active calibration for offline replay
 cargo run -p raptor-cli -- record captures/session.raptor-raw --frames 60
+
+# Reconstruct a completed stereo recording without scanner access
+cargo run -p raptor-cli -- process captures/session.raptor-raw captures/session.ply
 
 # Run offline end-to-end TSDF -> Surface Nets -> C++20 hole-fill/smooth -> PLY/STL/OBJ/DXF
 cargo run -p raptor-cli -- demo-pipeline captures/demo_out
@@ -112,3 +115,8 @@ cargo clippy --workspace --all-targets
 ## License
 
 Dual-licensed under **MIT** or **Apache-2.0**.
+
+See [live reconstruction and validation](docs/architecture/live-reconstruction.md) for the
+implemented pipeline, conservative correspondence gates, recording controls and current limits.
+The [raw metadata specification](docs/protocol/raptor-raw-recording.md) documents calibration,
+clock domains and completion records. Laser-power control remains disabled pending verification.

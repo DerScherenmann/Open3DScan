@@ -1,0 +1,15 @@
+[package]
+name = "scan-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pollster = "1.0"
+scan-api = { path = "../scan-api" }
+scan-cal = { path = "../scan-cal" }
+scan-compute = { path = "../scan-compute" }
+scan-driver = { path = "../scan-driver" }
+scan-geom = { path = "../scan-geom" }
+scan-io = { path = "../scan-io" }
+scan-slam = { path = "../scan-slam" }

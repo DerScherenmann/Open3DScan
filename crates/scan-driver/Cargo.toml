@@ -1,0 +1,11 @@
+[package]
+name = "scan-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scan-api = { path = "../scan-api" }
+scan-cal = { path = "../scan-cal" }
+zune-jpeg = "0.5.15"
+zune-core = "0.5.1"

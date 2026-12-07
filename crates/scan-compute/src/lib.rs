@@ -1,0 +1,13 @@
+//! Modular Vulkan/CPU compute pipelines (stripes, NIR stereo, markers, sparse TSDF)
+//! and 3D viewport renderer.
+//!
+//! Shares zero-copy buffer types directly from [`scan_api`] without circular dependencies.
+
+pub mod camera;
+pub mod compute;
+pub mod renderer;
+
+pub use camera::{OrbitCamera, identity_mat4};
+pub use compute::{ComputeContext, ComputeProfile, DepthPipeline};
+pub use renderer::{LaserLineRenderItem, MarkerRenderItem, RenderItem, ViewportRenderer};
+pub use scan_api::{MeshBuffer, PointCloudBuffer, ShadingMode};

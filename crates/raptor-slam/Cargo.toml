@@ -1,8 +1,0 @@
-[package]
-name = "raptor-slam"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-raptor-cal = { path = "../raptor-cal" }

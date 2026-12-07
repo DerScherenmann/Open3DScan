@@ -1,0 +1,433 @@
+//! Pure data structures shared between the `raptor-app` UI/viewport and backend implementations.
+
+use std::path::PathBuf;
+
+/// Stable identifier for a discovered physical or virtual 3D scanner.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScannerId(pub String);
+
+impl std::fmt::Display for ScannerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Unique handle for a point cloud, mesh, CAD reference, primitive, or cross-section in the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SceneNodeId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMode {
+    BlueLaser7Line,
+    BlueLaserCrossLines,
+    NirStructuredLight,
+    NirBinned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingMode {
+    Marker,
+    Geometry,
+    Texture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingHealth {
+    Idle,
+    Locked,
+    Degraded,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSessionState {
+    Disconnected,
+    Ready,
+    Scanning,
+    Paused,
+}
+
+/// Hardware feature & operating envelope descriptor reported by a scanner driver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScannerCapabilities {
+    pub supported_modes: Vec<ScanMode>,
+    pub supported_tracking: Vec<TrackingMode>,
+    pub has_imu: bool,
+    pub has_rgb: bool,
+    pub has_physical_buttons: bool,
+    pub laser_power_supported: bool,
+    pub exposure_range_us: (u32, u32),
+    /// IR camera sensor gain range (V4L2 units, e.g. `1000..=15000` for `1.0x..=15.0x`).
+    pub gain_range: (u32, u32),
+    /// Optimal working distance `[min_mm, max_mm]` (e.g. `[150.0, 400.0]` for Raptor).
+    pub working_distance_mm: [f32; 2],
+    /// Distance histogram bar bounds `[min_mm, max_mm]` (e.g. `[100.0, 500.0]`).
+    pub distance_bar_range_mm: [f32; 2],
+    /// Distance (mm) from the stereo optical baseline plane to the scanner's front glass/housing.
+    pub optical_to_front_mm: f32,
+}
+
+impl Default for ScannerCapabilities {
+    fn default() -> Self {
+        Self {
+            supported_modes: vec![
+                ScanMode::BlueLaser7Line,
+                ScanMode::NirStructuredLight,
+                ScanMode::NirBinned,
+            ],
+            supported_tracking: vec![
+                TrackingMode::Marker,
+                TrackingMode::Geometry,
+                TrackingMode::Texture,
+            ],
+            has_imu: true,
+            has_rgb: true,
+            has_physical_buttons: true,
+            laser_power_supported: false,
+            exposure_range_us: (100, 12000),
+            gain_range: (1000, 15000),
+            working_distance_mm: [150.0, 400.0],
+            distance_bar_range_mm: [100.0, 500.0],
+            optical_to_front_mm: 0.0,
+        }
+    }
+}
+
+/// Summary of a discovered scanner exposed to the UI for multi-scanner selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredScannerInfo {
+    pub id: ScannerId,
+    pub driver_id: String,
+    pub product_name: String,
+    pub usb_speed_mbps: String,
+    pub verified: bool,
+    pub capabilities: ScannerCapabilities,
+}
+
+/// Estimated memory footprint per sparse TSDF voxel in `HashMap<[i32; 3], Voxel>` (bytes).
+pub const BYTES_PER_TSDF_VOXEL: usize = 64;
+/// Default TSDF fusion RAM budget in MiB (2 GiB -> ~33.6M voxels).
+pub const DEFAULT_FUSION_RAM_MB: u32 = 2048;
+/// Minimum configurable TSDF fusion RAM budget in MiB (256 MiB -> ~4.2M voxels).
+pub const FUSION_RAM_MIN_MB: u32 = 256;
+/// Maximum configurable TSDF fusion RAM budget in MiB (8 GiB -> ~134.2M voxels).
+pub const FUSION_RAM_MAX_MB: u32 = 8192;
+
+/// Convert a fusion RAM budget in MiB to a maximum TSDF voxel count.
+pub fn max_voxels_for_ram_mb(ram_mb: u32) -> usize {
+    let clamped = ram_mb.clamp(FUSION_RAM_MIN_MB, FUSION_RAM_MAX_MB) as usize;
+    clamped * (1024 * 1024 / BYTES_PER_TSDF_VOXEL)
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceStatus {
+    pub connected: bool,
+    pub active_scanner_id: Option<ScannerId>,
+    pub driver_id: String,
+    pub product_name: String,
+    pub firmware_version: String,
+    pub hardware_version: String,
+    pub sdk_version: String,
+    pub usb_speed_mbps: String,
+    pub capabilities: ScannerCapabilities,
+    pub scan_mode: ScanMode,
+    pub tracking_mode: TrackingMode,
+    pub session_state: ScanSessionState,
+    pub tracking_health: TrackingHealth,
+    pub laser_enabled: bool,
+    /// `0..=4`
+    pub laser_power: u8,
+    /// `0..=6`
+    pub led_level: u8,
+    /// Automatic closed-loop exposure & gain control (enabled by default).
+    pub auto_exposure: bool,
+    /// Exposure in microseconds (`100..=12000`)
+    pub exposure_us: u32,
+    /// IR sensor gain in V4L2 units (`1000..=15000`, where `1000` = `1.0x`)
+    pub gain: u32,
+    /// TSDF fusion volume RAM limit in MiB (`256..=8192`)
+    pub fusion_ram_mb: u32,
+    /// Periodically evict stale single-hit (`weight < 2`) noise voxels during fusion
+    pub prune_noise_voxels: bool,
+    pub fps: f32,
+    /// Median target distance in mm (optimal Raptor range: 150..400 mm)
+    pub working_distance_mm: Option<f32>,
+    /// 16-bin normalized distance histogram across the scanner's distance bar range
+    pub distance_histogram: [f32; 16],
+    pub total_points: usize,
+    pub detected_markers: usize,
+    pub imu_temp_c: Option<f32>,
+}
+
+impl Default for DeviceStatus {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            active_scanner_id: None,
+            driver_id: "creality-raptor".into(),
+            product_name: "CR-Scan Raptor".into(),
+            firmware_version: "—".into(),
+            hardware_version: "—".into(),
+            sdk_version: "—".into(),
+            usb_speed_mbps: "—".into(),
+            capabilities: ScannerCapabilities::default(),
+            scan_mode: ScanMode::BlueLaser7Line,
+            tracking_mode: TrackingMode::Marker,
+            session_state: ScanSessionState::Disconnected,
+            tracking_health: TrackingHealth::Idle,
+            laser_enabled: false,
+            laser_power: 4,
+            led_level: 0,
+            auto_exposure: true,
+            exposure_us: 2403,
+            gain: 1000,
+            fusion_ram_mb: DEFAULT_FUSION_RAM_MB,
+            prune_noise_voxels: true,
+            fps: 0.0,
+            working_distance_mm: None,
+            distance_histogram: [0.0; 16],
+            total_points: 0,
+            detected_markers: 0,
+            imu_temp_c: None,
+        }
+    }
+}
+
+/// RGBA8 camera thumbnail for the live IR1 / IR2 / RGB picture-in-picture panel.
+#[derive(Debug, Clone)]
+pub struct CameraPreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+    pub timestamp_us: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneNodeKind {
+    PointCloud,
+    Mesh,
+    CadReference,
+    FittedPrimitive,
+    CrossSection,
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneNode {
+    pub id: SceneNodeId,
+    pub name: String,
+    pub kind: SceneNodeKind,
+    pub visible: bool,
+    pub locked: bool,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    /// `[min_xyz, max_xyz]` in millimeters.
+    pub bounds_mm: [[f32; 3]; 2],
+    /// Column-major 4x4 model matrix.
+    pub transform: [[f32; 4]; 4],
+}
+
+/// Flat GPU-ready point cloud buffers (zero-copy upload to `wgpu` storage/vertex buffers).
+#[derive(Debug, Clone, Default)]
+pub struct PointCloudBuffer {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub colors_rgba: Vec<[u8; 4]>,
+    /// Optional signed deviation in mm for Scan-to-CAD heatmap rendering.
+    pub deviation_mm: Option<Vec<f32>>,
+    /// Optional per-point scan quality/confidence in `0.0..=1.0` (light blue -> orange).
+    pub quality: Option<Vec<f32>>,
+    /// Per-point selection flags (highlighted in red in the 3D viewport).
+    pub selected: Vec<bool>,
+    /// Incremented whenever buffers mutate so the renderer knows when to re-upload.
+    pub revision: u64,
+}
+
+/// Flat GPU-ready triangle mesh buffers.
+#[derive(Debug, Clone, Default)]
+pub struct MeshBuffer {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<[u32; 3]>,
+    pub deviation_mm: Option<Vec<f32>>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SelectionTool {
+    #[default]
+    None,
+    Box,
+    Lasso,
+    Brush { radius_px: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShadingMode {
+    Solid,
+    Wireframe,
+    VertexColor,
+    Textured,
+    Matcap,
+    DeviationHeatmap,
+    #[default]
+    ScanQuality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshParams {
+    /// Target voxel / point spacing in mm (`0.02..=2.0`).
+    pub resolution_mm: f32,
+    pub watertight: bool,
+    pub poisson_depth: u32,
+}
+
+impl Default for MeshParams {
+    fn default() -> Self {
+        Self {
+            resolution_mm: 0.1,
+            watertight: true,
+            poisson_depth: 9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoleFillParams {
+    pub max_perimeter_mm: f32,
+    pub curvature_continuous: bool,
+}
+
+impl Default for HoleFillParams {
+    fn default() -> Self {
+        Self {
+            max_perimeter_mm: 40.0,
+            curvature_continuous: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecimateParams {
+    /// Fraction of triangles to keep (`0.01..=1.0`).
+    pub keep_ratio: f32,
+    pub preserve_sharp_edges: bool,
+}
+
+impl Default for DecimateParams {
+    fn default() -> Self {
+        Self {
+            keep_ratio: 0.5,
+            preserve_sharp_edges: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignMethod {
+    AutoFeature,
+    MarkerBased,
+    ManualThreePoint,
+    GlobalBundleRefine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Ply,
+    Stl,
+    Obj,
+    ThreeMf,
+    Glb,
+    E57,
+    DxfCrossSection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitiveKind {
+    Plane,
+    Cylinder,
+    Sphere,
+    Cone,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobProgress {
+    pub label: String,
+    /// `0.0..=1.0`, or `None` for indeterminate.
+    pub fraction: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Live reflective tracking marker observed by the scanner for 2D camera and 3D viewport overlays.
+#[derive(Debug, Clone, Copy)]
+pub struct DetectedMarker {
+    /// Normalized 2D image coordinates `[0..1, 0..1]` in the IR1 preview frame.
+    pub image_uv: [f32; 2],
+    /// 3D marker position in world coordinates (mm) for 3D viewport rendering.
+    pub position_mm: [f32; 3],
+    /// Unit surface normal of the 3D marker disc in world coordinates.
+    pub normal: [f32; 3],
+    /// Local quadratic surface curvature `[a, b, c]` (`z = a*x^2 + b*x*y + c*y^2`, mm^-1)
+    /// in the marker's deterministic tangent basis `(u, v)`. Zero for flat markers.
+    pub curvature: [f32; 3],
+    /// Optical distance from scanner in mm (`<150` Red, `150..=400` Green, `>400` Blue).
+    pub distance_mm: f32,
+    /// Classified physical inner reflective diameter in mm (`3.0` or `6.0`).
+    pub diameter_mm: f32,
+    /// Whether this marker is currently visible to the scanner (unseen markers render white).
+    pub visible: bool,
+}
+
+/// Live 6-DoF pose of the scanner's laser origin in viewport world coordinates (mm).
+#[derive(Debug, Clone, Copy)]
+pub struct ScannerCameraPose {
+    /// 3D position of the laser emitter origin in world space (mm).
+    pub eye_mm: [f32; 3],
+    /// 3D target point along the laser optical axis (~275 mm ahead) in world space (mm).
+    pub target_mm: [f32; 3],
+    /// Unit camera-up vector in world space (preserves full 3-axis roll/pitch/yaw).
+    pub up_mm: [f32; 3],
+    /// True during Armed preview and active Scanning; false when Paused/Stopped (detaches camera).
+    pub attach_viewport: bool,
+}
+
+/// A 3D laser stripe or aiming guide segment in viewport world coordinates (mm).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserLineSegment {
+    pub start_mm: [f32; 3],
+    pub end_mm: [f32; 3],
+    /// RGBA color in `0.0..=1.0`.
+    pub color: [f32; 4],
+}
+
+/// Complete read-only UI state snapshot polled each frame by `egui`.
+#[derive(Debug, Clone, Default)]
+pub struct AppStateSnapshot {
+    pub device: DeviceStatus,
+    pub available_scanners: Vec<DiscoveredScannerInfo>,
+    pub recording_raw: bool,
+    pub project_path: Option<PathBuf>,
+    pub scene: Vec<SceneNode>,
+    pub active_node: Option<SceneNodeId>,
+    pub selection_tool: SelectionTool,
+    pub shading_mode: ShadingMode,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub active_job: Option<JobProgress>,
+    pub logs: Vec<LogEntry>,
+    pub markers: Vec<DetectedMarker>,
+    pub scanner_pose: Option<ScannerCameraPose>,
+    pub laser_lines: Vec<LaserLineSegment>,
+}

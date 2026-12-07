@@ -1,9 +1,0 @@
-[package]
-name = "raptor-app"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-raptor-api = { path = "../raptor-api" }
-raptor-usb = { path = "../raptor-usb" }

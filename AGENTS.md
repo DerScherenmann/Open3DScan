@@ -18,15 +18,16 @@ Keep dependencies unidirectional:
 
 | Crate | Responsibility | Allowed Internal Deps |
 | :--- | :--- | :--- |
-| `raptor-api` | Shared zero-dep UI ↔ GPU ↔ Backend types, domain commands, `RaptorBackend` trait | None |
-| `raptor-usb` | USB 3.0 control/bulk transfers, V4L2/UVC streams, laser/LED/IMU packets | None |
-| `raptor-cal` | Factory calibration parser, intrinsics, stereo extrinsics, laser planes | None |
-| `raptor-gpu` | WGSL/SPIR-V compute shaders (laser extraction, ICP, sparse TSDF) & viewport | `raptor-api`, `raptor-cal` |
-| `raptor-slam` | Marker ellipse detection, PnP, IMU fusion, pose graph, multi-scan alignment | `raptor-cal`, `raptor-gpu` |
-| `raptor-geom-cpp` | C++20 `cxx` FFI bridge for offline meshing, repair, texturing, CAD | None |
-| `raptor-io` | Chunked project storage, `.raptor-raw` recordings, PLY/STL/OBJ/3MF/GLB/E57 | `raptor-cal` |
-| `raptor-cli` | Headless CLI (`survey`, `dump-cal`, `record`, `process`) | `raptor-usb`, `raptor-cal`, `raptor-io` |
-| `raptor-app` | Desktop GUI (`eframe` + `egui_dock` + `wgpu`) | All workspace crates |
+| `scan-api` | Shared zero-dep UI ↔ Compute ↔ Backend types, capabilities, `ScannerBackend` trait | None |
+| `scan-cal` | Factory calibration parser, intrinsics, stereo extrinsics, laser planes | None |
+| `scan-driver` | Multi-scanner `ScannerDriver`/`ScannerSession` traits, `ScannerRegistry`, V4L2/XU/HID transports, Creality/Orbbec drivers | `scan-api`, `scan-cal` |
+| `scan-compute` | Modular Vulkan/CPU compute stages (`DepthPipeline`, `ComputeProfile`, split WGSL shaders) & 3D viewport | `scan-api`, `scan-cal` |
+| `scan-slam` | Marker ellipse detection, PnP, IMU fusion, pose graph, sparse TSDF, multi-scan alignment | `scan-cal` |
+| `scan-geom` | C++20 FFI bridge for offline meshing, repair, texturing, CAD | None |
+| `scan-io` | Chunked project storage, `.raptor-raw` recordings (`RAPTRAW1` + `ScannerMeta`), PLY/STL/OBJ/3MF/GLB/E57 | None |
+| `scan-backend` | `LiveScannerBackend`, `WorkerBackend`, `MockScannerBackend`, async surface worker & scene ops | `scan-api`, `scan-cal`, `scan-driver`, `scan-compute`, `scan-slam`, `scan-geom`, `scan-io` |
+| `scan-cli` | Headless CLI (`survey`, `dump-cal`, `record`, `process`, `scan`) | `scan-api`, `scan-cal`, `scan-driver`, `scan-compute`, `scan-slam`, `scan-geom`, `scan-io` |
+| `scan-app` | Desktop GUI (`eframe` + `egui` + `wgpu`) | `scan-api`, `scan-backend`, `scan-compute` |
 
 ## 4. Reverse-Engineering & Clean-Room Rules
 - **Local Reference Inputs (Never Commit)**:
