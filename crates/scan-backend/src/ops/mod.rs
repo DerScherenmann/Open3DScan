@@ -1,0 +1,763 @@
+//! Shared offline geometry, editing, alignment, metrology, and project/export command handlers
+//! used by both [`super::LiveScannerBackend`] and [`super::MockScannerBackend`].
+
+mod align;
+mod edit;
+mod mesh;
+mod metrology;
+mod project;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use scan_api::{
+    AppStateSnapshot, BackendEvent, DetectedMarker, EditCmd, LogEntry, LogLevel, MeshBuffer,
+    PointCloudBuffer, SceneNode, SceneNodeId, SceneNodeKind,
+};
+use scan_slam::Pose3;
+
+pub use mesh::handle_mesh_cmd;
+pub use metrology::handle_metrology_cmd;
+pub use project::handle_project_cmd;
+
+const MAX_UNDO_STEPS: usize = 32;
+
+fn edit_undo_label(cmd: &EditCmd) -> Option<&'static str> {
+    match cmd {
+        EditCmd::SelectPoints { .. }
+        | EditCmd::InvertSelection { .. }
+        | EditCmd::ClearSelection { .. } => None,
+        EditCmd::DeleteSelectedPoints => Some("Delete Selected Points"),
+        EditCmd::AutoRemoveFloor { .. } => Some("Auto Remove Floor"),
+        EditCmd::RemoveFloorPlane { .. } => Some("Remove Floor Plane"),
+        EditCmd::DeleteMarkers { .. } => Some("Delete Markers"),
+        EditCmd::RemoveOutliers { .. } => Some("Remove Outliers"),
+        EditCmd::RemoveIsolatedComponents { .. } => Some("Remove Isolated Components"),
+        EditCmd::RemoveLowQualityPoints { .. } => Some("Remove Low-Quality Points"),
+        EditCmd::AlignToCoordSystem { .. } => Some("Align to Coordinate System"),
+        EditCmd::AlignScans { .. } => Some("Align Scans"),
+        EditCmd::AlignPairByPoints { .. } => Some("Align Pair by Points"),
+        EditCmd::MergeScans { .. } => Some("Merge Scans"),
+    }
+}
+
+/// Route `EditCmd` to the dedicated editing or alignment handler.
+pub fn handle_edit_cmd(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    cmd: EditCmd,
+) -> Result<(), String> {
+    let before = edit_undo_label(&cmd).map(|label| store.capture_snapshot(state, label));
+    let events_before = events.len();
+    let scene_len_before = state.scene.len();
+
+    let res = match cmd {
+        EditCmd::AlignToCoordSystem { .. }
+        | EditCmd::AlignScans { .. }
+        | EditCmd::AlignPairByPoints { .. }
+        | EditCmd::MergeScans { .. } => align::handle_align_cmd(store, state, events, cmd),
+        _ => edit::handle_point_edit_cmd(store, state, events, cmd),
+    };
+
+    if res.is_ok()
+        && let Some(snap) = before
+    {
+        let mutated = state.scene.len() != scene_len_before
+            || events[events_before..]
+                .iter()
+                .any(|e| matches!(e, BackendEvent::NodeUpdated(_)));
+        if mutated {
+            store.push_undo(snap, state);
+        }
+    }
+    res
+}
+
+#[derive(Clone)]
+pub(crate) struct SceneSnapshot {
+    label: String,
+    clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
+    meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
+    cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
+    scene: Vec<SceneNode>,
+    active_node: Option<SceneNodeId>,
+    markers: Vec<DetectedMarker>,
+}
+
+/// Mutable scene store shared by both live and mock backends.
+#[derive(Default)]
+pub struct SceneStore {
+    pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
+    pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
+    pub cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
+    pub next_id: u64,
+    undo_stack: Vec<SceneSnapshot>,
+    redo_stack: Vec<SceneSnapshot>,
+}
+
+impl SceneStore {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            ..Default::default()
+        }
+    }
+
+    pub fn alloc_id(&mut self) -> SceneNodeId {
+        let id = SceneNodeId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    pub(crate) fn capture_snapshot(
+        &self,
+        state: &AppStateSnapshot,
+        label: impl Into<String>,
+    ) -> SceneSnapshot {
+        SceneSnapshot {
+            label: label.into(),
+            clouds: self.clouds.clone(),
+            meshes: self.meshes.clone(),
+            cross_sections: self.cross_sections.clone(),
+            scene: state.scene.clone(),
+            active_node: state.active_node,
+            markers: state.markers.clone(),
+        }
+    }
+
+    pub(crate) fn push_undo(&mut self, snap: SceneSnapshot, state: &mut AppStateSnapshot) {
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.sync_history_flags(state);
+    }
+
+    pub fn clear_history(&mut self, state: &mut AppStateSnapshot) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.sync_history_flags(state);
+    }
+
+    fn sync_history_flags(&self, state: &mut AppStateSnapshot) {
+        state.can_undo = !self.undo_stack.is_empty();
+        state.can_redo = !self.redo_stack.is_empty();
+    }
+
+    fn restore_snapshot(
+        &mut self,
+        snap: SceneSnapshot,
+        state: &mut AppStateSnapshot,
+        events: &mut Vec<BackendEvent>,
+    ) {
+        self.clouds = snap.clouds;
+        self.meshes = snap.meshes;
+        self.cross_sections = snap.cross_sections;
+        state.scene = snap.scene;
+        state.active_node = snap.active_node;
+        state.markers = snap.markers;
+        state.device.detected_markers = state.markers.len();
+        state.device.total_points = state
+            .scene
+            .iter()
+            .filter(|n| n.kind == SceneNodeKind::PointCloud)
+            .map(|n| n.vertex_count)
+            .sum();
+        for node in &state.scene {
+            events.push(BackendEvent::NodeUpdated(node.id));
+        }
+    }
+
+    pub fn undo(&mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let label = prev.label.clone();
+        let current = self.capture_snapshot(state, label.clone());
+        self.redo_stack.push(current);
+        self.restore_snapshot(prev, state, events);
+        self.sync_history_flags(state);
+        push_log(state, events, LogLevel::Info, format!("Undid: {label}"));
+        true
+    }
+
+    pub fn redo(&mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let label = next.label.clone();
+        let current = self.capture_snapshot(state, label.clone());
+        self.undo_stack.push(current);
+        self.restore_snapshot(next, state, events);
+        self.sync_history_flags(state);
+        push_log(state, events, LogLevel::Info, format!("Redid: {label}"));
+        true
+    }
+}
+
+pub fn identity_mat4() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+pub fn compute_bounds(points: &[[f32; 3]]) -> [[f32; 3]; 2] {
+    if points.is_empty() {
+        return [[0.0; 3], [0.0; 3]];
+    }
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in points {
+        for k in 0..3 {
+            mn[k] = mn[k].min(p[k]);
+            mx[k] = mx[k].max(p[k]);
+        }
+    }
+    [mn, mx]
+}
+
+pub(crate) fn compute_bounds64(points: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for p in points {
+        for k in 0..3 {
+            mn[k] = mn[k].min(p[k]);
+            mx[k] = mx[k].max(p[k]);
+        }
+    }
+    (mn, mx)
+}
+
+pub fn push_log(
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    level: LogLevel,
+    msg: impl Into<String>,
+) {
+    let message = msg.into();
+    state.logs.push(LogEntry {
+        level,
+        message: message.clone(),
+    });
+    if state.logs.len() > 256 {
+        let drain = state.logs.len() - 256;
+        state.logs.drain(..drain);
+    }
+    match level {
+        LogLevel::Info => events.push(BackendEvent::ToastInfo(message)),
+        LogLevel::Warn => events.push(BackendEvent::ToastWarning(message)),
+        LogLevel::Error => events.push(BackendEvent::ToastError(message)),
+    }
+}
+
+pub(crate) fn filter_cloud_by_indices(buf: &mut PointCloudBuffer, keep: &[usize]) {
+    let new_pos: Vec<[f32; 3]> = keep.iter().map(|&i| buf.positions[i]).collect();
+    let new_nrm: Vec<[f32; 3]> = if buf.normals.len() == buf.positions.len() {
+        keep.iter().map(|&i| buf.normals[i]).collect()
+    } else {
+        Vec::new()
+    };
+    let new_col: Vec<[u8; 4]> = if buf.colors_rgba.len() == buf.positions.len() {
+        keep.iter().map(|&i| buf.colors_rgba[i]).collect()
+    } else {
+        Vec::new()
+    };
+    let new_dev: Option<Vec<f32>> = buf.deviation_mm.as_ref().map(|d| {
+        if d.len() == buf.positions.len() {
+            keep.iter().map(|&i| d[i]).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    let new_qual: Option<Vec<f32>> = buf.quality.as_ref().map(|q| {
+        if q.len() == buf.positions.len() {
+            keep.iter().map(|&i| q[i]).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    let new_sel: Vec<bool> = if buf.selected.len() == buf.positions.len() {
+        keep.iter().map(|&i| buf.selected[i]).collect()
+    } else {
+        Vec::new()
+    };
+    buf.positions = new_pos;
+    buf.normals = new_nrm;
+    buf.colors_rgba = new_col;
+    buf.deviation_mm = new_dev;
+    buf.quality = new_qual;
+    buf.selected = new_sel;
+    buf.unchanged_prefix_len = 0;
+    buf.revision += 1;
+}
+
+pub(crate) fn update_node_cloud_stats(
+    state: &mut AppStateSnapshot,
+    id: SceneNodeId,
+    buf: &PointCloudBuffer,
+) {
+    if let Some(node) = state.scene.iter_mut().find(|n| n.id == id) {
+        node.vertex_count = buf.positions.len();
+        node.bounds_mm = compute_bounds(&buf.positions);
+    }
+    state.device.total_points = state
+        .scene
+        .iter()
+        .filter(|n| n.kind == SceneNodeKind::PointCloud)
+        .map(|n| n.vertex_count)
+        .sum();
+}
+
+pub(crate) fn collect_node_points64(store: &SceneStore, id: SceneNodeId) -> Option<Vec<[f64; 3]>> {
+    if let Some(c) = store.clouds.get(&id) {
+        return Some(
+            c.positions
+                .iter()
+                .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                .collect(),
+        );
+    }
+    if let Some(m) = store.meshes.get(&id) {
+        return Some(
+            m.positions
+                .iter()
+                .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                .collect(),
+        );
+    }
+    None
+}
+
+pub(crate) fn compute_planar_uvs(positions: &[[f32; 3]]) -> Vec<[f32; 2]> {
+    let [mn, mx] = compute_bounds(positions);
+    let sx = (mx[0] - mn[0]).max(1e-3);
+    let sz = (mx[2] - mn[2]).max(1e-3);
+    positions
+        .iter()
+        .map(|p| [(p[0] - mn[0]) / sx, (p[2] - mn[2]) / sz])
+        .collect()
+}
+
+pub(crate) fn pose_to_mat4(p: &Pose3) -> [[f32; 4]; 4] {
+    [
+        [p.r[0][0] as f32, p.r[1][0] as f32, p.r[2][0] as f32, 0.0],
+        [p.r[0][1] as f32, p.r[1][1] as f32, p.r[2][1] as f32, 0.0],
+        [p.r[0][2] as f32, p.r[1][2] as f32, p.r[2][2] as f32, 0.0],
+        [p.t[0] as f32, p.t[1] as f32, p.t[2] as f32, 1.0],
+    ]
+}
+
+pub(crate) fn apply_pose_to_node(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    target: SceneNodeId,
+    pose: &Pose3,
+) -> Result<(), String> {
+    if let Some(buf_arc) = store.clouds.get_mut(&target) {
+        let buf = Arc::make_mut(buf_arc);
+        for p in &mut buf.positions {
+            let q = pose.transform_point([p[0] as f64, p[1] as f64, p[2] as f64]);
+            *p = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+        for n in &mut buf.normals {
+            let q = pose.transform_normal([n[0] as f64, n[1] as f64, n[2] as f64]);
+            *n = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+        for m in &mut buf.markers {
+            let mp = pose.transform_point([
+                m.position_mm[0] as f64,
+                m.position_mm[1] as f64,
+                m.position_mm[2] as f64,
+            ]);
+            let mn =
+                pose.transform_normal([m.normal[0] as f64, m.normal[1] as f64, m.normal[2] as f64]);
+            m.position_mm = [mp[0] as f32, mp[1] as f32, mp[2] as f32];
+            m.normal = [mn[0] as f32, mn[1] as f32, mn[2] as f32];
+        }
+        buf.unchanged_prefix_len = 0;
+        buf.revision += 1;
+        if let Some(node) = state.scene.iter_mut().find(|n| n.id == target) {
+            node.bounds_mm = compute_bounds(&buf.positions);
+            node.transform = identity_mat4();
+        }
+        if state.active_node == Some(target) && !buf.markers.is_empty() {
+            state.markers = buf.markers.clone();
+        }
+        events.push(BackendEvent::NodeUpdated(target));
+        return Ok(());
+    }
+    if let Some(mesh_arc) = store.meshes.get_mut(&target) {
+        let mesh = Arc::make_mut(mesh_arc);
+        for p in &mut mesh.positions {
+            let q = pose.transform_point([p[0] as f64, p[1] as f64, p[2] as f64]);
+            *p = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+        for n in &mut mesh.normals {
+            let q = pose.transform_normal([n[0] as f64, n[1] as f64, n[2] as f64]);
+            *n = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+        mesh.revision += 1;
+        if let Some(node) = state.scene.iter_mut().find(|n| n.id == target) {
+            node.bounds_mm = compute_bounds(&mesh.positions);
+            node.transform = identity_mat4();
+        }
+        events.push(BackendEvent::NodeUpdated(target));
+        return Ok(());
+    }
+    Err("Target node not found".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scan_api::{CoordAlignAction, DetectedMarker, SceneNode};
+
+    fn make_cloud_node(
+        store: &mut SceneStore,
+        state: &mut AppStateSnapshot,
+        name: &str,
+        positions: Vec<[f32; 3]>,
+        markers: Vec<DetectedMarker>,
+    ) -> SceneNodeId {
+        let id = store.alloc_id();
+        let bounds = compute_bounds(&positions);
+        let count = positions.len();
+        store.clouds.insert(
+            id,
+            Arc::new(PointCloudBuffer {
+                positions,
+                normals: vec![[0.0, 1.0, 0.0]; count],
+                colors_rgba: vec![[200, 210, 220, 255]; count],
+                deviation_mm: None,
+                quality: None,
+                selected: Vec::new(),
+                markers,
+                point_spacing_mm: 1.0,
+                unchanged_prefix_len: 0,
+                revision: 1,
+            }),
+        );
+        state.scene.push(SceneNode {
+            id,
+            name: name.into(),
+            kind: SceneNodeKind::PointCloud,
+            visible: true,
+            locked: false,
+            vertex_count: count,
+            triangle_count: 0,
+            bounds_mm: bounds,
+            transform: identity_mat4(),
+        });
+        id
+    }
+
+    #[test]
+    fn align_pair_by_points_and_merge_scans_recovers_rigid_transform() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+
+        let ref_pts = vec![
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [0.0, 30.0, 0.0],
+            [20.0, 15.0, 25.0],
+            [40.0, 30.0, 10.0],
+        ];
+        let mov_pts: Vec<[f32; 3]> = ref_pts
+            .iter()
+            .map(|p| [p[2] + 100.0, p[1] - 20.0, -p[0] + 50.0])
+            .collect();
+
+        let id_ref = make_cloud_node(&mut store, &mut state, "Ref", ref_pts.clone(), Vec::new());
+        let id_mov = make_cloud_node(&mut store, &mut state, "Mov", mov_pts.clone(), Vec::new());
+
+        let pairs = vec![
+            (ref_pts[0], mov_pts[0]),
+            (ref_pts[1], mov_pts[1]),
+            (ref_pts[2], mov_pts[2]),
+            (ref_pts[3], mov_pts[3]),
+        ];
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::AlignPairByPoints {
+                reference: id_ref,
+                moving: id_mov,
+                pairs,
+                refine_icp: false,
+            },
+        )
+        .expect("pair align succeeds");
+
+        let aligned = &store.clouds[&id_mov].positions;
+        for (a, r) in aligned.iter().zip(ref_pts.iter()) {
+            let err =
+                ((a[0] - r[0]).powi(2) + (a[1] - r[1]).powi(2) + (a[2] - r[2]).powi(2)).sqrt();
+            assert!(err < 1e-3, "aligned point error too large: {err}");
+        }
+
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::MergeScans {
+                sources: vec![id_ref, id_mov],
+                voxel_mm: 0.5,
+            },
+        )
+        .expect("merge succeeds");
+        assert_eq!(state.scene.len(), 3);
+        let merged_id = state.active_node.unwrap();
+        assert_eq!(store.clouds[&merged_id].positions.len(), 5);
+    }
+
+    #[test]
+    fn coord_align_and_three_point_floor_plane_work_end_to_end() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+
+        let pts = vec![
+            [10.0, 5.0, 20.0],
+            [50.0, 5.0, 20.0],
+            [10.0, 5.0, 60.0],
+            [30.0, 35.0, 40.0],
+            [30.0, 0.0, 40.0],
+        ];
+        let markers = vec![
+            DetectedMarker {
+                image_uv: [0.5, 0.5],
+                position_mm: [10.0, 5.0, 20.0],
+                normal: [0.0, 1.0, 0.0],
+                curvature: [0.0; 3],
+                distance_mm: 250.0,
+                diameter_mm: 6.0,
+                visible: true,
+            },
+            DetectedMarker {
+                image_uv: [0.5, 0.5],
+                position_mm: [50.0, 5.0, 20.0],
+                normal: [0.0, 1.0, 0.0],
+                curvature: [0.0; 3],
+                distance_mm: 250.0,
+                diameter_mm: 6.0,
+                visible: true,
+            },
+        ];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts, markers);
+
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::RemoveFloorPlane {
+                target: id,
+                plane_normal: [0.0, 1.0, 0.0],
+                plane_d: -5.0,
+                distance_mm: 1.0,
+                remove_below: true,
+            },
+        )
+        .expect("floor plane cut succeeds");
+        assert_eq!(store.clouds[&id].positions.len(), 1);
+
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::DeleteMarkers {
+                target: id,
+                indices: vec![0],
+            },
+        )
+        .expect("marker delete succeeds");
+        assert_eq!(store.clouds[&id].markers.len(), 1);
+
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::AlignToCoordSystem {
+                target: id,
+                action: CoordAlignAction::PlaceOnXzPlane,
+            },
+        )
+        .expect("place on xz succeeds");
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::AlignToCoordSystem {
+                target: id,
+                action: CoordAlignAction::CenterOnYAxis,
+            },
+        )
+        .expect("center y succeeds");
+        let p = store.clouds[&id].positions[0];
+        assert!(p[0].abs() < 1e-4 && p[1].abs() < 1e-4 && p[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_point_edits_and_markers() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+
+        let pts = vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+        ];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts, Vec::new());
+        state.active_node = Some(id);
+
+        assert!(!state.can_undo);
+        assert!(!state.can_redo);
+
+        // Selection alone does not push an undo entry
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::SelectPoints {
+                target: id,
+                indices: vec![1, 2],
+                additive: false,
+            },
+        )
+        .expect("select succeeds");
+        assert!(!state.can_undo);
+
+        // Deleting selected points pushes undo
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::DeleteSelectedPoints,
+        )
+        .expect("delete succeeds");
+        assert_eq!(store.clouds[&id].positions.len(), 2);
+        assert_eq!(state.scene[0].vertex_count, 2);
+        assert!(state.can_undo);
+        assert!(!state.can_redo);
+
+        // Undo restores all 4 points
+        assert!(store.undo(&mut state, &mut events));
+        assert_eq!(store.clouds[&id].positions.len(), 4);
+        assert_eq!(state.scene[0].vertex_count, 4);
+        assert!(!state.can_undo);
+        assert!(state.can_redo);
+
+        // Redo reapplies deletion
+        assert!(store.redo(&mut state, &mut events));
+        assert_eq!(store.clouds[&id].positions.len(), 2);
+        assert_eq!(state.scene[0].vertex_count, 2);
+        assert!(state.can_undo);
+        assert!(!state.can_redo);
+    }
+
+    #[test]
+    fn save_and_open_project_preserves_scans_meshes_transforms_and_markers() {
+        use scan_api::ProjectCmd;
+
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+
+        let markers = vec![DetectedMarker {
+            image_uv: [0.5, 0.5],
+            position_mm: [5.0, 10.0, 15.0],
+            normal: [0.0, 1.0, 0.0],
+            curvature: [0.0; 3],
+            distance_mm: 200.0,
+            diameter_mm: 6.0,
+            visible: true,
+        }];
+        let cloud_id = make_cloud_node(
+            &mut store,
+            &mut state,
+            "Scan_A",
+            vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            markers,
+        );
+        Arc::make_mut(store.clouds.get_mut(&cloud_id).unwrap()).deviation_mm =
+            Some(vec![0.1, -0.2]);
+        state.scene[0].transform[3] = [12.0, -4.0, 8.0, 1.0];
+
+        let mesh_id = store.alloc_id();
+        store.meshes.insert(
+            mesh_id,
+            Arc::new(MeshBuffer {
+                positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                colors_rgba: vec![[200, 200, 200, 255]; 3],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                indices: vec![[0, 1, 2]],
+                deviation_mm: None,
+                revision: 1,
+            }),
+        );
+        state.scene.push(SceneNode {
+            id: mesh_id,
+            name: "Mesh_A".into(),
+            kind: SceneNodeKind::Mesh,
+            visible: true,
+            locked: true,
+            vertex_count: 3,
+            triangle_count: 1,
+            bounds_mm: compute_bounds(&[[0.0, 0.0, 0.0], [10.0, 10.0, 0.0]]),
+            transform: identity_mat4(),
+        });
+        state.active_node = Some(cloud_id);
+
+        let path = std::env::temp_dir().join(format!(
+            "raptor_proj_roundtrip_{}.raptor-proj",
+            std::process::id()
+        ));
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            ProjectCmd::SaveProject(path.clone()),
+        )
+        .expect("save project succeeds");
+
+        let mut store2 = SceneStore::new();
+        let mut state2 = AppStateSnapshot::default();
+        let mut events2 = Vec::new();
+        handle_project_cmd(
+            &mut store2,
+            &mut state2,
+            &mut events2,
+            ProjectCmd::OpenProject(path.clone()),
+        )
+        .expect("open project succeeds");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(state2.scene.len(), 2);
+        assert_eq!(state2.active_node, Some(cloud_id));
+        assert_eq!(state2.scene[0].transform[3], [12.0, -4.0, 8.0, 1.0]);
+        assert!(state2.scene[1].locked);
+        assert_eq!(store2.clouds[&cloud_id].markers.len(), 1);
+        assert_eq!(
+            store2.clouds[&cloud_id].markers[0].position_mm,
+            [5.0, 10.0, 15.0]
+        );
+        assert_eq!(
+            store2.clouds[&cloud_id].deviation_mm.as_deref(),
+            Some(&[0.1, -0.2][..])
+        );
+        assert_eq!(store2.meshes[&mesh_id].indices, vec![[0, 1, 2]]);
+        assert_eq!(state2.markers.len(), 1);
+        assert_eq!(state2.device.total_points, 2);
+    }
+}

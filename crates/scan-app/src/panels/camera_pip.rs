@@ -11,8 +11,8 @@ use scan_api::{DetectedMarker, DeviceStatus, PreviewCamera, ScannerBackend, Trac
 
 use crate::icons::Icon;
 use crate::theme::{
-    ACCENT_CYAN, BORDER_CRISP, BORDER_SUBTLE, STATUS_BLUE, STATUS_GREEN, STATUS_RED,
-    STATUS_YELLOW, TEXT_MUTED, WELL_BG, distance_color,
+    ACCENT_CYAN, BORDER_CRISP, BORDER_SUBTLE, STATUS_BLUE, STATUS_GREEN, STATUS_RED, STATUS_YELLOW,
+    TEXT_MUTED, WELL_BG, distance_color,
 };
 use crate::ui_kit::{
     card, format_count, metric_tile, metric_tile_colored, section_title_with_icon, segmented_pills,
@@ -60,6 +60,7 @@ impl CameraPipPanel {
                     }
                 });
             });
+            backend.set_preview_camera(self.active_cam);
 
             if let Some(frame) = backend.camera_preview(self.active_cam) {
                 let needs_upload = self.texture.is_none()
@@ -70,10 +71,7 @@ impl CameraPipPanel {
                     && frame.height > 0
                     && frame.rgba8.len() == (frame.width * frame.height * 4) as usize
                 {
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba8,
-                    );
+                    let img = rotated_preview_image(frame, self.active_cam);
                     match &mut self.texture {
                         Some(tex) => tex.set(img, TextureOptions::LINEAR),
                         None => {
@@ -91,24 +89,33 @@ impl CameraPipPanel {
 
             ui.add_space(4.0);
             let avail_w = ui.available_width().max(140.0);
-            let preview_h = (avail_w * 0.625).clamp(110.0, 220.0);
+            let box_w = avail_w - 2.0;
+            let box_h = (avail_w * 0.95).clamp(160.0, 280.0);
 
-            let preview_rect = Frame::new()
+            let img_rect = Frame::new()
                 .fill(WELL_BG)
                 .stroke(Stroke::new(1.0, BORDER_CRISP))
                 .corner_radius(CornerRadius::same(5))
                 .show(ui, |ui| {
+                    let (box_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(box_w, box_h), egui::Sense::hover());
                     if let Some(tex) = &self.texture
                         && backend.camera_preview(self.active_cam).is_some()
                     {
-                        ui.add(egui::Image::new((tex.id(), Vec2::new(avail_w - 2.0, preview_h))))
-                            .rect
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(avail_w - 2.0, preview_h),
-                            egui::Sense::hover(),
+                        let tex_size = tex.resolution_vec2();
+                        let scale = (box_w / tex_size.x.max(1.0)).min(box_h / tex_size.y.max(1.0));
+                        let draw_size = tex_size * scale;
+                        let draw_rect = Rect::from_center_size(box_rect.center(), draw_size);
+                        ui.painter().image(
+                            tex.id(),
+                            draw_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
                         );
+                        draw_rect
+                    } else {
                         let msg = if self.active_cam == PreviewCamera::Rgb
+                            && !dev.color_mapping
                             && dev.tracking_mode != scan_api::TrackingMode::Texture
                         {
                             "Enable Color Mapping for RGB stream"
@@ -116,24 +123,26 @@ impl CameraPipPanel {
                             "No camera stream"
                         };
                         ui.painter().text(
-                            rect.center(),
+                            box_rect.center(),
                             egui::Align2::CENTER_CENTER,
                             msg,
                             egui::FontId::proportional(11.5),
                             TEXT_MUTED,
                         );
-                        rect
+                        box_rect
                     }
                 })
                 .inner;
 
             // Distance-colored marker overlays (live 2D blobs while armed or actively scanning)
-            if matches!(
-                dev.session_state,
-                scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused
-            ) && !markers.is_empty()
+            if self.active_cam == PreviewCamera::Ir1
+                && matches!(
+                    dev.session_state,
+                    scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused
+                )
+                && !markers.is_empty()
             {
-                let p = ui.painter_at(preview_rect);
+                let p = ui.painter_at(img_rect);
                 for m in markers {
                     if !m.visible
                         || ((m.image_uv[0] - 0.5).abs() < 1e-4
@@ -141,12 +150,13 @@ impl CameraPipPanel {
                     {
                         continue;
                     }
-                    let col = distance_color(m.distance_mm);
+                    let col = distance_color(m.distance_mm, dev.capabilities.working_distance_mm);
+                    // IR1 preview is rotated 90° clockwise: (u, v) -> (1 - v, u)
+                    let ru = (1.0 - m.image_uv[1]).clamp(0.0, 1.0);
+                    let rv = m.image_uv[0].clamp(0.0, 1.0);
                     let pos = Pos2::new(
-                        preview_rect.left()
-                            + m.image_uv[0].clamp(0.0, 1.0) * preview_rect.width(),
-                        preview_rect.top()
-                            + m.image_uv[1].clamp(0.0, 1.0) * preview_rect.height(),
+                        img_rect.left() + ru * img_rect.width(),
+                        img_rect.top() + rv * img_rect.height(),
                     );
                     let glow = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 65);
                     p.circle_filled(pos, 8.0, glow);
@@ -165,16 +175,25 @@ impl CameraPipPanel {
                 };
                 ui.label(RichText::new(cam_name).size(10.5).color(TEXT_MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} markers in view", markers.len()))
-                            .monospace()
-                            .size(10.5)
-                            .color(if markers.is_empty() {
-                                TEXT_MUTED
-                            } else {
-                                ACCENT_CYAN
-                            }),
-                    );
+                    if dev.tracking_mode == scan_api::TrackingMode::Marker {
+                        ui.label(
+                            RichText::new(format!("{} markers in view", markers.len()))
+                                .monospace()
+                                .size(10.5)
+                                .color(if markers.is_empty() {
+                                    TEXT_MUTED
+                                } else {
+                                    ACCENT_CYAN
+                                }),
+                        );
+                    } else {
+                        let mode_lbl = match dev.tracking_mode {
+                            scan_api::TrackingMode::Geometry => "Geometry tracking",
+                            scan_api::TrackingMode::Texture => "Texture tracking",
+                            scan_api::TrackingMode::Marker => unreachable!(),
+                        };
+                        ui.label(RichText::new(mode_lbl).size(10.5).color(TEXT_MUTED));
+                    }
                 });
             });
         });
@@ -221,11 +240,12 @@ impl CameraPipPanel {
                     },
                 );
                 cols[0].add_space(5.0);
-                metric_tile(
-                    &mut cols[0],
-                    "MARKERS",
-                    &format!("{}", dev.detected_markers),
-                );
+                let marker_val = if dev.tracking_mode == scan_api::TrackingMode::Marker {
+                    format!("{}", dev.detected_markers)
+                } else {
+                    "Off".to_string()
+                };
+                metric_tile(&mut cols[0], "MARKERS", &marker_val);
 
                 metric_tile_colored(
                     &mut cols[1],
@@ -241,11 +261,19 @@ impl CameraPipPanel {
 }
 
 fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
+    // All zone bounds come from the device capabilities the backend telemetry used
+    // (`evaluate_distance_z_range`), so the HUD cannot drift from the reported zone.
+    let [opt_min, opt_max] = dev.capabilities.working_distance_mm;
+    let [bar_min, bar_max] = dev.capabilities.distance_bar_range_mm;
+    let span = (bar_max - bar_min).max(1.0);
     let (zone_label, zone_color) = match dev.working_distance_mm {
-        None => ("NO TARGET", TEXT_MUTED),
-        Some(d) if d < 150.0 => ("TOO NEAR (<150 mm)", STATUS_RED),
-        Some(d) if d <= 400.0 => ("OPTIMAL (150–400 mm)", STATUS_GREEN),
-        Some(_) => ("TOO FAR (>400 mm)", STATUS_BLUE),
+        None => ("NO TARGET".to_string(), TEXT_MUTED),
+        Some(d) if d < opt_min => (format!("TOO NEAR (<{opt_min:.0} mm)"), STATUS_RED),
+        Some(d) if d <= opt_max => (
+            format!("OPTIMAL ({opt_min:.0}–{opt_max:.0} mm)"),
+            STATUS_GREEN,
+        ),
+        Some(_) => (format!("TOO FAR (>{opt_max:.0} mm)"), STATUS_BLUE),
     };
 
     ui.horizontal(|ui| {
@@ -265,7 +293,7 @@ fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
         });
     });
     ui.add_space(2.0);
-    status_pill(ui, zone_label, zone_color);
+    status_pill(ui, &zone_label, zone_color);
     ui.add_space(6.0);
 
     let bar_w = ui.available_width().max(120.0);
@@ -275,21 +303,26 @@ fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
 
     p.rect_filled(rect, 5.0, WELL_BG);
 
-    // Zone backdrop bands across 100..500 mm: [100..150]=12.5% Red, [150..400]=62.5% Green, [400..500]=25% Blue
-    let x_150 = rect.left() + rect.width() * 0.125;
-    let x_400 = rect.left() + rect.width() * 0.75;
+    // Zone backdrop bands across the bar range: red below the optimal zone, green inside it,
+    // blue above. Positions derive from the same capability bounds as the zone label.
+    let frac = |mm: f32| ((mm - bar_min) / span).clamp(0.0, 1.0);
+    let x_opt_min = rect.left() + rect.width() * frac(opt_min);
+    let x_opt_max = rect.left() + rect.width() * frac(opt_max);
     p.rect_filled(
-        Rect::from_min_max(rect.min, Pos2::new(x_150, rect.bottom())),
+        Rect::from_min_max(rect.min, Pos2::new(x_opt_min, rect.bottom())),
         0.0,
         Color32::from_rgba_unmultiplied(239, 68, 68, 30),
     );
     p.rect_filled(
-        Rect::from_min_max(Pos2::new(x_150, rect.top()), Pos2::new(x_400, rect.bottom())),
+        Rect::from_min_max(
+            Pos2::new(x_opt_min, rect.top()),
+            Pos2::new(x_opt_max, rect.bottom()),
+        ),
         0.0,
         Color32::from_rgba_unmultiplied(34, 197, 94, 24),
     );
     p.rect_filled(
-        Rect::from_min_max(Pos2::new(x_400, rect.top()), rect.max),
+        Rect::from_min_max(Pos2::new(x_opt_max, rect.top()), rect.max),
         0.0,
         Color32::from_rgba_unmultiplied(59, 130, 246, 30),
     );
@@ -297,27 +330,37 @@ fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
     // Crisp zone divider hairlines
     let div_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     p.line_segment(
-        [Pos2::new(x_150, rect.top()), Pos2::new(x_150, rect.bottom())],
+        [
+            Pos2::new(x_opt_min, rect.top()),
+            Pos2::new(x_opt_min, rect.bottom()),
+        ],
         div_stroke,
     );
     p.line_segment(
-        [Pos2::new(x_400, rect.top()), Pos2::new(x_400, rect.bottom())],
+        [
+            Pos2::new(x_opt_max, rect.top()),
+            Pos2::new(x_opt_max, rect.bottom()),
+        ],
         div_stroke,
     );
 
-    // 16-bin histogram bars
+    // 16-bin histogram bars (bin centers match the backend's bar-range binning)
     let bin_w = rect.width() / 16.0;
+    let bin_w_mm = span / 16.0;
     for (i, &val) in dev.distance_histogram.iter().enumerate() {
         let h = (val.clamp(0.0, 1.0) * (rect.height() - 8.0)).max(0.0);
         if h <= 0.5 {
             continue;
         }
-        let bin_center_mm = 100.0 + (i as f32 + 0.5) * 25.0;
-        let col = distance_color(bin_center_mm);
+        let bin_center_mm = bar_min + (i as f32 + 0.5) * bin_w_mm;
+        let col = distance_color(bin_center_mm, [opt_min, opt_max]);
         let x0 = rect.left() + i as f32 * bin_w + 1.5;
         let x1 = x0 + (bin_w - 3.0).max(1.0);
         p.rect_filled(
-            Rect::from_min_max(Pos2::new(x0, rect.bottom() - h), Pos2::new(x1, rect.bottom())),
+            Rect::from_min_max(
+                Pos2::new(x0, rect.bottom() - h),
+                Pos2::new(x1, rect.bottom()),
+            ),
             1.5,
             col,
         );
@@ -325,7 +368,7 @@ fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
 
     // Median distance needle with subtle glow halo
     if let Some(d) = dev.working_distance_mm {
-        let norm = ((d - 100.0) / 400.0).clamp(0.0, 1.0);
+        let norm = ((d - bar_min) / span).clamp(0.0, 1.0);
         let nx = rect.left() + norm * rect.width();
         p.line_segment(
             [Pos2::new(nx, rect.top()), Pos2::new(nx, rect.bottom())],
@@ -352,29 +395,96 @@ fn paint_distance_hud(ui: &mut egui::Ui, dev: &DeviceStatus) {
     tp.text(
         Pos2::new(tick_rect.left(), tick_rect.center().y),
         egui::Align2::LEFT_CENTER,
-        "100",
+        format!("{bar_min:.0}"),
         font.clone(),
         TEXT_MUTED,
     );
     tp.text(
-        Pos2::new(x_150, tick_rect.center().y),
+        Pos2::new(x_opt_min, tick_rect.center().y),
         egui::Align2::CENTER_CENTER,
-        "150",
+        format!("{opt_min:.0}"),
         font.clone(),
         STATUS_RED,
     );
     tp.text(
-        Pos2::new(x_400, tick_rect.center().y),
+        Pos2::new(x_opt_max, tick_rect.center().y),
         egui::Align2::CENTER_CENTER,
-        "400",
+        format!("{opt_max:.0}"),
         font.clone(),
         STATUS_BLUE,
     );
     tp.text(
         Pos2::new(tick_rect.right(), tick_rect.center().y),
         egui::Align2::RIGHT_CENTER,
-        "500 mm",
+        format!("{bar_max:.0} mm"),
         font,
         TEXT_MUTED,
     );
+}
+
+/// Rotate live preview images to upright operator orientation:
+/// - `Ir1` / `Ir2`: 90° clockwise (right)
+/// - `Rgb`: 90° counter-clockwise (left)
+fn rotated_preview_image(frame: &scan_api::CameraPreviewFrame, cam: PreviewCamera) -> ColorImage {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let out_w = h;
+    let out_h = w;
+    let mut out = vec![0u8; out_w * out_h * 4];
+    match cam {
+        PreviewCamera::Ir1 | PreviewCamera::Ir2 => {
+            // 90° clockwise: (x, y) -> (h - 1 - y, x)
+            for y in 0..h {
+                let dx = h - 1 - y;
+                for x in 0..w {
+                    let src = (y * w + x) * 4;
+                    let dst = (x * out_w + dx) * 4;
+                    out[dst..dst + 4].copy_from_slice(&frame.rgba8[src..src + 4]);
+                }
+            }
+        }
+        PreviewCamera::Rgb => {
+            // 90° counter-clockwise: (x, y) -> (y, w - 1 - x)
+            for y in 0..h {
+                for x in 0..w {
+                    let dy = w - 1 - x;
+                    let src = (y * w + x) * 4;
+                    let dst = (dy * out_w + y) * 4;
+                    out[dst..dst + 4].copy_from_slice(&frame.rgba8[src..src + 4]);
+                }
+            }
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([out_w, out_h], &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_rotation_maps_ir_cw_and_rgb_ccw() {
+        // 3x2 image with distinct top-left (R=10) and top-right (R=20) pixels
+        let mut rgba8 = vec![0u8; 3 * 2 * 4];
+        rgba8[0..4].copy_from_slice(&[10, 0, 0, 255]); // (0, 0)
+        rgba8[2 * 4..3 * 4].copy_from_slice(&[20, 0, 0, 255]); // (2, 0)
+        let frame = scan_api::CameraPreviewFrame {
+            width: 3,
+            height: 2,
+            rgba8,
+            timestamp_us: 1,
+        };
+
+        let ir = rotated_preview_image(&frame, PreviewCamera::Ir1);
+        assert_eq!(ir.resolution(), [2, 3]);
+        // 90° CW: (0,0) -> (1,0), (2,0) -> (1,2)
+        assert_eq!(ir[(1, 0)].r(), 10);
+        assert_eq!(ir[(1, 2)].r(), 20);
+
+        let rgb = rotated_preview_image(&frame, PreviewCamera::Rgb);
+        assert_eq!(rgb.resolution(), [2, 3]);
+        // 90° CCW: (0,0) -> (0,2), (2,0) -> (0,0)
+        assert_eq!(rgb[(0, 2)].r(), 10);
+        assert_eq!(rgb[(0, 0)].r(), 20);
+    }
 }

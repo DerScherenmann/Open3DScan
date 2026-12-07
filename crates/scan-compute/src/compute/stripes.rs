@@ -93,12 +93,6 @@ impl VulkanStripeExtractor {
         cfg: &StripeConfig,
         transpose: bool,
     ) -> Result<[Vec<Vec<VerticalStripePeak>>; 2], String> {
-        let total_len = (left.len() + right.len()).next_multiple_of(4);
-        let mut input = Vec::with_capacity(total_len);
-        input.extend_from_slice(left);
-        input.extend_from_slice(right);
-        input.resize(total_len, 0);
-
         let outer = if transpose { width } else { height };
         let lines = outer.div_ceil(cfg.row_stride);
         let max_peaks = cfg.max_peaks_per_row.max(1);
@@ -117,12 +111,12 @@ impl VulkanStripeExtractor {
             _pad1: 0,
         };
         let per_cam = lines as usize * max_peaks as usize;
-        let output = self.ctx.dispatch_1d(
+        let output = self.ctx.dispatch_1d_slices(
             &self.pipeline,
             bytemuck::bytes_of(&params),
-            &input,
+            &[left, right],
             per_cam * 2,
-            lines * 2,
+            lines * 2 * 64,
         )?;
         let (l, r) = output.split_at(per_cam);
         Ok([
@@ -172,7 +166,7 @@ impl StripeExtractor for VulkanStripeExtractor {
             bytemuck::bytes_of(&params),
             &input,
             lines as usize * max_peaks as usize,
-            lines,
+            lines * 64,
         )?;
         Ok(Self::decode_rows(&output, max_peaks as usize))
     }

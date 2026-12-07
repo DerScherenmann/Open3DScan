@@ -1,0 +1,761 @@
+# Clean-room Orbbec / Creality 3D Scanner Device Profiles
+#
+# Default USB VID/PIDs, firmware work modes, stream profiles, depth ranges, and
+# exposure/gain envelopes for the Orbbec / Creality UVC-XU scanner family.
+#
+# Hardware verification status:
+# - ONLY `creality-raptor` (1st generation CR-Scan Raptor, 2bc5:06a8) is live-tested
+#   and verified (`verified = true`).
+# - All other models are `verified = false` (read-only USB discovery & probing only)
+#   until their UVC-XU commands and calibration layouts are verified on live hardware.
+
+[[scanner]]
+driver_id = "creality-raptor"
+display_name = "CR-Scan Raptor (1st Gen)"
+vid = 0x2bc5
+pids = [0x06a8]
+verified = true
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [150.0, 400.0]
+distance_bar_range_mm = [100.0, 500.0]
+optical_to_front_mm = 23.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 150.0
+nir_z_max_mm = 650.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 150.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Chip Scale Speckle Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Sensor Binned Speckle Scan"
+width = 960
+height = 600
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-raptor-pro"
+display_name = "CR-Scan Raptor Pro"
+vid = 0x2bc5
+pids = [0x0c03]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [160.0, 400.0]
+distance_bar_range_mm = [100.0, 600.0]
+optical_to_front_mm = 23.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 170.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 160.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "blue_laser_cross_lines"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 550.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Chip Scale Speckle Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Sensor Binned Speckle Scan"
+width = 960
+height = 600
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-raptor-x"
+display_name = "CR-Scan Raptor X"
+vid = 0x2bc5
+pids = [0x0c00]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [160.0, 400.0]
+distance_bar_range_mm = [100.0, 600.0]
+optical_to_front_mm = 23.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 170.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 160.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "blue_laser_cross_lines"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 550.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Chip Scale Speckle Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Sensor Binned Speckle Scan"
+width = 960
+height = 600
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-raptor-pro-max"
+display_name = "CR-Scan Raptor Pro Max"
+vid = 0x2bc5
+pids = [0x0c11]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [160.0, 400.0]
+distance_bar_range_mm = [100.0, 600.0]
+optical_to_front_mm = 23.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 170.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 160.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "blue_laser_cross_lines"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 550.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Chip Scale Speckle Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Sensor Binned Speckle Scan"
+width = 960
+height = 600
+fps = 50
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-raptor-pika"
+display_name = "CR-Scan Raptor Pika"
+vid = 0x2bc5
+pids = [0x0c0b]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [150.0, 400.0]
+distance_bar_range_mm = [100.0, 500.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 150.0
+nir_z_max_mm = 1000.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Scan"
+width = 1920
+height = 1200
+fps = 30
+depth_min_mm = 150.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Speckle Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 1000.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-otter"
+display_name = "CR-Scan Otter"
+vid = 0x2bc5
+pids = [0x06da]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [120, 14000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 14000
+gain_range = [1000, 15000]
+working_distance_mm = [110.0, 1000.0]
+distance_bar_range_mm = [100.0, 1200.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["geometry", "texture", "marker"]
+nir_z_min_mm = 110.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = true
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Close_range_mode Default"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 110.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Long_range_mode Default"
+width = 960
+height = 600
+fps = 30
+depth_min_mm = 180.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-otter-lite"
+display_name = "CR-Scan Otter Lite"
+vid = 0x2bc5
+pids = [0x0c04, 0x0c09]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [120, 5000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 5000
+gain_range = [1000, 15000]
+working_distance_mm = [120.0, 1000.0]
+distance_bar_range_mm = [100.0, 1200.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["geometry", "texture", "marker"]
+nir_z_min_mm = 120.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = true
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Close_range_mode Default"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 120.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Long_range_mode Default"
+width = 960
+height = 600
+fps = 30
+depth_min_mm = 180.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-ferret"
+display_name = "CR-Scan Ferret / Ferret Pro"
+vid = 0x2bc5
+pids = [0x069c, 0x06a1]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = false
+has_rgb = true
+has_physical_buttons = false
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [150.0, 720.0]
+distance_bar_range_mm = [100.0, 800.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["geometry", "texture"]
+nir_z_min_mm = 140.0
+nir_z_max_mm = 720.0
+marker_use_nir_detector = true
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Close_range_mode Default"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 140.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Long_range_mode Default"
+width = 640
+height = 400
+fps = 30
+depth_min_mm = 200.0
+depth_max_mm = 720.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-sermoon-s1"
+display_name = "Creality Sermoon S1"
+vid = 0x2bc5
+pids = [0x0c06]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [170.0, 400.0]
+distance_bar_range_mm = [100.0, 1200.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 170.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Big FOV Scan"
+width = 1920
+height = 1200
+fps = 60
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Speckle Fine Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Speckle Large Range Scan"
+width = 960
+height = 600
+fps = 30
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-sermoon-x1"
+display_name = "Creality Sermoon X1"
+vid = 0x2bc5
+pids = [0x0c05]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [160.0, 400.0]
+distance_bar_range_mm = [100.0, 1200.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 160.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Big Fov Scan"
+width = 1920
+height = 1200
+fps = 30
+depth_min_mm = 160.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "blue_laser_cross_lines"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Fast Scan"
+width = 1920
+height = 1200
+fps = 90
+depth_min_mm = 200.0
+depth_max_mm = 550.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Speckle Fine Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 160.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Speckle Fast Scan"
+width = 960
+height = 600
+fps = 30
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-sermoon-p1"
+display_name = "Creality Sermoon P1 / P1S"
+vid = 0x2bc5
+pids = [0x0c08, 0x0c0d]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [170.0, 400.0]
+distance_bar_range_mm = [100.0, 1200.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 170.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Big FOV Scan"
+width = 1920
+height = 1200
+fps = 60
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Speckle Fine Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Speckle Large Range Scan"
+width = 960
+height = 600
+fps = 30
+depth_min_mm = 200.0
+depth_max_mm = 1200.0
+
+# ---------------------------------------------------------------------------
+
+[[scanner]]
+driver_id = "creality-m1-ultra"
+display_name = "Creality M1 Ultra"
+vid = 0x2bc5
+pids = [0x0c10]
+verified = false
+xu_unit_id = 4
+ir1_ifaces = [0, 1]
+ir2_ifaces = [2, 3]
+rgb_ifaces = [4, 5]
+hid_interface = 6
+laser_flash_addr = 0x00200000
+laser_flash_len = 16384
+mode_switch_settle_ms = 360
+has_imu = true
+has_rgb = true
+has_physical_buttons = true
+laser_power_supported = false
+exposure_range_us = [100, 12000]
+ae_laser_range_us = [1000, 3000]
+ae_nir_max_us = 3000
+gain_range = [1000, 15000]
+working_distance_mm = [170.0, 400.0]
+distance_bar_range_mm = [100.0, 1200.0]
+optical_to_front_mm = 0.0
+supported_tracking = ["marker", "geometry", "texture"]
+nir_z_min_mm = 170.0
+nir_z_max_mm = 1200.0
+marker_use_nir_detector = false
+
+[[scanner.mode]]
+scan_mode = "blue_laser_7_line"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Big FOV Scan"
+width = 1920
+height = 1200
+fps = 60
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "blue_laser_cross_lines"
+work_mode = "laser_lines"
+work_mode_name = "Laser Lines Fast B Scan"
+width = 1920
+height = 1200
+fps = 60
+depth_min_mm = 200.0
+depth_max_mm = 550.0
+
+[[scanner.mode]]
+scan_mode = "nir_structured_light"
+work_mode = "chip_scale_speckle"
+work_mode_name = "Speckle Fine Scan"
+width = 1280
+height = 800
+fps = 30
+depth_min_mm = 170.0
+depth_max_mm = 400.0
+
+[[scanner.mode]]
+scan_mode = "nir_binned"
+work_mode = "sensor_binned_speckle"
+work_mode_name = "Speckle Fast Scan"
+width = 960
+height = 600
+fps = 30
+depth_min_mm = 200.0
+depth_max_mm = 1200.0

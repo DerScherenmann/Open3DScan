@@ -1,7 +1,10 @@
 //! Pro metrology & reverse-engineering algorithms: CAD primitive fitting (plane, sphere),
 //! 3-2-1 datum alignment, signed deviation statistics, and 2D cross-section slicing.
 
-use crate::math::{Pose3, cross, dot, norm, normalize, solve_linear, sub};
+use crate::math::{
+    Pose3, add, cross, dot, exp_so3, mat3_mul, mat3_mul_vec, norm, normalize, scale, solve_linear,
+    sub,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FittedPlane {
@@ -77,7 +80,10 @@ pub fn datum_align_321(
     if norm(z_axis) < 0.5 {
         return None;
     }
-    let proj = sub(secondary_dir, crate::math::scale(z_axis, dot(secondary_dir, z_axis)));
+    let proj = sub(
+        secondary_dir,
+        crate::math::scale(z_axis, dot(secondary_dir, z_axis)),
+    );
     let x_axis = normalize(proj);
     if norm(x_axis) < 0.5 {
         return None;
@@ -85,8 +91,224 @@ pub fn datum_align_321(
     let y_axis = normalize(cross(z_axis, x_axis));
 
     let r = [x_axis, y_axis, z_axis];
-    let t = crate::math::scale(crate::math::mat3_mul_vec(&r, origin_point), -1.0);
+    let t = scale(mat3_mul_vec(&r, origin_point), -1.0);
     Some(Pose3 { r, t })
+}
+
+/// Symmetric 3×3 Jacobi eigendecomposition returning eigenvalues and unit eigenvectors
+/// sorted in **descending** eigenvalue order `[(lambda_0, v_0), (lambda_1, v_1), (lambda_2, v_2)]`.
+fn eigen_sym3_desc(mut a: [[f64; 3]; 3]) -> [(f64, [f64; 3]); 3] {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..20 {
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let apq = a[p][q];
+            if apq.abs() < 1e-12 {
+                continue;
+            }
+            let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+
+            let app = a[p][p];
+            let aqq = a[q][q];
+            a[p][p] = app - t * apq;
+            a[q][q] = aqq + t * apq;
+            a[p][q] = 0.0;
+            a[q][p] = 0.0;
+
+            for r in 0..3 {
+                if r != p && r != q {
+                    let arp = a[r][p];
+                    let arq = a[r][q];
+                    a[r][p] = c * arp - s * arq;
+                    a[p][r] = a[r][p];
+                    a[r][q] = s * arp + c * arq;
+                    a[q][r] = a[r][q];
+                }
+            }
+            for row in &mut v {
+                let vp = row[p];
+                let vq = row[q];
+                row[p] = c * vp - s * vq;
+                row[q] = s * vp + c * vq;
+            }
+        }
+    }
+    let mut eigs = [
+        (a[0][0], normalize([v[0][0], v[1][0], v[2][0]])),
+        (a[1][1], normalize([v[0][1], v[1][1], v[2][1]])),
+        (a[2][2], normalize([v[0][2], v[1][2], v[2][2]])),
+    ];
+    eigs.sort_by(|x, y| y.0.total_cmp(&x.0));
+    eigs
+}
+
+/// Automatically align a scanned object into the world CAD coordinate system via PCA:
+/// - Largest extent along `+X`, second largest along `+Z`, thinnest (height) along `+Y`.
+/// - If `center_xz` is true, centers the object so the Y axis passes through its X/Z midpoint.
+/// - If `place_on_xz` is true, translates Y so the lowest point rests flush on the X-Z plane (`Y = 0`);
+///   otherwise centers Y at `0`.
+pub fn auto_align_to_coord_system(
+    points: &[[f64; 3]],
+    place_on_xz: bool,
+    center_xz: bool,
+) -> Option<Pose3> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut mean = [0.0; 3];
+    for p in points {
+        mean = add(mean, *p);
+    }
+    mean = scale(mean, 1.0 / points.len() as f64);
+
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in points {
+        let d = sub(*p, mean);
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[i][j] += d[i] * d[j];
+            }
+        }
+    }
+
+    let eigs = eigen_sym3_desc(cov);
+    let mut x_axis = eigs[0].1;
+    let mut y_axis = eigs[2].1;
+
+    // Keep +Y in the upper hemisphere when possible to avoid unnecessary 180° flips.
+    if y_axis[1] < 0.0 {
+        y_axis = scale(y_axis, -1.0);
+    }
+    // Keep +X pointing generally toward +X when possible for deterministic orientation.
+    if x_axis[0] < 0.0 {
+        x_axis = scale(x_axis, -1.0);
+    }
+    // Enforce right-handed orthonormal basis: x × y = z.
+    let z_axis = normalize(cross(x_axis, y_axis));
+    x_axis = normalize(cross(y_axis, z_axis));
+
+    let r = [x_axis, y_axis, z_axis];
+
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for p in points {
+        let rp = mat3_mul_vec(&r, *p);
+        for k in 0..3 {
+            mn[k] = mn[k].min(rp[k]);
+            mx[k] = mx[k].max(rp[k]);
+        }
+    }
+
+    let tx = if center_xz {
+        -0.5 * (mn[0] + mx[0])
+    } else {
+        0.0
+    };
+    let ty = if place_on_xz {
+        -mn[1]
+    } else {
+        -0.5 * (mn[1] + mx[1])
+    };
+    let tz = if center_xz {
+        -0.5 * (mn[2] + mx[2])
+    } else {
+        0.0
+    };
+
+    Some(Pose3 { r, t: [tx, ty, tz] })
+}
+
+/// Align an object so the plane defined by 3 picked points `(p0, p1, p2)` sits flat on the
+/// world X-Z plane (`Y = 0`), with `+X` aligned along `p0 -> p1` and the object optionally
+/// centered on the Y axis (`center_x = 0, center_z = 0`).
+///
+/// Automatically orients `+Y` toward the side containing the bulk of `points`; set `flip_up`
+/// to invert `+Y` / `-Y`.
+pub fn align_plane_to_xz(
+    points: &[[f64; 3]],
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    flip_up: bool,
+    center_xz: bool,
+) -> Option<Pose3> {
+    let raw_n = cross(sub(p1, p0), sub(p2, p0));
+    if norm(raw_n) < 1e-6 {
+        return None;
+    }
+    let mut y_axis = normalize(raw_n);
+
+    // Orient y_axis toward the side where the object's centroid lies.
+    if !points.is_empty() {
+        let mut mean = [0.0; 3];
+        for p in points {
+            mean = add(mean, *p);
+        }
+        mean = scale(mean, 1.0 / points.len() as f64);
+        if dot(sub(mean, p0), y_axis) < 0.0 {
+            y_axis = scale(y_axis, -1.0);
+        }
+    }
+    if flip_up {
+        y_axis = scale(y_axis, -1.0);
+    }
+
+    let edge = sub(p1, p0);
+    let edge_proj = sub(edge, scale(y_axis, dot(edge, y_axis)));
+    let x_axis = if norm(edge_proj) > 1e-6 {
+        normalize(edge_proj)
+    } else {
+        let fallback = if y_axis[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        normalize(sub(fallback, scale(y_axis, dot(fallback, y_axis))))
+    };
+    let z_axis = normalize(cross(x_axis, y_axis));
+    let r = [x_axis, y_axis, z_axis];
+
+    let rp0 = mat3_mul_vec(&r, p0);
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for p in points {
+        let rp = mat3_mul_vec(&r, *p);
+        for k in 0..3 {
+            mn[k] = mn[k].min(rp[k]);
+            mx[k] = mx[k].max(rp[k]);
+        }
+    }
+
+    let (tx, tz) = if center_xz && !points.is_empty() {
+        (-0.5 * (mn[0] + mx[0]), -0.5 * (mn[2] + mx[2]))
+    } else {
+        (-rp0[0], -rp0[2])
+    };
+    let ty = -rp0[1];
+
+    Some(Pose3 { r, t: [tx, ty, tz] })
+}
+
+/// Build an SE(3) rigid transform rotating by Euler angles `rot_deg` `(rx, ry, rz)` around
+/// `pivot`, followed by translation `translate_mm`.
+pub fn pose_from_euler_deg_and_translation(
+    rot_deg: [f64; 3],
+    translate_mm: [f64; 3],
+    pivot: [f64; 3],
+) -> Pose3 {
+    let rx = exp_so3([rot_deg[0].to_radians(), 0.0, 0.0]);
+    let ry = exp_so3([0.0, rot_deg[1].to_radians(), 0.0]);
+    let rz = exp_so3([0.0, 0.0, rot_deg[2].to_radians()]);
+    let r = mat3_mul(&rz, &mat3_mul(&ry, &rx));
+    let r_pivot = mat3_mul_vec(&r, pivot);
+    let t = add(sub(pivot, r_pivot), translate_mm);
+    Pose3 { r, t }
 }
 
 /// Compute signed point-to-plane deviations and summary metrology stats.
@@ -181,5 +403,73 @@ mod tests {
 
         let slice = slice_cross_section_2d(&pts, [0.0, 0.0, 1.0], 250.0, 1.0);
         assert!(!slice.is_empty());
+    }
+
+    #[test]
+    fn auto_align_places_tilted_box_on_xz_and_centers_y_axis() {
+        // Create a controller-like box (150 x 40 x 90 mm) tilted arbitrarily and offset
+        let rot = exp_so3([0.5, -0.7, 0.3]);
+        let offset = [120.0, -80.0, 300.0];
+        let mut pts = Vec::new();
+        for ix in 0..8 {
+            for iy in 0..4 {
+                for iz in 0..6 {
+                    let local = [
+                        (ix as f64 / 7.0) * 150.0,
+                        (iy as f64 / 3.0) * 40.0,
+                        (iz as f64 / 5.0) * 90.0,
+                    ];
+                    let p = add(mat3_mul_vec(&rot, local), offset);
+                    pts.push(p);
+                }
+            }
+        }
+        let pose = auto_align_to_coord_system(&pts, true, true).unwrap();
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for p in &pts {
+            let q = pose.transform_point(*p);
+            for k in 0..3 {
+                mn[k] = mn[k].min(q[k]);
+                mx[k] = mx[k].max(q[k]);
+            }
+        }
+        assert!(
+            mn[1].abs() < 1e-6,
+            "min_y should sit on X-Z plane: {}",
+            mn[1]
+        );
+        assert!(
+            ((mn[0] + mx[0]) * 0.5).abs() < 1e-6,
+            "X should be centered around Y axis"
+        );
+        assert!(
+            ((mn[2] + mx[2]) * 0.5).abs() < 1e-6,
+            "Z should be centered around Y axis"
+        );
+        // Extent along X > Z > Y
+        assert!((mx[0] - mn[0]) > (mx[2] - mn[2]));
+        assert!((mx[2] - mn[2]) > (mx[1] - mn[1]));
+    }
+
+    #[test]
+    fn align_plane_to_xz_flattens_picked_face_to_y_zero() {
+        let rot = exp_so3([0.8, 0.4, -0.5]);
+        let p0 = add(mat3_mul_vec(&rot, [0.0, 0.0, 0.0]), [50.0, 30.0, 200.0]);
+        let p1 = add(mat3_mul_vec(&rot, [40.0, 0.0, 0.0]), [50.0, 30.0, 200.0]);
+        let p2 = add(mat3_mul_vec(&rot, [0.0, 0.0, 30.0]), [50.0, 30.0, 200.0]);
+        let top = add(mat3_mul_vec(&rot, [20.0, 25.0, 15.0]), [50.0, 30.0, 200.0]);
+        let pts = [p0, p1, p2, top];
+
+        let pose = align_plane_to_xz(&pts, p0, p1, p2, false, true).unwrap();
+        for p in [p0, p1, p2] {
+            let q = pose.transform_point(p);
+            assert!(
+                q[1].abs() < 1e-6,
+                "base point must lie on Y=0, got {}",
+                q[1]
+            );
+        }
+        assert!(pose.transform_point(top)[1] > 24.9);
     }
 }

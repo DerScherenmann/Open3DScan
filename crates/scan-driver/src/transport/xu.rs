@@ -133,12 +133,12 @@ impl XuHandle {
                 continue;
             };
             let length = self.get_len(unit, sel).unwrap_or(0);
-            let cur_sample = if read_cur_values && info.supports_get() && length > 0 && length <= 1024
-            {
-                self.get_cur(unit, sel, length).ok()
-            } else {
-                None
-            };
+            let cur_sample =
+                if read_cur_values && info.supports_get() && length > 0 && length <= 1024 {
+                    self.get_cur(unit, sel, length).ok()
+                } else {
+                    None
+                };
             results.push(XuSelectorProbe {
                 unit,
                 selector: sel,

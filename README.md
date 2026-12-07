@@ -1,8 +1,10 @@
 # Open3DScan
 
-Clean-room, open-source, Linux-first 3D scanning, editing, alignment, meshing, texturing, and metrology suite — live-verified on the **Creality CR-Scan Raptor** (`VID 2bc5`, `PID 06a8` — 7-line blue laser + NIR structured light + 1280×800 RGB + 1 kHz HID IMU) and structured around a multi-scanner driver architecture for the Orbbec / Creality UVC-XU family (Raptor Pro, Raptor X, Otter, Ferret templates included).
+Clean-room, open-source, Linux-first 3D scanning, editing, alignment, meshing, texturing, and metrology suite designed to support **all 3D scanners** through a pluggable driver architecture (`ScannerDriver` + declarative device profiles in [`crates/scan-driver/profiles/orbbec_scanners.toml`](crates/scan-driver/profiles/orbbec_scanners.toml)).
 
-> **Note:** Yes, this project is vibe-coded — and I don't really care, because there are no other open-source projects for these scanners. If it helps you scan on Linux without proprietary Windows-only software, enjoy it; PRs, bug reports, and hardware traces are always welcome.
+> **Hardware Support Status:** Open3DScan is built as a general multi-scanner suite, **but only the first-generation Creality CR-Scan Raptor (`VID 2bc5`, `PID 06a8`) has been tested and live-verified on hardware**. All other Orbbec / Creality scanner profiles (Raptor Pro, Raptor X, Raptor Pro Max, Raptor Pika, Otter, Otter Lite, Ferret / Ferret Pro, Sermoon S1 / X1 / P1 / P1S, M1 Ultra) are included with their default USB PIDs, modes, depth ranges, and exposure limits, but remain **untested (`verified = false`)** — they allow read-only USB discovery/probing and block active emitter/mode writes until verified on real hardware.
+
+> **Note:** Yes, this project is vibe-coded — and I don't really care, because there are no other open-source projects for these scanners. If it helps you scan on Linux without proprietary Windows-only software, enjoy it; PRs, bug reports, and hardware traces for other scanners are always welcome.
 
 - **Vulkan-only GPU architecture (no CUDA)** — runs natively on AMD APUs (unified memory), Intel, and NVIDIA via `wgpu`.
 - **Rust core + desktop UI** (`eframe` + `egui` + `wgpu`) with an isolated **C++20 static library** (`scan-geom`) strictly for offline mesh repair, smoothing, and CAD/metrology operations.
@@ -111,13 +113,21 @@ cargo run -p scan-cli -- laser off
 - [CBR1 Calibration Board QR Spec](docs/hardware/calibration-board-cbr1.md)
 - [UVC Extension Unit Channels](docs/protocol/uvc-xu-channels.md)
 - [Orbbec XU Command Protocol](docs/protocol/orbbec-xu-protocol.md)
+- [Orbbec Device Profiles & Work-Mode Discovery](docs/protocol/orbbec-device-profiles.md)
 - [Orbbec Factory Calibration Flash Layout](docs/protocol/orbbec-calibration-flash.md)
 - [Orbbec 16-bit Byte-Swapped RLE Frame Format](docs/protocol/orbbec-rle-frame.md)
 - [Raw Recording Metadata Specification](docs/protocol/raptor-raw-recording.md)
 - [UI ↔ GPU ↔ Backend Bindings](docs/architecture/ui-bindings.md)
 - [Live Reconstruction & Validation](docs/architecture/live-reconstruction.md)
 
-> Laser-power control remains disabled pending hardware verification.
+---
+
+## Missing Features & Untested Areas
+
+- **Calibration (untested):** The CBR1 calibration routine (`scan-cli calibrate`) has **not** been tested on hardware yet and currently performs read-only verification only — writing updated calibration data back to scanner SPI flash is not implemented.
+- **Firmware updates (not implemented):** Updating scanner firmware is not supported and not tested; use the official vendor software if a firmware update is required.
+- **Laser-power control:** Disabled pending hardware verification.
+- **Other scanners (untested):** Only the **first-generation CR-Scan Raptor (`2bc5:06a8`)** is tested on real hardware. All other profiles in [`crates/scan-driver/profiles/orbbec_scanners.toml`](crates/scan-driver/profiles/orbbec_scanners.toml) (Raptor Pro, Raptor X, Raptor Pro Max, Raptor Pika, Otter, Otter Lite, Ferret / Ferret Pro, Sermoon S1 / X1 / P1 / P1S, M1 Ultra) are gated with `verified = false` (read-only USB discovery/probing only) until verified with live hardware traces. Non-Orbbec scanner families can be added by implementing `ScannerDriver`.
 
 ---
 
@@ -131,4 +141,4 @@ cargo clippy --workspace --all-targets
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0**.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

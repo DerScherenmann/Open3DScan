@@ -14,6 +14,7 @@ pub mod texture;
 use scan_api::{AppStateSnapshot, SceneNodeId, UiCommand};
 
 use crate::icons::Icon;
+use crate::interaction::ViewportInteraction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowStage {
@@ -92,4 +93,5 @@ pub struct PanelCtx<'a> {
     pub commands: &'a mut Vec<UiCommand>,
     pub fit_node: &'a mut Option<SceneNodeId>,
     pub selected_points: usize,
+    pub interaction: &'a mut ViewportInteraction,
 }

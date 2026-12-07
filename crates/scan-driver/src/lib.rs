@@ -1,6 +1,7 @@
 //! Multi-scanner USB / UVC / V4L2 / HID driver layer and scanner registry.
 
 pub mod drivers;
+pub mod profiles;
 pub mod registry;
 pub mod traits;
 pub mod transport;

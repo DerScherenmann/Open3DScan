@@ -83,17 +83,102 @@ pub fn extract_gray8_from_rle(raw: &[u8], width: usize, height: usize) -> Result
         (width * 7) / 4
     };
     let expected = row_stride * height;
-    let unpacked = decode_rle_bytes(raw, expected);
-    if unpacked.len() != expected {
-        return Err(format!(
-            "corrupted/truncated RLE frame: decoded {} bytes, expected exact {expected} ({row_stride}x{height})",
-            unpacked.len(),
-        ));
+    let total_gray = width * height;
+    let n = raw.len() & !1;
+    let max_len = expected.saturating_add(64);
+    let mut gray = Vec::with_capacity(total_gray);
+
+    let mut i = 0usize;
+    let mut decoded = 0usize;
+    let mut col = 0usize;
+
+    while i < n && decoded <= max_len {
+        let ctrl = raw[i ^ 1];
+        i += 1;
+        if ctrl == 0 {
+            break;
+        }
+        if (ctrl & 0x80) != 0 {
+            let count = (ctrl & 0x7f) as usize;
+            if i >= n {
+                break;
+            }
+            let val = raw[i ^ 1];
+            i += 1;
+            let mut rem = count.min(max_len.saturating_sub(decoded) + 1);
+            decoded += rem;
+            while rem > 0 {
+                if col < width {
+                    let take = rem.min(width - col);
+                    let cap_left = total_gray.saturating_sub(gray.len());
+                    let write = take.min(cap_left);
+                    if write > 0 {
+                        gray.resize(gray.len() + write, val);
+                    }
+                    col += take;
+                    rem -= take;
+                } else {
+                    let skip = rem.min(row_stride - col);
+                    col += skip;
+                    rem -= skip;
+                }
+                if col == row_stride {
+                    col = 0;
+                }
+            }
+        } else {
+            let count = ctrl as usize;
+            let mut rem = (n - i).min(count).min(max_len.saturating_sub(decoded) + 1);
+            decoded += rem;
+            while rem > 0 {
+                if col < width {
+                    let take = rem.min(width - col);
+                    let cap_left = total_gray.saturating_sub(gray.len());
+                    let write = take.min(cap_left);
+                    if write > 0 {
+                        let mut k = 0usize;
+                        if (i & 1) != 0 {
+                            gray.push(raw[i ^ 1]);
+                            i += 1;
+                            k += 1;
+                        }
+                        let pair_bytes = (write - k) & !1;
+                        if pair_bytes > 0 {
+                            let (pairs, _) = raw[i..i + pair_bytes].as_chunks::<2>();
+                            for &[b0, b1] in pairs {
+                                gray.push(b1);
+                                gray.push(b0);
+                            }
+                            i += pair_bytes;
+                            k += pair_bytes;
+                        }
+                        if k < write {
+                            gray.push(raw[i ^ 1]);
+                            i += 1;
+                        }
+                        i += take - write;
+                    } else {
+                        i += take;
+                    }
+                    col += take;
+                    rem -= take;
+                } else {
+                    let skip = rem.min(row_stride - col);
+                    i += skip;
+                    col += skip;
+                    rem -= skip;
+                }
+                if col == row_stride {
+                    col = 0;
+                }
+            }
+        }
     }
-    let mut gray = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let row_start = y * row_stride;
-        gray.extend_from_slice(&unpacked[row_start..row_start + width]);
+
+    if decoded != expected {
+        return Err(format!(
+            "corrupted/truncated RLE frame: decoded {decoded} bytes, expected exact {expected} ({row_stride}x{height})",
+        ));
     }
     Ok(gray)
 }

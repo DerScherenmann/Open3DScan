@@ -6,13 +6,19 @@ use crate::math::{
     scale, solve_linear, sub,
 };
 
-/// Complementary-filter IMU orientation estimator (gyro integration + gravity tilt correction).
+/// Complementary-filter IMU orientation estimator (gyro integration + gravity tilt correction
+/// + online stationary gyro bias calibration).
 #[derive(Debug, Clone)]
 pub struct ImuIntegrator {
     /// Orientation quaternion `[w, x, y, z]` mapping IMU frame -> world frame.
     pub orientation: [f64; 4],
     pub accel_alpha: f64,
     accel_lpf: Option<[f64; 3]>,
+    /// Learned stationary gyroscope DC bias (rad/s) subtracted before integration.
+    gyro_bias: [f64; 3],
+    gyro_bias_seeded: bool,
+    prev_gyro: Option<[f64; 3]>,
+    still_secs: f64,
 }
 
 impl Default for ImuIntegrator {
@@ -21,6 +27,10 @@ impl Default for ImuIntegrator {
             orientation: [1.0, 0.0, 0.0, 0.0],
             accel_alpha: 0.02,
             accel_lpf: None,
+            gyro_bias: [0.0; 3],
+            gyro_bias_seeded: false,
+            prev_gyro: None,
+            still_secs: 0.0,
         }
     }
 }
@@ -30,20 +40,47 @@ impl ImuIntegrator {
         if dt_secs <= 0.0 || dt_secs > 0.5 {
             return;
         }
-        // Stationary gyro deadband (~1.4 deg/s) suppresses stationary drift/jitter
-        let gyro_mag = norm(gyro_rads);
-        if gyro_mag >= 0.025 {
+        let a_norm = norm(accel_mps2);
+
+        // Online stationary gyro bias estimation: when gyro readings are steady and accel is ~1g,
+        // track the MEMS DC offset so holding the scanner still never drifts in yaw.
+        let is_steady = self
+            .prev_gyro
+            .is_some_and(|pg| norm(sub(gyro_rads, pg)) < 0.04)
+            && (a_norm - 9.81).abs() < 0.6
+            && norm(gyro_rads) < 0.35;
+        self.prev_gyro = Some(gyro_rads);
+        if is_steady {
+            self.still_secs += dt_secs;
+            if self.still_secs >= 0.12 {
+                if !self.gyro_bias_seeded {
+                    self.gyro_bias = gyro_rads;
+                    self.gyro_bias_seeded = true;
+                } else {
+                    let alpha = (dt_secs / 0.4).clamp(0.005, 0.10);
+                    for i in 0..3 {
+                        self.gyro_bias[i] += (gyro_rads[i] - self.gyro_bias[i]) * alpha;
+                    }
+                }
+            }
+        } else {
+            self.still_secs = 0.0;
+        }
+
+        // Subtract learned DC bias and apply stationary deadband (~1.0 deg/s)
+        let g_corr = sub(gyro_rads, self.gyro_bias);
+        let gyro_mag = norm(g_corr);
+        if gyro_mag >= 0.018 && self.still_secs < 0.25 {
             let dq = [
                 1.0,
-                0.5 * gyro_rads[0] * dt_secs,
-                0.5 * gyro_rads[1] * dt_secs,
-                0.5 * gyro_rads[2] * dt_secs,
+                0.5 * g_corr[0] * dt_secs,
+                0.5 * g_corr[1] * dt_secs,
+                0.5 * g_corr[2] * dt_secs,
             ];
             self.orientation = quat_normalize(quat_mul(self.orientation, dq));
         }
 
         // Low-pass filter accelerometer to reject cooling-fan vibration before gravity correction
-        let a_norm = norm(accel_mps2);
         if (a_norm - 9.81).abs() < 2.5 {
             let lpf_beta = (dt_secs / 0.25).clamp(0.005, 0.15);
             let filt = match self.accel_lpf {
@@ -237,7 +274,8 @@ fn initial_rotation_from_triangle(src: &[[f64; 3]], dst: &[[f64; 3]]) -> Option<
     let mut r = [[0.0f64; 3]; 3];
     for row in 0..3 {
         for col in 0..3 {
-            r[row][col] = bd[0][row] * bs[0][col] + bd[1][row] * bs[1][col] + bd[2][row] * bs[2][col];
+            r[row][col] =
+                bd[0][row] * bs[0][col] + bd[1][row] * bs[1][col] + bd[2][row] * bs[2][col];
         }
     }
     Some(r)
@@ -268,6 +306,60 @@ pub struct IcpResult {
     pub iterations: usize,
 }
 
+/// Reusable 3D spatial hash for exact nearest-neighbor queries within `cell_size_mm`.
+pub struct SpatialPointGrid {
+    inv_cell: f64,
+    grid: rustc_hash::FxHashMap<(i32, i32, i32), Vec<usize>>,
+}
+
+impl SpatialPointGrid {
+    pub fn build(pts: &[[f64; 3]], cell_size_mm: f64) -> Self {
+        let inv_cell = 1.0 / cell_size_mm.max(1e-3);
+        let mut grid: rustc_hash::FxHashMap<(i32, i32, i32), Vec<usize>> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(pts.len(), Default::default());
+        for (j, q) in pts.iter().enumerate() {
+            let key = (
+                (q[0] * inv_cell).floor() as i32,
+                (q[1] * inv_cell).floor() as i32,
+                (q[2] * inv_cell).floor() as i32,
+            );
+            grid.entry(key).or_default().push(j);
+        }
+        Self { inv_cell, grid }
+    }
+
+    #[inline]
+    pub fn nearest_within(
+        &self,
+        pts: &[[f64; 3]],
+        query: [f64; 3],
+        max_d2: f64,
+    ) -> Option<(usize, f64)> {
+        let gx = (query[0] * self.inv_cell).floor() as i32;
+        let gy = (query[1] * self.inv_cell).floor() as i32;
+        let gz = (query[2] * self.inv_cell).floor() as i32;
+        let mut best_idx = None;
+        let mut best_d2 = max_d2;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = self.grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                        for &j in bucket {
+                            let d = sub(query, pts[j]);
+                            let d2 = dot(d, d);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_idx = Some(j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best_idx.map(|j| (j, best_d2))
+    }
+}
+
 /// 6-DoF Gauss-Newton Point-to-Plane ICP aligning `src_pts` onto `(dst_pts, dst_normals)`.
 pub fn icp_point_to_plane(
     src_pts: &[[f64; 3]],
@@ -279,8 +371,53 @@ pub fn icp_point_to_plane(
     if src_pts.len() < 6 || dst_pts.len() != dst_normals.len() || dst_pts.is_empty() {
         return None;
     }
+    let grid = SpatialPointGrid::build(dst_pts, cfg.max_correspondence_dist_mm);
+    icp_point_to_plane_with_grid(src_pts, dst_pts, dst_normals, &grid, initial_pose, cfg)
+}
 
-    let max_d2 = cfg.max_correspondence_dist_mm * cfg.max_correspondence_dist_mm;
+/// 6-DoF Gauss-Newton Point-to-Plane ICP reusing a prebuilt [`SpatialPointGrid`] for `dst_pts`.
+pub fn icp_point_to_plane_with_grid(
+    src_pts: &[[f64; 3]],
+    dst_pts: &[[f64; 3]],
+    dst_normals: &[[f64; 3]],
+    grid: &SpatialPointGrid,
+    initial_pose: Pose3,
+    cfg: IcpConfig,
+) -> Option<IcpResult> {
+    icp_point_to_plane_oriented(
+        src_pts,
+        None,
+        dst_pts,
+        dst_normals,
+        grid,
+        initial_pose,
+        cfg,
+        -1.0,
+    )
+}
+
+/// 6-DoF Gauss-Newton Point-to-Plane ICP with optional source-normal compatibility gating
+/// (`dot(R * n_src, n_dst) >= min_normal_dot`) so opposing faces and sharp folds cannot
+/// produce false correspondences.
+#[allow(clippy::too_many_arguments)]
+pub fn icp_point_to_plane_oriented(
+    src_pts: &[[f64; 3]],
+    src_normals: Option<&[[f64; 3]]>,
+    dst_pts: &[[f64; 3]],
+    dst_normals: &[[f64; 3]],
+    grid: &SpatialPointGrid,
+    initial_pose: Pose3,
+    cfg: IcpConfig,
+    min_normal_dot: f64,
+) -> Option<IcpResult> {
+    if src_pts.len() < 6 || dst_pts.len() != dst_normals.len() || dst_pts.is_empty() {
+        return None;
+    }
+    let use_src_normals = src_normals.filter(|sn| sn.len() == src_pts.len());
+
+    let max_d = cfg.max_correspondence_dist_mm.max(1e-3);
+    let max_d2 = max_d * max_d;
+
     let mut pose = initial_pose;
     let mut last_rms = f64::INFINITY;
     let mut last_inliers = 0usize;
@@ -293,33 +430,34 @@ pub fn icp_point_to_plane(
         let mut err_sq_sum = 0.0f64;
         let mut inliers = 0usize;
 
-        for p in src_pts {
+        for (i, p) in src_pts.iter().enumerate() {
             let tp = pose.transform_point(*p);
-            // Nearest neighbor in dst_pts
-            let mut best_idx = None;
-            let mut best_d2 = max_d2;
-            for (j, q) in dst_pts.iter().enumerate() {
-                let d = sub(tp, *q);
-                let d2 = dot(d, d);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_idx = Some(j);
-                }
-            }
-            let Some(j) = best_idx else { continue };
+            let Some((j, _)) = grid.nearest_within(dst_pts, tp, max_d2) else {
+                continue;
+            };
             let n = normalize(dst_normals[j]);
             if norm(n) < 0.5 {
                 continue;
             }
+            if let Some(sn) = use_src_normals {
+                let ns = normalize(pose.transform_normal(sn[i]));
+                if norm(ns) < 0.5 || dot(ns, n) < min_normal_dot {
+                    continue;
+                }
+            }
             let diff = sub(tp, dst_pts[j]);
             let res = dot(diff, n);
+            // Cauchy robust weight (sigma = 1.5 mm) prevents isolated NIR depth spikes from
+            // pulling the 6-DoF pose off-track while keeping clean surface points at weight ~1.
+            let r_norm = res / 1.5;
+            let w = 1.0 / (1.0 + r_norm * r_norm);
             let c = cross(tp, n);
             let jac = [c[0], c[1], c[2], n[0], n[1], n[2]];
 
             for a in 0..6 {
-                g[a] -= jac[a] * res;
+                g[a] -= w * jac[a] * res;
                 for b in 0..6 {
-                    h[a][b] += jac[a] * jac[b];
+                    h[a][b] += w * jac[a] * jac[b];
                 }
             }
             err_sq_sum += res * res;
@@ -355,6 +493,91 @@ pub fn icp_point_to_plane(
     })
 }
 
+/// Check whether the matched point-to-plane correspondences at `pose` constrain all 6 DoF
+/// (rejecting flat/featureless or specular-corrupted views before fusing a sliding pose).
+#[allow(clippy::too_many_arguments)]
+pub fn is_correspondence_hessian_constrained(
+    src_pts: &[[f64; 3]],
+    src_normals: Option<&[[f64; 3]]>,
+    dst_pts: &[[f64; 3]],
+    dst_normals: &[[f64; 3]],
+    grid: &SpatialPointGrid,
+    pose: Pose3,
+    max_dist_mm: f64,
+    min_normal_dot: f64,
+) -> bool {
+    let use_src_normals = src_normals.filter(|sn| sn.len() == src_pts.len());
+    let max_d2 = max_dist_mm * max_dist_mm;
+    let mut matched: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(src_pts.len());
+    let mut center = [0.0f64; 3];
+
+    for (i, p) in src_pts.iter().enumerate() {
+        let tp = pose.transform_point(*p);
+        let Some((j, _)) = grid.nearest_within(dst_pts, tp, max_d2) else {
+            continue;
+        };
+        let n = normalize(dst_normals[j]);
+        if norm(n) < 0.5 {
+            continue;
+        }
+        if let Some(sn) = use_src_normals {
+            let ns = normalize(pose.transform_normal(sn[i]));
+            if norm(ns) < 0.5 || dot(ns, n) < min_normal_dot {
+                continue;
+            }
+        }
+        for a in 0..3 {
+            center[a] += tp[a];
+        }
+        matched.push((tp, n));
+    }
+    if matched.len() < 12 {
+        return false;
+    }
+    let inv_n = 1.0 / matched.len() as f64;
+    for c in &mut center {
+        *c *= inv_n;
+    }
+    let radius = (matched
+        .iter()
+        .map(|(p, _)| {
+            let d = sub(*p, center);
+            dot(d, d)
+        })
+        .sum::<f64>()
+        * inv_n)
+        .sqrt()
+        .max(1.0);
+
+    let mut info = [[0.0f64; 6]; 6];
+    for (p, n) in &matched {
+        let d = sub(*p, center);
+        let c = cross([d[0] / radius, d[1] / radius, d[2] / radius], *n);
+        let jac = [c[0], c[1], c[2], n[0], n[1], n[2]];
+        for a in 0..6 {
+            for b in 0..6 {
+                info[a][b] += jac[a] * jac[b] * inv_n;
+            }
+        }
+    }
+    for col in 0..6 {
+        let pivot = (col..6)
+            .max_by(|&a, &b| info[a][col].abs().total_cmp(&info[b][col].abs()))
+            .unwrap();
+        info.swap(col, pivot);
+        if !info[col][col].is_finite() || info[col][col].abs() < 1e-5 {
+            return false;
+        }
+        for row in col + 1..6 {
+            let ratio = info[row][col] / info[col][col];
+            for j in col..6 {
+                info[row][j] -= ratio * info[col][j];
+            }
+        }
+    }
+    true
+}
+
 /// Reason why real-time tracking dropped on a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackingLossReason {
@@ -384,7 +607,12 @@ impl std::fmt::Display for TrackingLossReason {
             Self::HighRmsError { rms_mm, limit_mm } => {
                 write!(f, "ICP residual too high ({rms_mm:.2} > {limit_mm:.2} mm)")
             }
-            Self::OutOfWorkingRange => write!(f, "target outside 150-400 mm working range"),
+            Self::OutOfWorkingRange => write!(
+                f,
+                "target outside {}-{} mm working range",
+                crate::distance::OPTIMAL_MIN_MM,
+                crate::distance::OPTIMAL_MAX_MM
+            ),
             Self::ExcessiveMotion { delta_mm } => {
                 write!(f, "scanner moved too fast ({delta_mm:.1} mm/frame)")
             }
@@ -656,6 +884,13 @@ impl PendingMarker {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MarkerKeyframe {
+    pose: Pose3,
+    /// `(marker_world_idx, observed_camera_point_mm)`
+    obs: Vec<(usize, [f64; 3])>,
+}
+
 /// Persistent 3D world-space marker map ("Global Markers") for drift-free 6-DoF tracking,
 /// safe relocalization, and saving/loading static scan setups to disk.
 #[derive(Debug, Clone, Default)]
@@ -671,6 +906,7 @@ pub struct GlobalMarkerMap {
     /// Loaded markers use `u32::MAX`.
     pub obs_counts: Vec<u32>,
     pending: Vec<PendingMarker>,
+    bundle_keyframes: Vec<MarkerKeyframe>,
 }
 
 impl GlobalMarkerMap {
@@ -685,6 +921,108 @@ impl GlobalMarkerMap {
         self.diameters_world.clear();
         self.obs_counts.clear();
         self.pending.clear();
+        self.bundle_keyframes.clear();
+    }
+
+    /// Record a marker keyframe for global bundle adjustment (spaced by `>= 30 mm` or `>= 15°`,
+    /// or whenever new markers are admitted; capped at 128 keyframes).
+    pub fn record_bundle_keyframe(
+        &mut self,
+        pose: Pose3,
+        obs: Vec<(usize, [f64; 3])>,
+        force: bool,
+    ) {
+        if obs.len() < 3 || self.bundle_keyframes.len() >= 128 {
+            return;
+        }
+        if !force && let Some(last) = self.bundle_keyframes.last() {
+            let dt = norm(sub(pose.t, last.pose.t));
+            let tr = (0..3)
+                .map(|r| {
+                    pose.r[r][0] * last.pose.r[r][0]
+                        + pose.r[r][1] * last.pose.r[r][1]
+                        + pose.r[r][2] * last.pose.r[r][2]
+                })
+                .sum::<f64>();
+            let cos_ang = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0);
+            if dt < 30.0 && cos_ang > 15.0_f64.to_radians().cos() {
+                return;
+            }
+        }
+        self.bundle_keyframes.push(MarkerKeyframe { pose, obs });
+    }
+
+    /// Jointly optimize all recorded keyframe poses and non-frozen 3D marker coordinates via
+    /// alternating SE(3) pose refinement + landmark averaging (global marker bundle adjustment).
+    /// Returns the final RMS landmark residual in mm.
+    pub fn optimize_bundle(&mut self, iterations: usize) -> f64 {
+        if self.bundle_keyframes.len() < 2 || self.markers_world.len() < 3 {
+            return 0.0;
+        }
+        let n_markers = self.markers_world.len();
+        let has_frozen = self.obs_counts.contains(&u32::MAX);
+
+        for _ in 0..iterations.max(1) {
+            // Step 1: Refine each keyframe pose against current world landmarks (anchor kf[0]
+            // unless frozen markers already fix the world gauge).
+            let start_kf = usize::from(!has_frozen);
+            for kf in &mut self.bundle_keyframes[start_kf..] {
+                let mut src = Vec::with_capacity(kf.obs.len());
+                let mut dst = Vec::with_capacity(kf.obs.len());
+                for &(idx, p_cam) in &kf.obs {
+                    if idx < n_markers {
+                        src.push(p_cam);
+                        dst.push(self.markers_world[idx]);
+                    }
+                }
+                if src.len() >= 3
+                    && let Some(refined) = align_correspondences(&src, &dst)
+                {
+                    kf.pose = refined;
+                }
+            }
+
+            // Step 2: Update every non-frozen landmark to the mean of its reprojected observations.
+            let mut sums = vec![[0.0f64; 3]; n_markers];
+            let mut counts = vec![0u32; n_markers];
+            for kf in &self.bundle_keyframes {
+                for &(idx, p_cam) in &kf.obs {
+                    if idx < n_markers && self.obs_counts.get(idx).copied().unwrap_or(0) != u32::MAX
+                    {
+                        let pw = kf.pose.transform_point(p_cam);
+                        for a in 0..3 {
+                            sums[idx][a] += pw[a];
+                        }
+                        counts[idx] += 1;
+                    }
+                }
+            }
+            for idx in 0..n_markers {
+                if counts[idx] >= 2 {
+                    let inv = 1.0 / f64::from(counts[idx]);
+                    self.markers_world[idx] =
+                        [sums[idx][0] * inv, sums[idx][1] * inv, sums[idx][2] * inv];
+                }
+            }
+        }
+
+        // Compute final RMS residual across all observations.
+        let mut sq_sum = 0.0f64;
+        let mut total = 0usize;
+        for kf in &self.bundle_keyframes {
+            for &(idx, p_cam) in &kf.obs {
+                if idx < n_markers {
+                    let d = sub(kf.pose.transform_point(p_cam), self.markers_world[idx]);
+                    sq_sum += dot(d, d);
+                    total += 1;
+                }
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            (sq_sum / total as f64).sqrt()
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -872,13 +1210,18 @@ impl GlobalMarkerMap {
         }
         let reloc_tol = inlier_tol_mm.min(1.0);
         let search_radius = (reloc_tol * 25.0).max(45.0);
-        let coarse = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &candidate_pose, search_radius);
+        let coarse =
+            self.unique_pairs_typed(obs_cam, obs_diameters_mm, &candidate_pose, search_radius);
         let min_global = if obs_cam.len() >= 4 {
             required.max(4)
         } else {
             required
         };
-        let consensus = min_global.max((obs_cam.len() * 3).div_ceil(5));
+        let consensus = if obs_cam.len() >= 5 {
+            min_global.max((obs_cam.len() * 2).div_ceil(3))
+        } else {
+            min_global.max((obs_cam.len() * 3).div_ceil(5))
+        };
         if coarse.len() < consensus {
             return None;
         }
@@ -949,23 +1292,29 @@ impl GlobalMarkerMap {
         let mut pose = None;
         let mut tracked_locally = false;
         if let Some(previous) = prev_pose {
-            let search_radius = (inlier_tol_mm * 24.0).max(65.0);
-            let pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &previous, search_radius);
+            // Keep local search radius tight enough that a stutter on a regular 20 mm
+            // calibration board cannot silently snap onto an adjacent grid column.
+            let search_radius = (inlier_tol_mm * 14.0).max(35.0);
+            let pairs =
+                self.unique_pairs_typed(obs_cam, obs_diameters_mm, &previous, search_radius);
             // Fit independent triples across well-spread pairs so an outlier in `pairs[0]`
             // cannot poison every hypothesis when > 9 markers are visible.
             let mut best: Vec<(usize, usize)> = Vec::new();
             let mut best_rms = f64::INFINITY;
             if pairs.len() >= required {
                 let seed_n = pairs.len().min(9);
-                let seed_idx: Vec<usize> = (0..seed_n)
-                    .map(|idx| idx * pairs.len() / seed_n)
-                    .collect();
+                let seed_idx: Vec<usize> =
+                    (0..seed_n).map(|idx| idx * pairs.len() / seed_n).collect();
                 for si in 0..seed_n {
                     let i = seed_idx[si];
                     for sj in (si + 1)..seed_n {
                         let j = seed_idx[sj];
                         for &k in &seed_idx[(sj + 1)..] {
-                            let src = [obs_cam[pairs[i].0], obs_cam[pairs[j].0], obs_cam[pairs[k].0]];
+                            let src = [
+                                obs_cam[pairs[i].0],
+                                obs_cam[pairs[j].0],
+                                obs_cam[pairs[k].0],
+                            ];
                             let dst = [
                                 self.markers_world[pairs[i].1],
                                 self.markers_world[pairs[j].1],
@@ -1052,7 +1401,11 @@ impl GlobalMarkerMap {
             } else {
                 required
             };
-            min_global.max((obs_cam.len() * 3).div_ceil(5))
+            if obs_cam.len() >= 5 {
+                min_global.max((obs_cam.len() * 2).div_ceil(3))
+            } else {
+                min_global.max((obs_cam.len() * 3).div_ceil(5))
+            }
         };
         if pairs.len() < consensus {
             return None;
@@ -1077,7 +1430,7 @@ impl GlobalMarkerMap {
             }
         }
         // While continuously tracked (`prev_pose.is_some()`), reject impossible single-frame
-        // symmetric flips (> 45° rotation or > 100 mm jump in one frame) that would ghost the scan.
+        // symmetric flips or periodic grid jumps that would ghost the scan and duplicate markers.
         if let Some(previous) = prev_pose {
             let trace_rel = (0..3)
                 .map(|r| {
@@ -1087,7 +1440,13 @@ impl GlobalMarkerMap {
                 })
                 .sum::<f64>();
             let cos_angle = ((trace_rel - 1.0) * 0.5).clamp(-1.0, 1.0);
-            if cos_angle < 45.0_f64.to_radians().cos() || norm(sub(pose.t, previous.t)) > 100.0 {
+            let trans_jump = norm(sub(pose.t, previous.t));
+            let (max_deg, max_trans) = if tracked_locally {
+                (25.0_f64, 35.0)
+            } else {
+                (45.0_f64, 100.0)
+            };
+            if cos_angle < max_deg.to_radians().cos() || trans_jump > max_trans {
                 return None;
             }
         }
@@ -1298,6 +1657,13 @@ impl GlobalMarkerMap {
                 })
                 .collect();
             self.obs_counts.resize(self.len(), 5);
+            let seed_obs: Vec<(usize, [f64; 3])> = self
+                .markers_world
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (i, p))
+                .collect();
+            self.record_bundle_keyframe(Pose3::identity(), seed_obs, true);
             return Some(MarkerMapMatch {
                 pose: Pose3::identity(),
                 matched_known: self.len(),
@@ -1325,23 +1691,37 @@ impl GlobalMarkerMap {
         // Allow registering new markers while panning into new areas (no >50% known-ratio gate)
         // as long as local tracking is tight and `required` known markers remain locked.
         let old_len = self.len();
-        let newly_added = if tracked_locally
-            && rms_mm <= inlier_tol_mm.min(0.75)
-            && matched_known >= required
-        {
-            self.register_new_markers(
-                obs_cam,
-                obs_diameters_mm,
-                &pose,
-                merge_radius_mm,
-                inlier_tol_mm.min(0.6),
-            )
-        } else {
-            self.pending.clear();
-            0
-        };
+        let newly_added =
+            if tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required {
+                self.register_new_markers(
+                    obs_cam,
+                    obs_diameters_mm,
+                    &pose,
+                    merge_radius_mm,
+                    inlier_tol_mm.min(0.6),
+                )
+            } else {
+                self.pending.clear();
+                0
+            };
         if newly_added > 0 {
             matched_indices.extend(old_len..self.len());
+        }
+        if tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required {
+            let kf_obs: Vec<(usize, [f64; 3])> = obs_cam
+                .iter()
+                .filter_map(|&p_cam| {
+                    let pw = pose.transform_point(p_cam);
+                    self.markers_world
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &m)| (j, norm(sub(pw, m))))
+                        .filter(|&(_, d)| d <= inlier_tol_mm)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(j, _)| (j, p_cam))
+                })
+                .collect();
+            self.record_bundle_keyframe(pose, kf_obs, newly_added > 0);
         }
         Some(MarkerMapMatch {
             pose,
@@ -1852,11 +2232,7 @@ mod tests {
     fn relocalization_rejects_ambiguous_triangle_and_resolves_with_diameters() {
         let mut map = GlobalMarkerMap::new();
         // Two congruent triangles at two different locations in the same global map.
-        let tri_a = [
-            [0.0, 0.0, 300.0],
-            [45.0, 0.0, 300.0],
-            [12.0, 52.0, 300.0],
-        ];
+        let tri_a = [[0.0, 0.0, 300.0], [45.0, 0.0, 300.0], [12.0, 52.0, 300.0]];
         let tri_b = [
             [200.0, 0.0, 300.0],
             [245.0, 0.0, 300.0],
@@ -1940,7 +2316,11 @@ mod tests {
                 pose = Some(m.pose);
             }
         }
-        assert_eq!(map.len(), 9, "all 5 new markers must be retained while panning");
+        assert_eq!(
+            map.len(),
+            9,
+            "all 5 new markers must be retained while panning"
+        );
         assert_eq!(map.view_dirs_world.len(), 9);
     }
 
@@ -2158,9 +2538,8 @@ mod tests {
         // plus 2 elevated object markers above the plane.
         let tilt = 35.0_f64.to_radians();
         let expected_n = [tilt.sin(), 0.0, -tilt.cos()];
-        let make_on_plane = |u: f64, v: f64| -> [f64; 3] {
-            [u * tilt.cos(), v, 300.0 + u * tilt.sin()]
-        };
+        let make_on_plane =
+            |u: f64, v: f64| -> [f64; 3] { [u * tilt.cos(), v, 300.0 + u * tilt.sin()] };
         let pts = [
             make_on_plane(-40.0, -30.0),
             make_on_plane(45.0, -25.0),
@@ -2183,5 +2562,47 @@ mod tests {
                 "table marker {i} normal {n:?} should match tilted plane {expected_n:?} (dot={alignment})"
             );
         }
+    }
+
+    #[test]
+    fn bundle_adjustment_closes_drifted_marker_loop() {
+        let mut map = GlobalMarkerMap::new();
+        let truth = [
+            [0.0, 0.0, 250.0],
+            [80.0, 0.0, 250.0],
+            [80.0, 60.0, 260.0],
+            [0.0, 60.0, 245.0],
+        ];
+        map.markers_world = vec![
+            truth[0],
+            truth[1],
+            [truth[2][0] + 2.0, truth[2][1] - 1.5, truth[2][2] + 1.0],
+            [truth[3][0] - 1.8, truth[3][1] + 1.2, truth[3][2] - 0.8],
+        ];
+        map.obs_counts = vec![5; 4];
+
+        let p0 = Pose3::identity();
+        let p1 = Pose3 {
+            r: exp_so3([0.1, -0.15, 0.05]),
+            t: [20.0, -10.0, 15.0],
+        };
+        let p2 = Pose3 {
+            r: exp_so3([-0.12, 0.18, -0.08]),
+            t: [-25.0, 15.0, -10.0],
+        };
+        for pose in [p0, p1, p2] {
+            let inv = pose.inverse();
+            let obs: Vec<(usize, [f64; 3])> = truth
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (i, inv.transform_point(p)))
+                .collect();
+            map.record_bundle_keyframe(pose, obs, true);
+        }
+        let rms = map.optimize_bundle(25);
+        assert!(
+            rms < 0.05,
+            "bundle adjustment should close loop drift, got rms={rms}"
+        );
     }
 }

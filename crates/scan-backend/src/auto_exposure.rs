@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use scan_api::ScanMode;
+use scan_api::{ExposureHint, ScanMode};
 
 /// Hardware limits and current settings passed into an AE evaluation step.
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +22,8 @@ pub struct AeInput {
     pub exposure_us: u32,
     pub gain: u32,
     pub exposure_range_us: (u32, u32),
+    pub ae_laser_range_us: (u32, u32),
+    pub ae_nir_max_us: u32,
     pub gain_range: (u32, u32),
 }
 
@@ -58,13 +60,25 @@ impl Default for AutoExposureController {
 }
 
 impl AutoExposureController {
-    /// Cooldown between hardware XU/V4L2 exposure writes. Long enough to avoid periodic
-    /// mid-scan hunting/settle pauses while panning across normal reflectance variation.
-    pub const DEFAULT_COOLDOWN_MS: u64 = 2500;
+    /// Cooldown between hardware XU/V4L2 exposure writes in active Blue Laser scanning.
+    /// Long enough to avoid periodic mid-scan hunting/settle microfreezes while panning.
+    pub const DEFAULT_COOLDOWN_MS: u64 = 4000;
 
-    /// Consecutive out-of-band evaluations required before issuing a hardware write
+    /// Fast cooldown during armed preview (no fusion running, so rapid convergence is safe).
+    pub const ARMED_PREVIEW_COOLDOWN_MS: u64 = 600;
+
+    /// Cooldown during active NIR scanning (30 fps GREY V4L2 exposure transitions cleanly).
+    pub const NIR_SCAN_COOLDOWN_MS: u64 = 1500;
+
+    /// Consecutive out-of-band evaluations required before issuing a hardware write in Blue Laser scan
     /// (~240 ms at 50 fps so transient reflections/motion never trigger XU writes).
     pub const REQUIRED_STREAK: i8 = 12;
+
+    /// Shorter persistence streak during armed preview (~130 ms at 30 fps).
+    pub const ARMED_PREVIEW_STREAK: i8 = 4;
+
+    /// Persistence streak during active NIR scanning (~260 ms at 30 fps).
+    pub const NIR_SCAN_STREAK: i8 = 8;
 
     /// Minimum auto-exposure floor in Blue Laser mode (matches CrealityScan's 1000 µs floor
     /// so retroreflective tracking markers remain detectable).
@@ -75,6 +89,10 @@ impl AutoExposureController {
     /// above `3000 µs` at 50 fps causes 64-row sensor DMA tearing; darker objects escalate
     /// sensor `gain` instead.
     pub const BLUE_LASER_MAX_AE_US: u32 = 3000;
+
+    /// Maximum auto-exposure ceiling in NIR mode (matches Raptor's V4L2 `exposure_time_absolute`
+    /// hardware limit of `3000 µs`; darker scenes escalate sensor `gain` cleanly above this).
+    pub const NIR_MAX_AE_US: u32 = 3000;
 
     pub fn new() -> Self {
         Self {
@@ -105,8 +123,19 @@ impl AutoExposureController {
         if width < 8 || height < 8 || gray8.len() < (width as usize) * (height as usize) {
             return None;
         }
+        let is_blue = matches!(
+            input.scan_mode,
+            ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
+        );
+        let cooldown = if !input.scanning {
+            Duration::from_millis(Self::ARMED_PREVIEW_COOLDOWN_MS)
+        } else if !is_blue {
+            Duration::from_millis(Self::NIR_SCAN_COOLDOWN_MS)
+        } else {
+            self.min_interval
+        };
         if let Some(prev) = self.last_update
-            && now.duration_since(prev) < self.min_interval
+            && now.duration_since(prev) < cooldown
         {
             return None;
         }
@@ -119,24 +148,21 @@ impl AutoExposureController {
         };
         self.smoothed_brightness = Some(brightness);
 
-        let is_blue = matches!(
-            input.scan_mode,
-            ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
-        );
-
         let (target, deadband, sat_limit) = match (input.scan_mode, input.scanning) {
             // Active blue laser: meter 98th percentile of whole ROI.
             // Calibrated on real Raptor captures: normal board/object p98 = 165..175,
             // matte black object p98 = 67, overexposed p98 = 255.
             (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, true) => {
-                (165.0f32, 45.0f32, 0.03f32)
+                (165.0f32, 75.0f32, 0.05f32)
             }
             // Armed preview (laser off): keep markers visible without hunting.
             (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, false) => {
                 (165.0f32, 35.0f32, 0.04f32)
             }
-            // NIR structured light: keep speckle pattern well-exposed across the object.
-            (ScanMode::NirStructuredLight | ScanMode::NirBinned, _) => (145.0f32, 28.0f32, 0.05f32),
+            // NIR structured light: keep speckle pattern well-exposed even on narrow foreground objects.
+            (ScanMode::NirStructuredLight | ScanMode::NirBinned, _) => {
+                (145.0f32, 28.0f32, 0.025f32)
+            }
         };
 
         let is_saturated = meter.saturated_fraction > sat_limit;
@@ -156,7 +182,14 @@ impl AutoExposureController {
         } else {
             self.out_of_band_streak = dir;
         }
-        if self.out_of_band_streak.abs() < Self::REQUIRED_STREAK {
+        let required_streak = if !input.scanning {
+            Self::ARMED_PREVIEW_STREAK
+        } else if !is_blue {
+            Self::NIR_SCAN_STREAK
+        } else {
+            Self::REQUIRED_STREAK
+        };
+        if self.out_of_band_streak.abs() < required_streak {
             return None;
         }
 
@@ -166,17 +199,18 @@ impl AutoExposureController {
             return None;
         }
 
+        let (ae_laser_min, ae_laser_max) = input.ae_laser_range_us;
         let exp_min = if is_blue {
-            raw_exp_min.max(Self::BLUE_LASER_MIN_AE_US).min(raw_exp_max)
+            raw_exp_min.max(ae_laser_min).min(raw_exp_max)
         } else {
             raw_exp_min
         };
-        // In 50 fps Blue Laser mode, cap AE exposure at 3000 µs (hardware DMA safe limit)
-        // and escalate sensor gain for darker objects while actively scanning.
+        // Cap AE exposure at the scanner profile's safe hardware ceiling (e.g. 3000 µs on
+        // 50 fps Raptor); darker objects escalate sensor `gain` cleanly above this.
         let exp_max = if is_blue {
-            raw_exp_max.min(Self::BLUE_LASER_MAX_AE_US).max(exp_min)
+            raw_exp_max.min(ae_laser_max).max(exp_min)
         } else {
-            raw_exp_max
+            raw_exp_max.min(input.ae_nir_max_us).max(exp_min)
         };
         let gain_max = if is_blue && !input.scanning {
             gain_min
@@ -258,6 +292,31 @@ fn split_exposure_and_gain(
     }
 }
 
+/// Classify a live IR frame into an operator exposure hint (`TooDark` / `Optimal` / `TooBright`).
+pub fn classify_exposure_hint(
+    gray8: &[u8],
+    width: u32,
+    height: u32,
+    scan_mode: ScanMode,
+    scanning: bool,
+) -> ExposureHint {
+    if width < 8 || height < 8 || gray8.len() < (width as usize) * (height as usize) {
+        return ExposureHint::Optimal;
+    }
+    let meter = meter_ir_frame(gray8, width, height, scan_mode, scanning);
+    let (low, high, sat_limit) = match scan_mode {
+        ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines => (85.0f32, 238.0f32, 0.05f32),
+        ScanMode::NirStructuredLight | ScanMode::NirBinned => (95.0f32, 220.0f32, 0.025f32),
+    };
+    if meter.saturated_fraction > sat_limit || meter.brightness > high {
+        ExposureHint::TooBright
+    } else if meter.brightness < low {
+        ExposureHint::TooDark
+    } else {
+        ExposureHint::Optimal
+    }
+}
+
 /// Fast strided central-ROI histogram metering tailored to Blue Laser vs NIR frames.
 pub fn meter_ir_frame(
     gray8: &[u8],
@@ -314,8 +373,9 @@ pub fn meter_ir_frame(
             }
         }
         (ScanMode::NirStructuredLight | ScanMode::NirBinned, _) => {
-            // NIR speckle covers the foreground object: 95th percentile of ROI.
-            let brightness = percentile_from_hist(&hist, total_samples, 0.95);
+            // 98th percentile of ROI meters narrow foreground objects accurately even against a
+            // dark background without blowing them out to saturation.
+            let brightness = percentile_from_hist(&hist, total_samples, 0.98);
             FrameMeter {
                 brightness,
                 saturated_fraction,
@@ -368,11 +428,29 @@ mod tests {
             exposure_us: exp,
             gain,
             exposure_range_us: (100, 12000),
+            ae_laser_range_us: (
+                AutoExposureController::BLUE_LASER_MIN_AE_US,
+                AutoExposureController::BLUE_LASER_MAX_AE_US,
+            ),
+            ae_nir_max_us: AutoExposureController::NIR_MAX_AE_US,
             gain_range: (1000, 15000),
         }
     }
 
-    /// Feed `REQUIRED_STREAK` frames spaced by 20 ms and return the last result.
+    #[test]
+    fn nir_mode_respects_profile_ae_nir_max_us() {
+        let mut ae = AutoExposureController::new();
+        let frame = vec![20u8; 640 * 400];
+        let mut input = base_input(ScanMode::NirStructuredLight, true, 3000, 1000);
+        input.exposure_range_us = (120, 5000);
+        input.ae_nir_max_us = 5000;
+        let upd = eval_streak(&mut ae, &frame, 640, 400, input, Instant::now())
+            .expect("dim NIR frame should raise exposure above 3000 us when profile allows 5000 us");
+        assert!(upd.exposure_us > 3000 && upd.exposure_us <= 5000);
+        assert_eq!(upd.gain, 1000);
+    }
+
+    /// Feed up to `REQUIRED_STREAK` frames spaced by 20 ms and return the first emitted update.
     fn eval_streak(
         ae: &mut AutoExposureController,
         frame: &[u8],
@@ -381,17 +459,18 @@ mod tests {
         input: AeInput,
         t0: Instant,
     ) -> Option<AeUpdate> {
-        let mut last = None;
         for i in 0..AutoExposureController::REQUIRED_STREAK {
-            last = ae.evaluate(
+            if let Some(upd) = ae.evaluate(
                 frame,
                 w,
                 h,
                 input,
                 t0 + Duration::from_millis((i as u64) * 20),
-            );
+            ) {
+                return Some(upd);
+            }
         }
-        last
+        None
     }
 
     #[test]
@@ -482,7 +561,10 @@ mod tests {
             t0,
         )
         .expect("dim stripes at 3000 us ceiling should escalate gain");
-        assert_eq!(upd.exposure_us, AutoExposureController::BLUE_LASER_MAX_AE_US);
+        assert_eq!(
+            upd.exposure_us,
+            AutoExposureController::BLUE_LASER_MAX_AE_US
+        );
         assert!(upd.gain > 1000);
         assert_eq!(upd.gain % 100, 0);
     }
@@ -506,7 +588,10 @@ mod tests {
             t0,
         )
         .expect("overexposed frame with high gain should reduce gain first");
-        assert_eq!(upd.exposure_us, AutoExposureController::BLUE_LASER_MAX_AE_US);
+        assert_eq!(
+            upd.exposure_us,
+            AutoExposureController::BLUE_LASER_MAX_AE_US
+        );
         assert!(upd.gain < 4000);
     }
 
@@ -519,8 +604,14 @@ mod tests {
         // Frames before reaching REQUIRED_STREAK must not trigger a hardware write.
         for i in 0..(AutoExposureController::REQUIRED_STREAK - 1) {
             assert!(
-                ae.evaluate(&frame, 320, 200, inp, t0 + Duration::from_millis((i as u64) * 20))
-                    .is_none()
+                ae.evaluate(
+                    &frame,
+                    320,
+                    200,
+                    inp,
+                    t0 + Duration::from_millis((i as u64) * 20)
+                )
+                .is_none()
             );
         }
         // Final frame of the streak triggers the update.
@@ -568,5 +659,45 @@ mod tests {
         )
         .expect("dim NIR frame should raise exposure");
         assert!(upd.exposure_us > 2000);
+        assert!(upd.exposure_us <= AutoExposureController::NIR_MAX_AE_US);
+    }
+
+    #[test]
+    fn nir_mode_pulls_back_overexposed_narrow_foreground_object() {
+        let mut ae = AutoExposureController::new();
+        // Narrow blown-out object occupying ~4% of the central ROI against a dark background.
+        let frame = make_frame(320, 200, 12, 255, 155..165);
+        let t0 = Instant::now();
+        let upd = eval_streak(
+            &mut ae,
+            &frame,
+            320,
+            200,
+            base_input(ScanMode::NirStructuredLight, false, 3000, 2000),
+            t0,
+        )
+        .expect("blown-out narrow NIR object should reduce sensitivity");
+        assert!(
+            upd.gain < 2000 || upd.exposure_us < 3000,
+            "expected pullback, got {upd:?}"
+        );
+    }
+
+    #[test]
+    fn nir_mode_caps_exposure_at_v4l2_limit_and_escalates_gain() {
+        let mut ae = AutoExposureController::new();
+        let dim = vec![40u8; 320 * 200];
+        let t0 = Instant::now();
+        let upd = eval_streak(
+            &mut ae,
+            &dim,
+            320,
+            200,
+            base_input(ScanMode::NirStructuredLight, true, 3000, 1000),
+            t0,
+        )
+        .expect("dim NIR frame at 3000 us ceiling should escalate gain");
+        assert_eq!(upd.exposure_us, AutoExposureController::NIR_MAX_AE_US);
+        assert!(upd.gain > 1000);
     }
 }

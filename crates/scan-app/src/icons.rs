@@ -23,6 +23,8 @@ pub enum Icon {
     Refresh,
     Camera,
     Terminal,
+    Save,
+    FolderOpen,
     Play,
     Pause,
     Stop,
@@ -36,6 +38,8 @@ pub enum Icon {
     LaserLines,
     Follow,
     Reset,
+    Undo,
+    Redo,
     ChevronRight,
     ChevronDown,
 }
@@ -139,7 +143,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.circle_filled(c, r * 0.28, color);
         }
         Icon::EyeOff => {
-            let pts_top = [pt(-0.85, 0.0), pt(-0.4, -0.45), pt(0.4, -0.45), pt(0.85, 0.0)];
+            let pts_top = [
+                pt(-0.85, 0.0),
+                pt(-0.4, -0.45),
+                pt(0.4, -0.45),
+                pt(0.85, 0.0),
+            ];
             let pts_bot = [pt(-0.85, 0.0), pt(-0.4, 0.45), pt(0.4, 0.45), pt(0.85, 0.0)];
             painter.add(egui::Shape::line(pts_top.to_vec(), st));
             painter.add(egui::Shape::line(pts_bot.to_vec(), st));
@@ -175,7 +184,10 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let mut pts = Vec::with_capacity(segs);
             for i in 0..segs {
                 let a = -0.3 + (i as f32 / (segs - 1) as f32) * 4.8;
-                pts.push(Pos2::new(c.x + a.cos() * r * 0.72, c.y + a.sin() * r * 0.72));
+                pts.push(Pos2::new(
+                    c.x + a.cos() * r * 0.72,
+                    c.y + a.sin() * r * 0.72,
+                ));
             }
             painter.add(egui::Shape::line(pts, st));
             painter.line_segment([pt(0.7, -0.22), pt(0.72, -0.68)], st);
@@ -196,16 +208,57 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([pt(-0.48, 0.35), pt(-0.12, 0.05)], st);
             painter.line_segment([pt(0.05, 0.35), pt(0.5, 0.35)], st);
         }
+        Icon::Save => {
+            // Crisp floppy disk outline + top label slot + bottom shutter
+            let outer = [
+                pt(-0.78, -0.78),
+                pt(0.45, -0.78),
+                pt(0.78, -0.45),
+                pt(0.78, 0.78),
+                pt(-0.78, 0.78),
+                pt(-0.78, -0.78),
+            ];
+            painter.add(egui::Shape::line(outer.to_vec(), st));
+            let top_slot = Rect::from_min_max(pt(-0.42, -0.78), pt(0.28, -0.22));
+            painter.rect_stroke(top_slot, 0.5, st, StrokeKind::Middle);
+            let bot_slot = Rect::from_min_max(pt(-0.45, 0.15), pt(0.45, 0.78));
+            painter.rect_stroke(bot_slot, 0.5, st, StrokeKind::Middle);
+        }
+        Icon::FolderOpen => {
+            // Crisp folder outline with tab
+            let pts = [
+                pt(-0.82, -0.62),
+                pt(-0.2, -0.62),
+                pt(-0.02, -0.38),
+                pt(0.82, -0.38),
+                pt(0.82, 0.68),
+                pt(-0.82, 0.68),
+                pt(-0.82, -0.62),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), st));
+        }
         Icon::Play => {
             let tri = vec![pt(-0.45, -0.65), pt(0.7, 0.0), pt(-0.45, 0.65)];
             painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
         }
         Icon::Pause => {
-            painter.rect_filled(Rect::from_min_max(pt(-0.55, -0.65), pt(-0.15, 0.65)), 1.0, color);
-            painter.rect_filled(Rect::from_min_max(pt(0.15, -0.65), pt(0.55, 0.65)), 1.0, color);
+            painter.rect_filled(
+                Rect::from_min_max(pt(-0.55, -0.65), pt(-0.15, 0.65)),
+                1.0,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(0.15, -0.65), pt(0.55, 0.65)),
+                1.0,
+                color,
+            );
         }
         Icon::Stop => {
-            painter.rect_filled(Rect::from_min_max(pt(-0.58, -0.58), pt(0.58, 0.58)), 1.5, color);
+            painter.rect_filled(
+                Rect::from_min_max(pt(-0.58, -0.58), pt(0.58, 0.58)),
+                1.5,
+                color,
+            );
         }
         Icon::Record => {
             painter.circle_stroke(c, r * 0.8, st);
@@ -248,6 +301,34 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Reset => {
             painter.line_segment([pt(-0.7, -0.7), pt(0.7, 0.7)], st);
             painter.line_segment([pt(0.7, -0.7), pt(-0.7, 0.7)], st);
+        }
+        Icon::Undo => {
+            // Left-pointing curved undo arrow
+            let pts = [
+                pt(-0.72, -0.22),
+                pt(0.18, -0.22),
+                pt(0.58, -0.02),
+                pt(0.68, 0.32),
+                pt(0.45, 0.62),
+                pt(-0.1, 0.65),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), st));
+            painter.line_segment([pt(-0.72, -0.22), pt(-0.34, -0.6)], st);
+            painter.line_segment([pt(-0.72, -0.22), pt(-0.34, 0.16)], st);
+        }
+        Icon::Redo => {
+            // Right-pointing curved redo arrow
+            let pts = [
+                pt(0.72, -0.22),
+                pt(-0.18, -0.22),
+                pt(-0.58, -0.02),
+                pt(-0.68, 0.32),
+                pt(-0.45, 0.62),
+                pt(0.1, 0.65),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), st));
+            painter.line_segment([pt(0.72, -0.22), pt(0.34, -0.6)], st);
+            painter.line_segment([pt(0.72, -0.22), pt(0.34, 0.16)], st);
         }
         Icon::ChevronRight => {
             painter.line_segment([pt(-0.25, -0.55), pt(0.35, 0.0)], st);

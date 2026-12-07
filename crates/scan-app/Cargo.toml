@@ -10,12 +10,12 @@ egui = "0.38"
 egui-wgpu = "0.38"
 scan-api = { path = "../scan-api" }
 scan-backend = { path = "../scan-backend" }
+scan-cal = { path = "../scan-cal" }
 scan-compute = { path = "../scan-compute" }
+scan-io = { path = "../scan-io" }
+scan-slam = { path = "../scan-slam" }
 wgpu = { version = "30.0", default-features = false, features = ["vulkan", "wgsl"] }
 
 [dev-dependencies]
 pollster = "1.0"
-scan-cal = { path = "../scan-cal" }
 scan-driver = { path = "../scan-driver" }
-scan-io = { path = "../scan-io" }
-scan-slam = { path = "../scan-slam" }

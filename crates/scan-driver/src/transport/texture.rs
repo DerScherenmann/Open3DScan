@@ -26,38 +26,26 @@ pub fn yuyv_to_rgb8(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut rgb = vec![0u8; pixels * 3];
     let pairs = (pixels / 2).min(yuyv.len() / 4);
 
-    for p in 0..pairs {
-        let base = p * 4;
-        let y0 = yuyv[base] as i32;
-        let u = yuyv[base + 1] as i32 - 128;
-        let y1 = yuyv[base + 2] as i32;
-        let v = yuyv[base + 3] as i32 - 128;
+    let (src_chunks, _) = yuyv[..pairs * 4].as_chunks::<4>();
+    let (dst_chunks, _) = rgb[..pairs * 6].as_chunks_mut::<6>();
+    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let c0 = (src[0] as i32 - 16).max(0) * 298;
+        let u = src[1] as i32 - 128;
+        let c1 = (src[2] as i32 - 16).max(0) * 298;
+        let v = src[3] as i32 - 128;
 
-        let c0 = yuv_to_rgb(y0, u, v);
-        let c1 = yuv_to_rgb(y1, u, v);
+        let rv = 409 * v + 128;
+        let guv = -100 * u - 208 * v + 128;
+        let bu = 516 * u + 128;
 
-        let o = p * 6;
-        rgb[o] = c0[0];
-        rgb[o + 1] = c0[1];
-        rgb[o + 2] = c0[2];
-        rgb[o + 3] = c1[0];
-        rgb[o + 4] = c1[1];
-        rgb[o + 5] = c1[2];
+        dst[0] = ((c0 + rv) >> 8).clamp(0, 255) as u8;
+        dst[1] = ((c0 + guv) >> 8).clamp(0, 255) as u8;
+        dst[2] = ((c0 + bu) >> 8).clamp(0, 255) as u8;
+        dst[3] = ((c1 + rv) >> 8).clamp(0, 255) as u8;
+        dst[4] = ((c1 + guv) >> 8).clamp(0, 255) as u8;
+        dst[5] = ((c1 + bu) >> 8).clamp(0, 255) as u8;
     }
     rgb
-}
-
-#[inline]
-fn yuv_to_rgb(y: i32, u: i32, v: i32) -> [u8; 3] {
-    let c = (y - 16).max(0);
-    let r = (298 * c + 409 * v + 128) >> 8;
-    let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-    let b = (298 * c + 516 * u + 128) >> 8;
-    [
-        r.clamp(0, 255) as u8,
-        g.clamp(0, 255) as u8,
-        b.clamp(0, 255) as u8,
-    ]
 }
 
 /// Briefly pulse the 12 white texture LEDs (`prop 157 = 1`) while pausing the blue laser,

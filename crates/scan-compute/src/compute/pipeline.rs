@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use scan_api::ScanMode;
 use scan_cal::ScannerCalibration;
-use scan_cal::board::{DetectedBlob, StereoMarker3D};
+use scan_cal::board::{DetectedBlob, TrackedStereoMatch};
 use scan_cal::triangulate::{
     TriangulatedLaserPoint, VerticalStripePeak, triangulate_stereo_laser_masked,
     triangulate_stereo_laser_masked_labeled,
@@ -17,7 +17,7 @@ use scan_cal::triangulate::{
 
 use super::context::ComputeContext;
 use super::markers::{CpuMarkerDetector, MarkerDetector, MarkerObservation};
-use super::nir::{CpuNirMatcher, StereoMatcher, VulkanNirMatcher};
+use super::nir::{CpuNirMatcher, NirDepthFrame, StereoMatcher, VulkanNirMatcher};
 use super::profile::ComputeProfile;
 use super::stripes::{CpuStripeExtractor, StripeExtractor, VulkanStripeExtractor};
 use super::tsdf::{CpuTsdfIntegrator, TsdfIntegrator, VulkanTsdfIntegrator};
@@ -37,6 +37,10 @@ impl DepthPipeline {
             profile,
             stripes: Box::new(VulkanStripeExtractor::new(Arc::clone(&ctx))),
             nir: Box::new(VulkanNirMatcher::new(Arc::clone(&ctx))),
+            // Marker coarse segmentation stays on CPU: a synchronous GPU round-trip (full-frame
+            // upload + sparse readback + poll) costs ~2.1 ms at 1920x1200, more than the ~1.3 ms
+            // CPU segmentation it replaces. See `VulkanMarkerDetector` (parity-tested, available
+            // via `with_marker_detector`) for the GPU path once dispatch becomes async/pipelined.
             markers: Box::new(CpuMarkerDetector),
             tsdf: Arc::new(VulkanTsdfIntegrator::new(ctx)),
         }
@@ -100,9 +104,23 @@ impl DepthPipeline {
             .extract_stereo(left, right, width, height, &self.profile.stripes)
     }
 
-    pub fn detect_blobs(&self, gray: &[u8], width: u32, height: u32) -> Vec<DetectedBlob> {
-        self.markers
-            .detect_blobs(gray, width, height, &self.profile.markers)
+    pub fn detect_blobs(
+        &self,
+        gray: &[u8],
+        width: u32,
+        height: u32,
+        cal: Option<&ScannerCalibration>,
+    ) -> Vec<DetectedBlob> {
+        // The retro path must sever stripes in the device's own orientation; the profile owns
+        // that geometry (`stripes.orientation`), so detection reads it from here.
+        self.markers.detect_blobs(
+            gray,
+            width,
+            height,
+            cal,
+            &self.profile.markers,
+            self.profile.stripes.orientation,
+        )
     }
 
     pub fn triangulate_markers(
@@ -115,14 +133,27 @@ impl DepthPipeline {
             .triangulate_stereo(ir1_blobs, ir2_blobs, cal, &self.profile.markers)
     }
 
+    /// Stereo marker triangulation with temporal pairing continuity; see
+    /// [`scan_cal::board::triangulate_nir_markers_sized_tracked`].
+    #[allow(clippy::too_many_arguments)]
     pub fn triangulate_markers_sized(
         &self,
         ir1_blobs: &[DetectedBlob],
+        ir1_ids: &[u32],
         ir2_blobs: &[DetectedBlob],
+        ir2_ids: &[u32],
+        prior: &[(u32, u32)],
         cal: &ScannerCalibration,
-    ) -> Vec<StereoMarker3D> {
-        self.markers
-            .triangulate_stereo_sized(ir1_blobs, ir2_blobs, cal, &self.profile.markers)
+    ) -> Vec<TrackedStereoMatch> {
+        self.markers.triangulate_stereo_sized(
+            ir1_blobs,
+            ir1_ids,
+            ir2_blobs,
+            ir2_ids,
+            prior,
+            cal,
+            &self.profile.markers,
+        )
     }
 
     pub fn detect_and_triangulate_markers(
@@ -133,8 +164,15 @@ impl DepthPipeline {
         height: u32,
         cal: Option<&ScannerCalibration>,
     ) -> MarkerObservation {
-        self.markers
-            .detect_and_triangulate(ir1, ir2, width, height, cal, &self.profile.markers)
+        self.markers.detect_and_triangulate(
+            ir1,
+            ir2,
+            width,
+            height,
+            cal,
+            &self.profile.markers,
+            self.profile.stripes.orientation,
+        )
     }
 
     /// Reconstruct 3D points in the IR1 camera frame (mm) according to the active [`ScanMode`].
@@ -174,10 +212,25 @@ impl DepthPipeline {
                     &left, &right, ir1_blobs, ir2_blobs, cal, z_min_mm, z_max_mm,
                 ))
             }
-            ScanMode::NirStructuredLight | ScanMode::NirBinned => self
-                .nir
-                .match_depth(ir1, ir2, width, height, cal, &self.profile.nir),
+            ScanMode::NirStructuredLight | ScanMode::NirBinned => {
+                self.nir
+                    .match_depth(ir1, ir2, width, height, cal, &self.profile.nir)
+            }
         }
+    }
+
+    /// Reconstruct 2D-filtered NIR points and organized 2D grid normals (speckle CC removal +
+    /// bilateral depth smoothing + depth-jump-aware grid normals).
+    pub fn reconstruct_nir_with_normals(
+        &self,
+        ir1: &[u8],
+        ir2: &[u8],
+        width: u32,
+        height: u32,
+        cal: &ScannerCalibration,
+    ) -> Result<NirDepthFrame, String> {
+        self.nir
+            .match_depth_with_normals(ir1, ir2, width, height, cal, &self.profile.nir)
     }
 
     /// Reconstruct 3D blue-laser points tagged with their calibrated `plane_index` and IR1 `row`.
@@ -213,6 +266,7 @@ impl DepthPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute::markers::VulkanMarkerDetector;
     use crate::compute::profile::{NirStereoConfig, StripeConfig, StripeOrientation};
 
     struct FixedStripeExtractor;
@@ -282,7 +336,9 @@ mod tests {
         profile.tsdf.voxel_size_mm = 1.0;
         profile.tsdf.truncation_voxels = 2.0;
         let pipeline = DepthPipeline::cpu_reference(profile);
-        let samples = pipeline.tsdf_samples(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]]).unwrap();
+        let samples = pipeline
+            .tsdf_samples(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]])
+            .unwrap();
         assert_eq!(samples.len(), 125);
         for [x, y, z, sdf] in samples {
             let d = [x + 0.5, y + 0.5, z + 0.5];
@@ -338,9 +394,20 @@ mod tests {
             gray[y * w + 126] = 250;
             gray[y * w + 127] = 235;
         }
-        let peaks = pipeline.extract_stripes_single(&gray, w as u32, h as u32).unwrap();
-        assert_eq!(peaks[0].len(), 3, "expected 3 true stripes, got {:?}", peaks[0]);
-        assert!((peaks[0][0].subpixel_col - 31.1).abs() < 0.25, "{:?}", peaks[0][0]);
+        let peaks = pipeline
+            .extract_stripes_single(&gray, w as u32, h as u32)
+            .unwrap();
+        assert_eq!(
+            peaks[0].len(),
+            3,
+            "expected 3 true stripes, got {:?}",
+            peaks[0]
+        );
+        assert!(
+            (peaks[0][0].subpixel_col - 31.1).abs() < 0.25,
+            "{:?}",
+            peaks[0][0]
+        );
         assert_eq!(peaks[0][0].peak_intensity, 42);
         // 1-px core should be sub-pixel shifted slightly left of 66.0 due to brighter left shoulder (16 vs 11)
         assert!(
@@ -349,7 +416,82 @@ mod tests {
             peaks[0][1]
         );
         assert_eq!(peaks[0][1].peak_intensity, 30);
-        assert!((peaks[0][2].subpixel_col - 126.0).abs() < 1e-6, "{:?}", peaks[0][2]);
+        assert!(
+            (peaks[0][2].subpixel_col - 126.0).abs() < 1e-6,
+            "{:?}",
+            peaks[0][2]
+        );
+    }
+
+    /// Build a synthetic 1920x1200 scene: dark background, 12 markers of mixed size and
+    /// brightness (several straddling coarse-tile boundaries at 64x32 px multiples), one dim
+    /// foreshortened ellipse, and a vertical laser stripe crossing one marker.
+    fn synthetic_marker_scene() -> (usize, usize, Vec<u8>) {
+        let (w, h) = (1920usize, 1200usize);
+        let mut gray = vec![18u8; w * h];
+        let mut disk = |cx: usize, cy: usize, rx: usize, ry: usize, peak: u8| {
+            for dy in 0..2 * ry + 1 {
+                for dx in 0..2 * rx + 1 {
+                    let nx = (dx as f64 - rx as f64) / rx as f64;
+                    let ny = (dy as f64 - ry as f64) / ry as f64;
+                    if nx * nx + ny * ny <= 1.0 {
+                        gray[(cy + dy - ry) * w + cx + dx - rx] = peak;
+                    }
+                }
+            }
+        };
+        disk(200, 200, 6, 6, 140);
+        disk(640, 320, 10, 10, 60); // dead center of a 4-tile corner
+        disk(1300, 500, 8, 8, 90);
+        disk(64, 600, 7, 7, 120); // straddles the coarse x=32 tile boundary
+        disk(960, 32, 9, 9, 70); // straddles the coarse y=16 tile boundary
+        disk(1700, 900, 12, 12, 140);
+        disk(400, 800, 12, 4, 55); // dim foreshortened ellipse
+        disk(1100, 700, 5, 5, 85);
+        disk(800, 1000, 8, 8, 100);
+        disk(1500, 150, 6, 6, 65);
+        disk(300, 400, 7, 7, 110); // under the laser stripe below
+        disk(1000, 600, 4, 4, 150);
+        for y in 40..1160 {
+            gray[y * w + 300] = 240;
+            gray[y * w + 301] = 240;
+        }
+        (w, h, gray)
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_marker_detection_matches_cpu_reference() {
+        let ctx = Arc::new(pollster::block_on(ComputeContext::new_vulkan()).unwrap());
+        let profile = ComputeProfile::default();
+        // Exercise the GPU marker path explicitly: the default `vulkan` pipeline keeps markers on
+        // CPU (synchronous dispatch is a regression), so override the stage here.
+        let gpu = DepthPipeline::vulkan(Arc::clone(&ctx), profile.clone())
+            .with_marker_detector(Box::new(VulkanMarkerDetector::new(Arc::clone(&ctx))));
+        let cpu = DepthPipeline::cpu_reference(profile);
+        let (w, h, gray) = synthetic_marker_scene();
+
+        let gpu_blobs = gpu.detect_blobs(&gray, w as u32, h as u32, None);
+        let cpu_blobs = cpu.detect_blobs(&gray, w as u32, h as u32, None);
+        assert!(!cpu_blobs.is_empty(), "scene produced no markers");
+        assert_eq!(gpu_blobs.len(), cpu_blobs.len(), "gpu: {gpu_blobs:?}");
+        assert_eq!(gpu_blobs, cpu_blobs);
+
+        // Frames below the GPU threshold delegate to the CPU detector unchanged.
+        let (sw, sh) = (640usize, 480usize);
+        let mut small = vec![18u8; sw * sh];
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                if dx * dx + dy * dy <= 16 {
+                    small[(200 + dy) as usize * sw + (200 + dx) as usize] = 120;
+                    small[(400 + dy) as usize * sw + (300 + dx) as usize] = 90;
+                }
+            }
+        }
+        assert_eq!(
+            gpu.detect_blobs(&small, sw as u32, sh as u32, None),
+            cpu.detect_blobs(&small, sw as u32, sh as u32, None)
+        );
     }
 
     #[test]
@@ -466,8 +608,12 @@ mod tests {
         }
 
         // TSDF parity
-        let gpu_tsdf = gpu.tsdf_samples(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]]).unwrap();
-        let cpu_tsdf = cpu.tsdf_samples(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]]).unwrap();
+        let gpu_tsdf = gpu
+            .tsdf_samples(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]])
+            .unwrap();
+        let cpu_tsdf = cpu
+            .tsdf_samples(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]])
+            .unwrap();
         assert_eq!(gpu_tsdf.len(), cpu_tsdf.len());
         for (a, e) in gpu_tsdf.iter().zip(&cpu_tsdf) {
             for i in 0..4 {

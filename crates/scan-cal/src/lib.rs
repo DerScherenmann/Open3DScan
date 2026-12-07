@@ -11,5 +11,5 @@ pub mod triangulate;
 pub use board::CalibrationBoard;
 pub use model::{
     BrownDistortion, CameraIntrinsics, ImuCalibration, LaserPlane, RigidTransform,
-    ScannerCalibration, StereoFrameMapping,
+    ScannerCalibration, StereoFrameMapping, StripeOrientation,
 };

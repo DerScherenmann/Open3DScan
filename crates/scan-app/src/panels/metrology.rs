@@ -127,19 +127,25 @@ impl MetrologyPanel {
         ui.add_space(8.0);
 
         // Card 4: Collapsible CAD Reference Import
-        collapsible_card(ui, "metrology_cad_step", "CAD Reference (STEP)", true, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.step_path)
-                        .desired_width(ui.available_width() - 68.0),
-                );
-                if ui.button("Import").clicked() {
-                    ctx.commands
-                        .push(UiCommand::Metrology(MetrologyCmd::ImportCadStep(
-                            PathBuf::from(&self.step_path),
-                        )));
-                }
-            });
-        });
+        collapsible_card(
+            ui,
+            "metrology_cad_step",
+            "CAD Reference (STEP)",
+            true,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.step_path)
+                            .desired_width(ui.available_width() - 68.0),
+                    );
+                    if ui.button("Import").clicked() {
+                        ctx.commands
+                            .push(UiCommand::Metrology(MetrologyCmd::ImportCadStep(
+                                PathBuf::from(&self.step_path),
+                            )));
+                    }
+                });
+            },
+        );
     }
 }

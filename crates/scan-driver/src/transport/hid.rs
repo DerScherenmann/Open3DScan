@@ -169,7 +169,10 @@ pub struct HidImu {
 
 impl HidImu {
     pub fn open(hidraw_path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(hidraw_path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(hidraw_path)?;
         Ok(Self { file })
     }
 

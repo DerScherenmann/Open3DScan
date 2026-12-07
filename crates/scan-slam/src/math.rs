@@ -61,11 +61,7 @@ pub fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 pub fn exp_so3(w: [f64; 3]) -> [[f64; 3]; 3] {
     let theta = norm(w);
     if theta < 1e-10 {
-        return [
-            [1.0, -w[2], w[1]],
-            [w[2], 1.0, -w[0]],
-            [-w[1], w[0], 1.0],
-        ];
+        return [[1.0, -w[2], w[1]], [w[2], 1.0, -w[0]], [-w[1], w[0], 1.0]];
     }
     let k = scale(w, 1.0 / theta);
     let c = theta.cos();
@@ -83,9 +79,21 @@ pub fn exp_so3(w: [f64; 3]) -> [[f64; 3]; 3] {
 pub fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
     let [w, x, y, z] = q;
     [
-        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
     ]
 }
 
@@ -162,9 +170,24 @@ impl Pose3 {
 
     pub fn to_col_major_f32(&self) -> [[f32; 4]; 4] {
         [
-            [self.r[0][0] as f32, self.r[1][0] as f32, self.r[2][0] as f32, 0.0],
-            [self.r[0][1] as f32, self.r[1][1] as f32, self.r[2][1] as f32, 0.0],
-            [self.r[0][2] as f32, self.r[1][2] as f32, self.r[2][2] as f32, 0.0],
+            [
+                self.r[0][0] as f32,
+                self.r[1][0] as f32,
+                self.r[2][0] as f32,
+                0.0,
+            ],
+            [
+                self.r[0][1] as f32,
+                self.r[1][1] as f32,
+                self.r[2][1] as f32,
+                0.0,
+            ],
+            [
+                self.r[0][2] as f32,
+                self.r[1][2] as f32,
+                self.r[2][2] as f32,
+                0.0,
+            ],
             [self.t[0] as f32, self.t[1] as f32, self.t[2] as f32, 1.0],
         ]
     }

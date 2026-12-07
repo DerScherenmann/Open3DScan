@@ -6,6 +6,7 @@
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
+use std::time::Instant;
 
 use scan_api::{
     AppStateSnapshot, BackendEvent, CameraPreviewFrame, CaptureCmd, DetectedMarker, DeviceStatus,
@@ -15,6 +16,7 @@ use scan_api::{
 };
 use scan_slam::evaluate_distance_z;
 
+use super::auto_exposure::{AeInput, AutoExposureController};
 use super::ops::{
     SceneStore, handle_edit_cmd, handle_mesh_cmd, handle_metrology_cmd, handle_project_cmd,
     identity_mat4, push_log,
@@ -28,6 +30,7 @@ pub struct MockScannerBackend {
     ir2_preview: CameraPreviewFrame,
     rgb_preview: CameraPreviewFrame,
     elapsed: f32,
+    ae: AutoExposureController,
 }
 
 impl Default for MockScannerBackend {
@@ -79,6 +82,7 @@ impl MockScannerBackend {
             ir2_preview: make_laser_preview(320, 200, 0.4),
             rgb_preview: make_rgb_preview(320, 200),
             elapsed: 0.0,
+            ae: AutoExposureController::new(),
         };
 
         backend.seed_demo_scene();
@@ -113,6 +117,7 @@ impl MockScannerBackend {
         }
 
         let count = positions.len();
+        let demo_markers = make_demo_markers(275.0);
         self.store.clouds.insert(
             cloud_id,
             Arc::new(PointCloudBuffer {
@@ -122,6 +127,9 @@ impl MockScannerBackend {
                 deviation_mm: Some(deviation_mm),
                 quality: None,
                 selected: Vec::new(),
+                markers: demo_markers.clone(),
+                point_spacing_mm: 0.8,
+                unchanged_prefix_len: 0,
                 revision: 1,
             }),
         );
@@ -138,14 +146,42 @@ impl MockScannerBackend {
             transform: identity_mat4(),
         });
         self.state.active_node = Some(cloud_id);
-        self.state.markers = make_demo_markers(275.0);
+        self.state.markers = demo_markers;
         self.state.device.detected_markers = self.state.markers.len();
+    }
+
+    /// Drive the real AE controller from a synthetic scene-brightness signal so the
+    /// exposure/gain sliders reflect live auto-exposure feedback without hardware.
+    fn simulate_auto_exposure(&mut self) {
+        if !self.state.device.auto_exposure {
+            return;
+        }
+        // Simulated scene brightness sweeps slowly between dark and bright (12.5 s period),
+        // crossing the AE deadband in both directions like an object moving in view.
+        let level = (128.0 + 110.0 * (TAU * self.elapsed * 0.08).sin()).clamp(0.0, 255.0) as u8;
+        let (w, h) = (64u32, 40u32);
+        let frame = vec![level; (w * h) as usize];
+        let input = AeInput {
+            scan_mode: self.state.device.scan_mode,
+            scanning: self.state.device.session_state == ScanSessionState::Scanning,
+            exposure_us: self.state.device.exposure_us,
+            gain: self.state.device.gain,
+            exposure_range_us: self.state.device.capabilities.exposure_range_us,
+            ae_laser_range_us: self.state.device.capabilities.ae_laser_range_us,
+            ae_nir_max_us: self.state.device.capabilities.ae_nir_max_us,
+            gain_range: self.state.device.capabilities.gain_range,
+        };
+        if let Some(upd) = self.ae.evaluate(&frame, w, h, input, Instant::now()) {
+            self.state.device.exposure_us = upd.exposure_us;
+            self.state.device.gain = upd.gain;
+        }
     }
 }
 
 impl ScannerBackend for MockScannerBackend {
     fn tick(&mut self, dt_secs: f32) {
         self.elapsed += dt_secs;
+        self.simulate_auto_exposure();
         if self.state.device.session_state == ScanSessionState::Scanning {
             self.ir1_preview = make_laser_preview(320, 200, self.elapsed);
             self.ir2_preview = make_laser_preview(320, 200, self.elapsed + 0.4);
@@ -165,12 +201,11 @@ impl ScannerBackend for MockScannerBackend {
             } else {
                 TrackingHealth::Locked
             };
-            self.state.laser_lines =
-                if self.state.device.tracking_health == TrackingHealth::Lost {
-                    Vec::new()
-                } else {
-                    make_mock_laser_lines(self.elapsed)
-                };
+            self.state.laser_lines = if self.state.device.tracking_health == TrackingHealth::Lost {
+                Vec::new()
+            } else {
+                make_mock_laser_lines(self.elapsed)
+            };
             self.events.push(BackendEvent::CameraFrameUpdated);
         } else {
             self.state.laser_lines.clear();
@@ -213,6 +248,9 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetTrackingMode(mode) => {
                     self.state.device.tracking_mode = mode;
                 }
+                CaptureCmd::SetColorMapping(en) => {
+                    self.state.device.color_mapping = en;
+                }
                 CaptureCmd::SetLaserEnabled(en) => {
                     self.state.device.laser_enabled = en;
                 }
@@ -224,6 +262,9 @@ impl ScannerBackend for MockScannerBackend {
                 }
                 CaptureCmd::SetAutoExposure(en) => {
                     self.state.device.auto_exposure = en;
+                    if en {
+                        self.ae.reset();
+                    }
                 }
                 CaptureCmd::SetExposureUs(us) => {
                     let (lo, hi) = self.state.device.capabilities.exposure_range_us;
@@ -236,10 +277,8 @@ impl ScannerBackend for MockScannerBackend {
                     self.state.device.gain = g.clamp(lo, hi);
                 }
                 CaptureCmd::SetFusionRamMb(mb) => {
-                    self.state.device.fusion_ram_mb = mb.clamp(
-                        scan_api::FUSION_RAM_MIN_MB,
-                        scan_api::FUSION_RAM_MAX_MB,
-                    );
+                    self.state.device.fusion_ram_mb =
+                        mb.clamp(scan_api::FUSION_RAM_MIN_MB, scan_api::FUSION_RAM_MAX_MB);
                 }
                 CaptureCmd::SetPruneNoiseVoxels(en) => {
                     self.state.device.prune_noise_voxels = en;
@@ -333,13 +372,11 @@ impl ScannerBackend for MockScannerBackend {
                 }
                 SceneCmd::SetSelectionTool(tool) => self.state.selection_tool = tool,
                 SceneCmd::SetShadingMode(mode) => self.state.shading_mode = mode,
-                SceneCmd::Undo | SceneCmd::Redo => {
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        "History stack is up to date",
-                    );
+                SceneCmd::Undo => {
+                    self.store.undo(&mut self.state, &mut self.events);
+                }
+                SceneCmd::Redo => {
+                    self.store.redo(&mut self.state, &mut self.events);
                 }
             },
             UiCommand::Edit(cmd) => {
@@ -504,7 +541,10 @@ mod tests {
 
         b.send(UiCommand::Capture(CaptureCmd::StartScan)).unwrap();
         b.tick(0.016);
-        assert_eq!(b.snapshot().device.session_state, ScanSessionState::Scanning);
+        assert_eq!(
+            b.snapshot().device.session_state,
+            ScanSessionState::Scanning
+        );
 
         b.send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
             source: cloud_id,
@@ -515,5 +555,25 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(b.snapshot().scene.len(), 2);
+    }
+
+    #[test]
+    fn mock_auto_exposure_drives_slider_feedback() {
+        let mut b = MockScannerBackend::new();
+        assert!(b.snapshot().device.auto_exposure);
+        let before = b.snapshot().device.exposure_us;
+        // ~10 s of simulated scene time: brightness sweeps across the AE deadband.
+        for _ in 0..200 {
+            b.tick(0.05);
+        }
+        assert_ne!(
+            b.snapshot().device.exposure_us,
+            before,
+            "AE should adjust exposure while auto is on so sliders track live settings"
+        );
+        // Manual exposure write disables AE, matching hardware behavior.
+        b.send(UiCommand::Capture(CaptureCmd::SetExposureUs(1500)))
+            .unwrap();
+        assert!(!b.snapshot().device.auto_exposure);
     }
 }

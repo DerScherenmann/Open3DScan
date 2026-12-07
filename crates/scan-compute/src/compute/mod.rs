@@ -9,8 +9,8 @@ pub mod stripes;
 pub mod tsdf;
 
 pub use context::ComputeContext;
-pub use markers::{CpuMarkerDetector, MarkerDetector, MarkerObservation};
-pub use nir::{CpuNirMatcher, StereoMatcher, VulkanNirMatcher};
+pub use markers::{CpuMarkerDetector, MarkerDetector, MarkerObservation, VulkanMarkerDetector};
+pub use nir::{CpuNirMatcher, NirDepthFrame, StereoMatcher, VulkanNirMatcher};
 pub use pipeline::DepthPipeline;
 pub use profile::{
     ComputeProfile, MarkerConfig, NirStereoConfig, ScannerQuirks, StripeConfig, StripeOrientation,

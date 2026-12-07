@@ -1,10 +1,11 @@
 //! Multi-scan `.raptor-proj` binary project container for saving & restoring full
-//! scanning sessions (multiple point clouds, fused meshes, poses, and visibility flags).
+//! scanning sessions (multiple point clouds, fused meshes, CAD references,
+//! cross-sections, 3D markers, poses/transforms, UVs, deviations, and visibility flags).
 
 use std::io::{self, Read, Write};
 
 pub const PROJECT_MAGIC: &[u8; 8] = b"RAPTPRJ1";
-pub const PROJECT_VERSION: u32 = 1;
+pub const PROJECT_VERSION: u32 = 2;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum ProjectNodeKind {
     PointCloud = 1,
     Mesh = 2,
     CadReference = 3,
+    FittedPrimitive = 4,
+    CrossSection = 5,
 }
 
 impl ProjectNodeKind {
@@ -20,9 +23,19 @@ impl ProjectNodeKind {
             1 => Some(Self::PointCloud),
             2 => Some(Self::Mesh),
             3 => Some(Self::CadReference),
+            4 => Some(Self::FittedPrimitive),
+            5 => Some(Self::CrossSection),
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectMarker {
+    pub position_mm: [f32; 3],
+    pub normal: [f32; 3],
+    pub diameter_mm: f32,
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,16 +44,23 @@ pub struct ProjectNode {
     pub name: String,
     pub kind: ProjectNodeKind,
     pub visible: bool,
+    pub locked: bool,
     /// Column-major 4x4 model matrix.
     pub transform: [[f32; 4]; 4],
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub colors: Vec<[u8; 3]>,
     pub indices: Vec<[u32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub point_spacing_mm: f32,
+    pub markers: Vec<ProjectMarker>,
+    pub deviation_mm: Option<Vec<f32>>,
+    pub cross_section: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RaptorProject {
+    pub active_node_id: Option<u64>,
     pub nodes: Vec<ProjectNode>,
 }
 
@@ -49,13 +69,19 @@ impl RaptorProject {
         w.write_all(PROJECT_MAGIC)?;
         w.write_all(&PROJECT_VERSION.to_le_bytes())?;
         w.write_all(&(self.nodes.len() as u32).to_le_bytes())?;
+        w.write_all(&self.active_node_id.unwrap_or(0).to_le_bytes())?;
 
         for node in &self.nodes {
             w.write_all(&node.id.to_le_bytes())?;
             let name_bytes = node.name.as_bytes();
             w.write_all(&(name_bytes.len() as u32).to_le_bytes())?;
             w.write_all(name_bytes)?;
-            w.write_all(&[node.kind as u8, u8::from(node.visible), 0, 0])?;
+            w.write_all(&[
+                node.kind as u8,
+                u8::from(node.visible),
+                u8::from(node.locked),
+                0,
+            ])?;
             for col in &node.transform {
                 for &v in col {
                     w.write_all(&v.to_le_bytes())?;
@@ -73,6 +99,39 @@ impl RaptorProject {
                     w.write_all(&i.to_le_bytes())?;
                 }
             }
+            // v2 extensions
+            w.write_all(&(node.uvs.len() as u32).to_le_bytes())?;
+            for uv in &node.uvs {
+                w.write_all(&uv[0].to_le_bytes())?;
+                w.write_all(&uv[1].to_le_bytes())?;
+            }
+            w.write_all(&node.point_spacing_mm.to_le_bytes())?;
+            w.write_all(&(node.markers.len() as u32).to_le_bytes())?;
+            for m in &node.markers {
+                for &v in &m.position_mm {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                for &v in &m.normal {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                w.write_all(&m.diameter_mm.to_le_bytes())?;
+                w.write_all(&[u8::from(m.visible)])?;
+            }
+            match &node.deviation_mm {
+                Some(dev) => {
+                    w.write_all(&[1u8])?;
+                    w.write_all(&(dev.len() as u32).to_le_bytes())?;
+                    for &d in dev {
+                        w.write_all(&d.to_le_bytes())?;
+                    }
+                }
+                None => w.write_all(&[0u8])?,
+            }
+            w.write_all(&(node.cross_section.len() as u32).to_le_bytes())?;
+            for pt in &node.cross_section {
+                w.write_all(&pt[0].to_le_bytes())?;
+                w.write_all(&pt[1].to_le_bytes())?;
+            }
         }
         w.flush()
     }
@@ -87,19 +146,23 @@ impl RaptorProject {
             ));
         }
         let ver = read_u32(&mut r)?;
-        if ver != PROJECT_VERSION {
+        if ver != 1 && ver != PROJECT_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported .raptor-proj version {ver}"),
             ));
         }
         let node_count = read_u32(&mut r)? as usize;
+        let active_node_id = if ver >= 2 {
+            let raw = read_u64(&mut r)?;
+            (raw != 0).then_some(raw)
+        } else {
+            None
+        };
         let mut nodes = Vec::with_capacity(node_count);
 
         for _ in 0..node_count {
-            let mut id_b = [0u8; 8];
-            r.read_exact(&mut id_b)?;
-            let id = u64::from_le_bytes(id_b);
+            let id = read_u64(&mut r)?;
 
             let name_len = read_u32(&mut r)? as usize;
             let mut name_b = vec![0u8; name_len];
@@ -112,6 +175,7 @@ impl RaptorProject {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid project node kind")
             })?;
             let visible = flags[1] != 0;
+            let locked = flags[2] != 0;
 
             let mut transform = [[0.0f32; 4]; 4];
             for col in &mut transform {
@@ -137,20 +201,73 @@ impl RaptorProject {
                 indices.push([read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?]);
             }
 
+            let (uvs, point_spacing_mm, markers, deviation_mm, cross_section) = if ver >= 2 {
+                let uv_count = read_u32(&mut r)? as usize;
+                let mut uvs = Vec::with_capacity(uv_count);
+                for _ in 0..uv_count {
+                    uvs.push([read_f32(&mut r)?, read_f32(&mut r)?]);
+                }
+                let spacing = read_f32(&mut r)?;
+                let m_count = read_u32(&mut r)? as usize;
+                let mut markers = Vec::with_capacity(m_count);
+                for _ in 0..m_count {
+                    let pos = [read_f32(&mut r)?, read_f32(&mut r)?, read_f32(&mut r)?];
+                    let nrm = [read_f32(&mut r)?, read_f32(&mut r)?, read_f32(&mut r)?];
+                    let diam = read_f32(&mut r)?;
+                    let mut vis = [0u8; 1];
+                    r.read_exact(&mut vis)?;
+                    markers.push(ProjectMarker {
+                        position_mm: pos,
+                        normal: nrm,
+                        diameter_mm: diam,
+                        visible: vis[0] != 0,
+                    });
+                }
+                let mut has_dev = [0u8; 1];
+                r.read_exact(&mut has_dev)?;
+                let dev = if has_dev[0] != 0 {
+                    let dev_count = read_u32(&mut r)? as usize;
+                    let mut v = Vec::with_capacity(dev_count);
+                    for _ in 0..dev_count {
+                        v.push(read_f32(&mut r)?);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                let cs_count = read_u32(&mut r)? as usize;
+                let mut cs = Vec::with_capacity(cs_count);
+                for _ in 0..cs_count {
+                    cs.push([read_f64(&mut r)?, read_f64(&mut r)?]);
+                }
+                (uvs, spacing, markers, dev, cs)
+            } else {
+                (Vec::new(), 0.0, Vec::new(), None, Vec::new())
+            };
+
             nodes.push(ProjectNode {
                 id,
                 name,
                 kind,
                 visible,
+                locked,
                 transform,
                 positions,
                 normals,
                 colors,
                 indices,
+                uvs,
+                point_spacing_mm,
+                markers,
+                deviation_mm,
+                cross_section,
             });
         }
 
-        Ok(Self { nodes })
+        Ok(Self {
+            active_node_id,
+            nodes,
+        })
     }
 }
 
@@ -160,10 +277,22 @@ fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
 fn read_f32<R: Read>(r: &mut R) -> io::Result<f32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(f32::from_le_bytes(b))
+}
+
+fn read_f64<R: Read>(r: &mut R) -> io::Result<f64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(f64::from_le_bytes(b))
 }
 
 fn write_vec_f32x3<W: Write>(w: &mut W, data: &[[f32; 3]]) -> io::Result<()> {
@@ -193,12 +322,14 @@ mod tests {
     #[test]
     fn raptor_project_save_and_load_roundtrip() {
         let proj = RaptorProject {
+            active_node_id: Some(2),
             nodes: vec![
                 ProjectNode {
                     id: 1,
                     name: "Top_Scan".into(),
                     kind: ProjectNodeKind::PointCloud,
                     visible: true,
+                    locked: false,
                     transform: [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -209,12 +340,23 @@ mod tests {
                     normals: vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
                     colors: vec![[255, 0, 0], [0, 255, 0]],
                     indices: vec![],
+                    uvs: vec![],
+                    point_spacing_mm: 0.25,
+                    markers: vec![ProjectMarker {
+                        position_mm: [1.0, 2.0, 3.0],
+                        normal: [0.0, 1.0, 0.0],
+                        diameter_mm: 6.0,
+                        visible: true,
+                    }],
+                    deviation_mm: Some(vec![0.05, -0.12]),
+                    cross_section: vec![],
                 },
                 ProjectNode {
                     id: 2,
                     name: "Merged_Mesh".into(),
                     kind: ProjectNodeKind::Mesh,
                     visible: false,
+                    locked: true,
                     transform: [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -225,6 +367,11 @@ mod tests {
                     normals: vec![],
                     colors: vec![],
                     indices: vec![[0, 1, 2]],
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                    point_spacing_mm: 0.0,
+                    markers: vec![],
+                    deviation_mm: None,
+                    cross_section: vec![],
                 },
             ],
         };

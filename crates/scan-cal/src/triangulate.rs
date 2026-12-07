@@ -4,7 +4,7 @@
 
 use crate::geometry::{project_point, undistort_pixel};
 use crate::model::{
-    BrownDistortion, CameraIntrinsics, LaserPlane, ScannerCalibration, RigidTransform,
+    BrownDistortion, CameraIntrinsics, LaserPlane, RigidTransform, ScannerCalibration,
 };
 
 /// Triangulate a 3D point in the IR1 frame from two undistorted unit/normalized camera rays
@@ -940,7 +940,9 @@ pub fn triangulate_stereo_laser_masked_labeled(
         blobs
             .iter()
             .map(|b| {
-                let r = (f64::from(b.area_px) / std::f64::consts::PI).sqrt().max(2.0);
+                let r = (f64::from(b.area_px) / std::f64::consts::PI)
+                    .sqrt()
+                    .max(2.0);
                 let pad_r = r * 1.15 + 2.0;
                 (b.u, b.v, pad_r * pad_r)
             })
@@ -956,13 +958,9 @@ pub fn triangulate_stereo_laser_masked_labeled(
         })
     };
 
-    // Pre-filter IR2 rows once into a dense row-indexed table (O(1) lookup, zero inner-loop masking).
-    let max_ir2_row = ir2_rows
-        .iter()
-        .filter_map(|r| r.first().map(|p| p.row as usize))
-        .max()
-        .unwrap_or(0);
+    // Pre-filter IR2 rows once and build a dense O(1) upper-bound lookup table by row index.
     let mut ir2_filtered: Vec<(u32, Vec<VerticalStripePeak>)> = Vec::with_capacity(ir2_rows.len());
+    let mut max_ir2_row = 0usize;
     for row in ir2_rows {
         let Some(first) = row.first() else { continue };
         let kept: Vec<VerticalStripePeak> = if ir2_masks.is_empty() {
@@ -974,26 +972,33 @@ pub fn triangulate_stereo_laser_masked_labeled(
                 .collect()
         };
         if !kept.is_empty() {
+            max_ir2_row = max_ir2_row.max(first.row as usize);
             ir2_filtered.push((first.row, kept));
         }
     }
     ir2_filtered.sort_unstable_by_key(|(r, _)| *r);
-    let _ = max_ir2_row;
+    // `row_upper[r]` == `ir2_filtered.partition_point(|(row, _)| *row <= r)`.
+    let mut row_upper = vec![ir2_filtered.len(); max_ir2_row.saturating_add(2)];
+    let mut cur = 0usize;
+    for (r, slot) in row_upper.iter_mut().enumerate() {
+        while cur < ir2_filtered.len() && (ir2_filtered[cur].0 as usize) <= r {
+            cur += 1;
+        }
+        *slot = cur;
+    }
 
-    let mut matches = Vec::new();
+    let ir1_lut = crate::geometry::UndistortLut::build(&cal.ir1_intrinsics, &cal.ir1_distortion);
+    let mut matches = Vec::with_capacity(ir1_rows.len() * 4);
     for row in ir1_rows {
         for peak in row {
             if !ir1_masks.is_empty() && is_masked(peak.subpixel_col, peak.row as f64, &ir1_masks) {
                 continue;
             }
             let u1 = map_u(peak.subpixel_col, cal.ir1_intrinsics.width);
-            let ray = undistort_pixel(
-                u1,
-                peak.row as f64,
-                &cal.ir1_intrinsics,
-                &cal.ir1_distortion,
-            );
-            let mut candidates = Vec::new();
+            let ray = ir1_lut.undistort(u1, peak.row as f64);
+            type LaserCandidate = (f64, u8, [f64; 3], (u32, u64));
+            let mut best: Option<LaserCandidate> = None;
+            let mut second_score = f64::INFINITY;
             for plane in &cal.laser_planes {
                 let Some(p) = intersect_ray_plane(ray, plane) else {
                     continue;
@@ -1012,15 +1017,17 @@ pub fn triangulate_stereo_laser_masked_labeled(
                 if !ir2_masks.is_empty() && is_masked(u, v, &ir2_masks) {
                     continue;
                 }
-                let v_floor = v.floor().max(0.0) as u32;
-                let idx = ir2_filtered.partition_point(|(r, _)| *r <= v_floor);
+                let v_floor = v.floor().max(0.0) as usize;
+                let idx = if v_floor < row_upper.len() {
+                    row_upper[v_floor]
+                } else {
+                    ir2_filtered.len()
+                };
                 let lo_row = idx
                     .checked_sub(1)
                     .map(|i| &ir2_filtered[i])
                     .filter(|(r, _)| v - *r as f64 <= 6.0);
-                let hi_row = ir2_filtered
-                    .get(idx)
-                    .filter(|(r, _)| *r as f64 - v <= 6.0);
+                let hi_row = ir2_filtered.get(idx).filter(|(r, _)| *r as f64 - v <= 6.0);
 
                 // Linearly interpolate IR2 stripe column between bracketing extracted rows
                 // when both sides have a matching peak, eliminating stride-quantized residual bias.
@@ -1032,42 +1039,63 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     })
                 };
                 let matched = match (lo_row, hi_row) {
-                    (Some((r0, s0)), Some((r1, s1))) => {
-                        match (nearest_in(s0), nearest_in(s1)) {
-                            (Some(q0), Some(q1))
-                                if (q0.subpixel_col - q1.subpixel_col).abs() <= 4.0 =>
-                            {
-                                let alpha = (v - *r0 as f64) / (*r1 - *r0) as f64;
-                                let u_interp =
-                                    q0.subpixel_col * (1.0 - alpha) + q1.subpixel_col * alpha;
-                                let res = (u_interp - u).abs();
-                                let key_q = if alpha < 0.5 { q0 } else { q1 };
-                                Some((res, (key_q.row, key_q.subpixel_col.to_bits())))
-                            }
-                            (Some(q0), _) if (v - *r0 as f64).abs() <= 2.5 => {
-                                Some(((q0.subpixel_col - u).abs(), (q0.row, q0.subpixel_col.to_bits())))
-                            }
-                            (_, Some(q1)) if (*r1 as f64 - v).abs() <= 2.5 => {
-                                Some(((q1.subpixel_col - u).abs(), (q1.row, q1.subpixel_col.to_bits())))
-                            }
-                            _ => None,
+                    (Some((r0, s0)), Some((r1, s1))) => match (nearest_in(s0), nearest_in(s1)) {
+                        (Some(q0), Some(q1))
+                            if (q0.subpixel_col - q1.subpixel_col).abs() <= 4.0 =>
+                        {
+                            let alpha = (v - *r0 as f64) / (*r1 - *r0) as f64;
+                            let u_interp =
+                                q0.subpixel_col * (1.0 - alpha) + q1.subpixel_col * alpha;
+                            let res = (u_interp - u).abs();
+                            let key_q = if alpha < 0.5 { q0 } else { q1 };
+                            Some((res, (key_q.row, key_q.subpixel_col.to_bits())))
                         }
+                        (Some(q0), _) if (v - *r0 as f64).abs() <= 2.5 => Some((
+                            (q0.subpixel_col - u).abs(),
+                            (q0.row, q0.subpixel_col.to_bits()),
+                        )),
+                        (_, Some(q1)) if (*r1 as f64 - v).abs() <= 2.5 => Some((
+                            (q1.subpixel_col - u).abs(),
+                            (q1.row, q1.subpixel_col.to_bits()),
+                        )),
+                        _ => None,
+                    },
+                    (Some((r0, s0)), None) if (v - *r0 as f64).abs() <= 2.5 => {
+                        nearest_in(s0).map(|q0| {
+                            (
+                                (q0.subpixel_col - u).abs(),
+                                (q0.row, q0.subpixel_col.to_bits()),
+                            )
+                        })
                     }
-                    (Some((r0, s0)), None) if (v - *r0 as f64).abs() <= 2.5 => nearest_in(s0)
-                        .map(|q0| ((q0.subpixel_col - u).abs(), (q0.row, q0.subpixel_col.to_bits()))),
-                    (None, Some((r1, s1))) if (*r1 as f64 - v).abs() <= 2.5 => nearest_in(s1)
-                        .map(|q1| ((q1.subpixel_col - u).abs(), (q1.row, q1.subpixel_col.to_bits()))),
+                    (None, Some((r1, s1))) if (*r1 as f64 - v).abs() <= 2.5 => {
+                        nearest_in(s1).map(|q1| {
+                            (
+                                (q1.subpixel_col - u).abs(),
+                                (q1.row, q1.subpixel_col.to_bits()),
+                            )
+                        })
+                    }
                     _ => None,
                 };
                 if let Some((residual, key)) = matched
                     && residual <= 1.0
                 {
-                    candidates.push((residual, plane.index, p, key));
+                    match best {
+                        None => best = Some((residual, plane.index, p, key)),
+                        Some((best_res, _, _, _)) if residual < best_res => {
+                            second_score = best_res;
+                            best = Some((residual, plane.index, p, key));
+                        }
+                        Some(_) if residual < second_score => {
+                            second_score = residual;
+                        }
+                        _ => {}
+                    }
                 }
             }
-            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some(&(score, plane_index, point, key)) = candidates.first()
-                && candidates.get(1).is_none_or(|next| next.0 - score > 1.0)
+            if let Some((score, plane_index, point, key)) = best
+                && second_score - score > 1.0
             {
                 matches.push((
                     key,
@@ -1080,7 +1108,7 @@ pub fn triangulate_stereo_laser_masked_labeled(
             }
         }
     }
-    let mut counts = std::collections::HashMap::new();
+    let mut counts = std::collections::HashMap::with_capacity(matches.len());
     for (key, _) in &matches {
         *counts.entry(*key).or_insert(0usize) += 1;
     }
@@ -1269,7 +1297,12 @@ mod stereo_regressions {
         let pts = triangulate_stereo_laser(&[raw_cam1], &[raw_cam2], &c);
         assert_eq!(pts.len(), 1);
         for axis in 0..3 {
-            assert!((pts[0][axis] - p[axis]).abs() < 0.05, "{:?} vs {:?}", pts[0], p);
+            assert!(
+                (pts[0][axis] - p[axis]).abs() < 0.05,
+                "{:?} vs {:?}",
+                pts[0],
+                p
+            );
         }
     }
 
@@ -1310,6 +1343,8 @@ mod stereo_regressions {
             area_px: 120,
             peak_intensity: 240,
             circularity: 0.95,
+            semi_major_px: (120.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+            semi_minor_px: 0.95 * (120.0 / (std::f64::consts::PI * 0.95)).sqrt(),
         };
         let masked = triangulate_stereo_laser_masked(&left, &right, &[blob], &[], &c, 25.0, 700.0);
         assert!(masked.is_empty());

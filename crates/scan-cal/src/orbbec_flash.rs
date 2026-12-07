@@ -1,8 +1,8 @@
 //! Parsers for Orbbec/Raptor binary factory calibration blobs (`flash_0x200000` & `prop_4027`).
 
 use crate::model::{
-    BrownDistortion, CameraIntrinsics, ImuCalibration, LaserPlane, ScannerCalibration,
-    RigidTransform, StereoFrameMapping,
+    BrownDistortion, CameraIntrinsics, ImuCalibration, LaserPlane, RigidTransform,
+    ScannerCalibration, StereoFrameMapping,
 };
 
 const SDF_MAGIC: &[u8; 3] = b"sDF";
@@ -79,7 +79,10 @@ pub fn parse_laser_flash_blob(data: &[u8]) -> Result<Vec<ScannerCalibration>, St
         ));
     }
 
-    let required = count.checked_sub(1).and_then(|n| n.checked_mul(stride)).and_then(|n| n.checked_add(0x280));
+    let required = count
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(stride))
+        .and_then(|n| n.checked_add(0x280));
     if required.is_none_or(|bytes| bytes > data.len()) {
         return Err("truncated or invalid calibration entry count".into());
     }

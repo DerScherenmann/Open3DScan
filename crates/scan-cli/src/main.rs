@@ -105,7 +105,10 @@ fn cmd_survey() -> Result<(), String> {
             dev.usb.speed_mbps
         );
         println!("Sysfs: {}", dev.usb.sysfs_dir.display());
-        println!("FW: {} | HW: {} | SDK: {}", dev.firmware_version, dev.hardware_version, dev.sdk_version);
+        println!(
+            "FW: {} | HW: {} | SDK: {}",
+            dev.firmware_version, dev.hardware_version, dev.sdk_version
+        );
         println!("\nCameras:");
         for cam in &dev.cameras {
             let fmt_desc = match V4l2Camera::open(&cam.dev_path).and_then(|c| c.get_format()) {
@@ -404,6 +407,14 @@ fn cmd_info() -> Result<(), String> {
         && mode.len() > 18
     {
         println!("Work mode: {}", extract_cstr(&mode[18..]));
+    }
+    if let Ok(modes) = client.get_work_mode_list()
+        && !modes.is_empty()
+    {
+        println!("Firmware work modes (prop 4037, {} entries):", modes.len());
+        for m in &modes {
+            println!("  - {} (flags=0x{:02x})", m.name, m.flags);
+        }
     }
     if let Ok(v) = client.get_int(PROP_LASER_ENABLE) {
         println!("Laser enable (prop 239): {v}");

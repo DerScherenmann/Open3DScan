@@ -46,9 +46,7 @@ pub fn collapsible_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let id = ui.make_persistent_id(id_salt);
-    let mut open = ui
-        .ctx()
-        .data_mut(|d| *d.get_temp_mut_or(id, default_open));
+    let mut open = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, default_open));
 
     Frame::new()
         .fill(CARD_BG)
@@ -57,10 +55,8 @@ pub fn collapsible_card(
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (hdr_rect, resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), 18.0),
-                Sense::click(),
-            );
+            let (hdr_rect, resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::click());
             if resp.clicked() {
                 open = !open;
                 ui.ctx().data_mut(|d| d.insert_temp(id, open));
@@ -152,11 +148,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 
 /// Full-width secondary action button with crisp border.
 pub fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let text_col = if enabled {
-        TEXT_PRIMARY
-    } else {
-        TEXT_DISABLED
-    };
+    let text_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).size(12.0).color(text_col))
@@ -218,7 +210,11 @@ pub fn icon_toggle_button(
     let text_galley = ui.painter().layout_no_wrap(
         label.to_string(),
         egui::FontId::proportional(11.5),
-        if active { Color32::WHITE } else { TEXT_SECONDARY },
+        if active {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
     );
     let width = if label.is_empty() {
         26.0
@@ -270,7 +266,11 @@ pub fn icon_toggle_button(
                 rect.center().y - text_galley.size().y * 0.5,
             ),
             text_galley,
-            if active { Color32::WHITE } else { TEXT_SECONDARY },
+            if active {
+                Color32::WHITE
+            } else {
+                TEXT_SECONDARY
+            },
         );
     }
 
@@ -340,11 +340,11 @@ pub fn segmented_pills<T: Copy + PartialEq>(
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for &(val, label) in options {
                     let active = current == val;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(11.5)
-                            .color(if active { Color32::WHITE } else { TEXT_MUTED }),
-                    )
+                    let btn = egui::Button::new(RichText::new(label).size(11.5).color(if active {
+                        Color32::WHITE
+                    } else {
+                        TEXT_MUTED
+                    }))
                     .fill(if active {
                         ACCENT_ACTIVE_BG
                     } else {

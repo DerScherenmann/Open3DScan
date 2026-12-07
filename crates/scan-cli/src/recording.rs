@@ -56,8 +56,10 @@ pub fn record(args: &[String]) -> Result<(), String> {
         .driver_for(&dev.info.driver_id)
         .ok_or_else(|| format!("Driver '{}' not registered", dev.info.driver_id))?;
 
-    let tracking_mode = if matches!(mode, ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines)
-    {
+    let tracking_mode = if matches!(
+        mode,
+        ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
+    ) {
         TrackingMode::Marker
     } else {
         TrackingMode::Geometry
@@ -73,9 +75,7 @@ pub fn record(args: &[String]) -> Result<(), String> {
         start_armed: false,
     };
 
-    let mut session = driver
-        .start_session(&dev, cfg)
-        .map_err(|e| e.to_string())?;
+    let mut session = driver.start_session(&dev, cfg).map_err(|e| e.to_string())?;
     let (_cal, cal_records) = driver.load_calibration(&dev, mode)?;
 
     let recorder = RawRecorder::create(Path::new(path)).map_err(|e| e.to_string())?;

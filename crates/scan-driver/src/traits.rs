@@ -172,7 +172,6 @@ pub struct ScannerComputeOverrides {
     pub nir_min_zncc: f32,
     pub nir_min_separation: f32,
     pub marker_use_nir_detector: bool,
-    pub marker_epipolar_tol_px: f64,
     pub marker_z_min_mm: f64,
     pub marker_z_max_mm: f64,
     pub world_origin_mm: [f64; 3],
@@ -198,13 +197,12 @@ impl Default for ScannerComputeOverrides {
             nir_min_zncc: 0.8,
             nir_min_separation: 0.08,
             marker_use_nir_detector: false,
-            marker_epipolar_tol_px: 2.0,
             marker_z_min_mm: 100.0,
             marker_z_max_mm: 550.0,
             world_origin_mm: [66.8, 0.0, 275.0],
             stereo_pair_tolerance_us: 5_000,
             marker_pose_max_age_us: 40_000,
-            rgb_max_age_us: 20_000,
+            rgb_max_age_us: 100_000,
             imu_invert_y: true,
         }
     }
@@ -245,7 +243,7 @@ pub type CalibrationLoadResult = Result<(ScannerCalibration, Vec<(u32, Vec<u8>)>
 
 /// Pluggable driver contract for a 3D scanner model or family.
 pub trait ScannerDriver: Send + Sync {
-    fn driver_id(&self) -> &'static str;
+    fn driver_id(&self) -> &str;
     fn matches(&self, usb: &UsbDeviceInfo) -> bool;
     fn probe(&self, usb: &UsbDeviceInfo) -> io::Result<DiscoveredScanner>;
     fn load_calibration(&self, dev: &DiscoveredScanner, mode: ScanMode) -> CalibrationLoadResult;

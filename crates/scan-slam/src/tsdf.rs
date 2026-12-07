@@ -1,6 +1,6 @@
 //! Sparse Voxel-Hash TSDF volume fusion and Surface Nets triangle mesh extraction.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Recommended CPU worker count for background TSDF extraction.
@@ -19,8 +19,8 @@ pub fn parallel_worker_count() -> usize {
 }
 
 /// Side length (in voxels) of a spatial chunk used for storage and dirty-chunk extraction.
-pub const CHUNK_SIZE: i32 = 4;
-const CHUNK_SHIFT: i32 = 2;
+pub const CHUNK_SIZE: i32 = 8;
+const CHUNK_SHIFT: i32 = 3;
 const CHUNK_MASK: i32 = CHUNK_SIZE - 1;
 const CHUNK_VOXELS: usize = (CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize;
 
@@ -196,9 +196,9 @@ impl TsdfVolume {
             voxel_size_mm: vs,
             trunc_dist_mm: vs * 2.0,
             frame_counter: 0,
-            chunks: HashMap::new(),
+            chunks: HashMap::default(),
             voxel_count: 0,
-            dirty_chunks: HashSet::new(),
+            dirty_chunks: HashSet::default(),
         }
     }
 
@@ -318,7 +318,7 @@ impl TsdfVolume {
         if evicted.is_empty() {
             return 0;
         }
-        let mut touched_chunks = HashSet::new();
+        let mut touched_chunks = HashSet::default();
         for &k in &evicted {
             let (ck, idx) = chunk_and_index(k);
             if let Some(chunk) = self.chunks.get_mut(&ck)
@@ -358,38 +358,120 @@ impl TsdfVolume {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let vs = self.voxel_size_mm as f64;
+        let inv_vs = 1.0 / vs;
         let trunc = self.trunc_dist_mm as f64;
-        let band_steps = (trunc / vs).ceil() as i32;
+        let inv_trunc = 1.0 / trunc;
+        let r_tan2 = (vs * 1.25) * (vs * 1.25);
+        let band_steps = (trunc * inv_vs).ceil() as i32;
 
         for (idx, (p_loc, n_loc)) in points_local.iter().zip(normals_local.iter()).enumerate() {
             let pw = pose.transform_point(*p_loc);
             let nw = pose.transform_normal(*n_loc);
             let col = colors.map(|c| c[idx]).unwrap_or([200, 210, 220]);
 
-            let cx = (pw[0] / vs).floor() as i32;
-            let cy = (pw[1] / vs).floor() as i32;
-            let cz = (pw[2] / vs).floor() as i32;
+            let cx = (pw[0] * inv_vs).floor() as i32;
+            let cy = (pw[1] * inv_vs).floor() as i32;
+            let cz = (pw[2] * inv_vs).floor() as i32;
 
             for dz in -band_steps..=band_steps {
+                let vz = ((cz + dz) as f64 + 0.5) * vs - pw[2];
                 for dy in -band_steps..=band_steps {
+                    let vy = ((cy + dy) as f64 + 0.5) * vs - pw[1];
+                    let dyz2 = vy * vy + vz * vz;
                     for dx in -band_steps..=band_steps {
-                        let key = [cx + dx, cy + dy, cz + dz];
-                        let vc = [
-                            (key[0] as f64 + 0.5) * vs,
-                            (key[1] as f64 + 0.5) * vs,
-                            (key[2] as f64 + 0.5) * vs,
-                        ];
-                        let d_vec = sub(vc, pw);
-                        let signed_d = dot(d_vec, nw);
+                        let vx = ((cx + dx) as f64 + 0.5) * vs - pw[0];
+                        let signed_d = vx * nw[0] + vy * nw[1] + vz * nw[2];
                         if signed_d.abs() > trunc {
                             continue;
                         }
-                        let d_perp2 = dot(d_vec, d_vec) - signed_d * signed_d;
-                        let r_tan = vs * 1.25;
-                        if d_perp2 > r_tan * r_tan {
+                        let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
+                        if d_perp2 > r_tan2 {
                             continue;
                         }
-                        let tsdf = (signed_d / trunc).clamp(-1.0, 1.0) as f32;
+                        let key = [cx + dx, cy + dy, cz + dz];
+                        let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0) as f32;
+                        let entry = self.voxel_mut(key);
+                        if entry.synthetic {
+                            entry.synthetic = false;
+                            entry.weight = 0.0;
+                            entry.residual_ema = 0.0;
+                            entry.obs_frames = 0;
+                        }
+                        let w_old = entry.weight.min(127.0);
+                        if w_old >= 1.0 {
+                            let err = (tsdf - entry.sdf).abs();
+                            entry.residual_ema = entry.residual_ema * 0.8 + err * 0.2;
+                        }
+                        let w_new = w_old + 1.0;
+                        entry.sdf = (entry.sdf * w_old + tsdf) / w_new;
+                        for k in 0..3 {
+                            entry.rgb[k] = (entry.rgb[k] * w_old + col[k] as f32) / w_new;
+                        }
+                        entry.weight = w_new;
+                        if entry.last_seen != frame_id {
+                            entry.obs_frames = entry.obs_frames.saturating_add(1);
+                            entry.last_seen = frame_id;
+                        }
+                        self.mark_voxel_dirty(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Directly integrate world-space oriented points without intermediate 125× sample buffers.
+    pub fn integrate_points_world(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        truncation_voxels: f32,
+    ) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let frame_id = self.frame_counter;
+        let vs = self.voxel_size_mm as f64;
+        let inv_vs = 1.0 / vs;
+        let trunc = (vs * f64::from(truncation_voxels.max(0.5))).max(vs * 0.5);
+        let inv_trunc = 1.0 / trunc;
+        let r_tan2 = (vs * 1.25) * (vs * 1.25);
+        let band_steps = (trunc * inv_vs).ceil() as i32;
+
+        for (idx, (pw, nw)) in points.iter().zip(normals.iter()).enumerate() {
+            if !pw[0].is_finite()
+                || !pw[1].is_finite()
+                || !pw[2].is_finite()
+                || !nw[0].is_finite()
+                || !nw[1].is_finite()
+                || !nw[2].is_finite()
+            {
+                continue;
+            }
+            let col = colors
+                .and_then(|c| c.get(idx))
+                .copied()
+                .unwrap_or([200, 210, 220]);
+
+            let cx = (pw[0] * inv_vs).floor() as i32;
+            let cy = (pw[1] * inv_vs).floor() as i32;
+            let cz = (pw[2] * inv_vs).floor() as i32;
+
+            for dz in -band_steps..=band_steps {
+                let vz = ((cz + dz) as f64 + 0.5) * vs - pw[2];
+                for dy in -band_steps..=band_steps {
+                    let vy = ((cy + dy) as f64 + 0.5) * vs - pw[1];
+                    let dyz2 = vy * vy + vz * vz;
+                    for dx in -band_steps..=band_steps {
+                        let vx = ((cx + dx) as f64 + 0.5) * vs - pw[0];
+                        let signed_d = vx * nw[0] + vy * nw[1] + vz * nw[2];
+                        if signed_d.abs() > trunc {
+                            continue;
+                        }
+                        let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
+                        if d_perp2 > r_tan2 {
+                            continue;
+                        }
+                        let key = [cx + dx, cy + dy, cz + dz];
+                        let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0) as f32;
                         let entry = self.voxel_mut(key);
                         if entry.synthetic {
                             entry.synthetic = false;
@@ -528,7 +610,8 @@ impl TsdfVolume {
 
         dual_cells.sort_unstable_by_key(|(key, ..)| *key);
 
-        let mut cell_vertex: HashMap<[i32; 3], u32> = HashMap::with_capacity(dual_cells.len());
+        let mut cell_vertex: HashMap<[i32; 3], u32> =
+            HashMap::with_capacity_and_hasher(dual_cells.len(), Default::default());
         let mut mesh = TsdfMesh {
             vertices: Vec::with_capacity(dual_cells.len()),
             normals: Vec::with_capacity(dual_cells.len()),
@@ -698,7 +781,8 @@ impl TsdfVolume {
                             all_present = false;
                             break;
                         };
-                        let ni = ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
+                        let ni =
+                            ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
                         let v = ch[ni];
                         if v.weight < min_weight || v.obs_frames < min_obs_frames {
                             all_present = false;
@@ -740,7 +824,12 @@ impl TsdfVolume {
         if chunks.len() < 8 || workers <= 1 {
             return chunks
                 .iter()
-                .map(|&ck| (ck, self.extract_chunk_surface(ck, min_weight, min_obs_frames)))
+                .map(|&ck| {
+                    (
+                        ck,
+                        self.extract_chunk_surface(ck, min_weight, min_obs_frames),
+                    )
+                })
                 .collect();
         }
         let num_threads = workers.min(chunks.len());
@@ -838,7 +927,8 @@ impl TsdfVolume {
                             all_present = false;
                             break;
                         };
-                        let ni = ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
+                        let ni =
+                            ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
                         let v = ch[ni];
                         if v.weight < min_weight || v.obs_frames < min_obs_frames {
                             all_present = false;
@@ -891,6 +981,94 @@ impl TsdfVolume {
         self.fill_marker_holes_inner(markers, min_weight, true)
     }
 
+    /// Clear synthetic voxels inside a sphere around `center` that do not belong to `keep_disc`
+    /// `(p0, normal, hole_r, trunc)`. Real scanned voxels (`!synthetic`) are never modified.
+    fn clear_stale_synthetic_voxels(
+        &mut self,
+        center: [f64; 3],
+        radius: f64,
+        keep_disc: Option<([f64; 3], [f64; 3], f64, f64)>,
+    ) {
+        let vs = f64::from(self.voxel_size_mm);
+        let r2 = radius * radius;
+        let smin = [
+            ((center[0] - radius) / vs).floor() as i32,
+            ((center[1] - radius) / vs).floor() as i32,
+            ((center[2] - radius) / vs).floor() as i32,
+        ];
+        let smax = [
+            ((center[0] + radius) / vs).ceil() as i32,
+            ((center[1] + radius) / vs).ceil() as i32,
+            ((center[2] + radius) / vs).ceil() as i32,
+        ];
+        let cmin = [
+            smin[0] >> CHUNK_SHIFT,
+            smin[1] >> CHUNK_SHIFT,
+            smin[2] >> CHUNK_SHIFT,
+        ];
+        let cmax = [
+            smax[0] >> CHUNK_SHIFT,
+            smax[1] >> CHUNK_SHIFT,
+            smax[2] >> CHUNK_SHIFT,
+        ];
+        let mut cleared_keys: Vec<[i32; 3]> = Vec::new();
+        for cz in cmin[2]..=cmax[2] {
+            let bz = cz << CHUNK_SHIFT;
+            for cy in cmin[1]..=cmax[1] {
+                let by = cy << CHUNK_SHIFT;
+                for cx in cmin[0]..=cmax[0] {
+                    let Some(chunk) = self.chunks.get_mut(&[cx, cy, cz]) else {
+                        continue;
+                    };
+                    let bx = cx << CHUNK_SHIFT;
+                    let lz0 = (smin[2] - bz).clamp(0, CHUNK_SIZE - 1) as usize;
+                    let lz1 = (smax[2] - bz).clamp(0, CHUNK_SIZE - 1) as usize;
+                    let ly0 = (smin[1] - by).clamp(0, CHUNK_SIZE - 1) as usize;
+                    let ly1 = (smax[1] - by).clamp(0, CHUNK_SIZE - 1) as usize;
+                    let lx0 = (smin[0] - bx).clamp(0, CHUNK_SIZE - 1) as usize;
+                    let lx1 = (smax[0] - bx).clamp(0, CHUNK_SIZE - 1) as usize;
+                    for lz in lz0..=lz1 {
+                        let iz = bz + lz as i32;
+                        let z_off = lz << (2 * CHUNK_SHIFT);
+                        for ly in ly0..=ly1 {
+                            let iy = by + ly as i32;
+                            let yz_off = z_off | (ly << CHUNK_SHIFT);
+                            for lx in lx0..=lx1 {
+                                let vox = &mut chunk[yz_off | lx];
+                                if !vox.synthetic {
+                                    continue;
+                                }
+                                let ix = bx + lx as i32;
+                                let vc = [
+                                    (ix as f64 + 0.5) * vs,
+                                    (iy as f64 + 0.5) * vs,
+                                    (iz as f64 + 0.5) * vs,
+                                ];
+                                let dc = sub(vc, center);
+                                if dot(dc, dc) > r2 {
+                                    continue;
+                                }
+                                if let Some((p0, n_fit, hole_r, trunc)) = keep_disc {
+                                    let rel = sub(vc, p0);
+                                    let signed_d = dot(rel, n_fit);
+                                    let d_tan2 = dot(rel, rel) - signed_d * signed_d;
+                                    if signed_d.abs() <= trunc && d_tan2 <= hole_r * hole_r {
+                                        continue;
+                                    }
+                                }
+                                *vox = Voxel::default();
+                                cleared_keys.push([ix, iy, iz]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in cleared_keys {
+            self.mark_voxel_dirty(key);
+        }
+    }
+
     fn fill_marker_holes_inner(
         &mut self,
         markers: &[MarkerHole],
@@ -906,12 +1084,15 @@ impl TsdfVolume {
                 continue;
             }
             let inner_r = (marker.inner_diameter_mm * 0.5).clamp(1.0, 6.0);
-            let hole_r = (inner_r * 2.1 + 1.5).max(inner_r + 2.0 * vs);
-            let sample_r_min = inner_r * 0.8;
-            let sample_r_max = hole_r + (3.5 * vs).max(3.5);
-            let search_h = (trunc * 2.0 + 3.0).max(5.0);
+            let outer_r = inner_r * (5.0 / 3.0);
+            let hole_r = (outer_r + 1.5 * vs).max(inner_r + 2.0 * vs);
+            let sample_r_min = inner_r * 0.85;
+            let sample_r_max = hole_r + (3.0 * vs).max(2.5);
+            let search_h = (trunc * 1.5 + 1.5).max(3.5);
+            let clear_r = hole_r + trunc + vs;
 
-            let n_hint = if norm(marker.normal) > 1e-6 {
+            let has_hint = norm(marker.normal) > 1e-6;
+            let n_hint = if has_hint {
                 normalize(marker.normal)
             } else {
                 [0.0, 0.0, 1.0]
@@ -947,13 +1128,16 @@ impl TsdfVolume {
                 }
             }
 
-            let mut ata = [[0.0f64; 4]; 4];
-            let mut atb = [0.0f64; 4];
-            let mut ring_pts: Vec<([f64; 3], f64, f64)> = Vec::new();
+            struct RingSample {
+                d: [f64; 3],
+                sdf_mm: f64,
+                base_w: f64,
+                rgb: [f32; 3],
+                res: f32,
+                bit: u8,
+            }
+            let mut ring_pts: Vec<RingSample> = Vec::new();
             let mut sector_mask: u8 = 0;
-            let mut w_sum = 0.0f64;
-            let mut rgb_sum = [0.0f64; 3];
-            let mut res_sum = 0.0f64;
 
             for cz in cmin[2]..=cmax[2] {
                 let bz = cz << CHUNK_SHIFT;
@@ -1009,25 +1193,21 @@ impl TsdfVolume {
                                     if w <= 1e-6 {
                                         continue;
                                     }
-                                    let row = [d[0], d[1], d[2], 1.0];
-                                    for r in 0..4 {
-                                        for c in 0..4 {
-                                            ata[r][c] += w * row[r] * row[c];
-                                        }
-                                        atb[r] += w * row[r] * sdf_mm;
-                                    }
-                                    ring_pts.push((d, sdf_mm, w));
                                     let angle = dv.atan2(du) + std::f64::consts::PI;
-                                    let sector =
-                                        ((angle / (2.0 * std::f64::consts::PI)) * 8.0).floor()
-                                            as usize
-                                            & 7;
-                                    sector_mask |= 1u8 << sector;
-                                    w_sum += w;
-                                    for ch in 0..3 {
-                                        rgb_sum[ch] += w * f64::from(vox.rgb[ch]);
-                                    }
-                                    res_sum += w * f64::from(vox.residual_ema);
+                                    let sector = ((angle / (2.0 * std::f64::consts::PI)) * 8.0)
+                                        .floor()
+                                        as usize
+                                        & 7;
+                                    let bit = 1u8 << sector;
+                                    sector_mask |= bit;
+                                    ring_pts.push(RingSample {
+                                        d,
+                                        sdf_mm,
+                                        base_w: w,
+                                        rgb: vox.rgb,
+                                        res: vox.residual_ema,
+                                        bit,
+                                    });
                                 }
                             }
                         }
@@ -1035,35 +1215,123 @@ impl TsdfVolume {
                 }
             }
 
-            if ring_pts.len() < 12 || sector_mask.count_ones() < 4 || w_sum <= 1e-6 {
+            let has_balanced_coverage = |mask: u8| -> bool {
+                let count = mask.count_ones();
+                let opposite_pairs = (mask & (mask >> 4)).count_ones();
+                count >= 5 || (count >= 4 && opposite_pairs >= 2)
+            };
+
+            if ring_pts.len() < 12 || !has_balanced_coverage(sector_mask) {
+                self.clear_stale_synthetic_voxels(marker.center_mm, clear_r, None);
                 continue;
             }
-            let Some(sol) = solve_linear(ata, atb) else {
+
+            // Robust 2-pass IRLS linear fit of `g · d + c = sdf_mm`.
+            // In laser mode SDF is projected along the viewing ray, so `|g| = 1 / cos(theta) >= 1`;
+            // perpendicular plane distance is `(g · d + c) / |g| = n_fit · d + d_fit`.
+            let fit_plane = |weights: &[f64]| -> Option<([f64; 3], f64, f64)> {
+                let mut ata = [[0.0f64; 4]; 4];
+                let mut atb = [0.0f64; 4];
+                for (s, &w) in ring_pts.iter().zip(weights.iter()) {
+                    if w <= 1e-9 {
+                        continue;
+                    }
+                    let row = [s.d[0], s.d[1], s.d[2], 1.0];
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            ata[r][c] += w * row[r] * row[c];
+                        }
+                        atb[r] += w * row[r] * s.sdf_mm;
+                    }
+                }
+                let sol = solve_linear(ata, atb)?;
+                let n_raw = [sol[0], sol[1], sol[2]];
+                let n_len = norm(n_raw);
+                if !(0.35..=3.2).contains(&n_len) {
+                    return None;
+                }
+                let n_fit = scale(n_raw, 1.0 / n_len);
+                let d_fit = sol[3] / n_len;
+                Some((n_fit, d_fit, n_len))
+            };
+
+            let mut weights: Vec<f64> = ring_pts.iter().map(|s| s.base_w).collect();
+            let Some((mut n_fit, mut d_fit, mut n_len)) = fit_plane(&weights) else {
+                self.clear_stale_synthetic_voxels(marker.center_mm, clear_r, None);
                 continue;
             };
-            let n_raw = [sol[0], sol[1], sol[2]];
-            let n_len = norm(n_raw);
-            if !(0.4..=1.8).contains(&n_len) {
+
+            let huber_scale = (0.6 * vs).max(0.35);
+            let outlier_cutoff = (trunc * 0.75).max(1.2);
+            for _ in 0..2 {
+                for (w_slot, s) in weights.iter_mut().zip(ring_pts.iter()) {
+                    let err_mm = (dot(n_fit, s.d) + d_fit - s.sdf_mm / n_len).abs();
+                    if err_mm > outlier_cutoff {
+                        *w_slot = 0.0;
+                    } else {
+                        let r = err_mm / huber_scale;
+                        *w_slot = s.base_w / (1.0 + r * r);
+                    }
+                }
+                let Some((nf, df, nl)) = fit_plane(&weights) else {
+                    n_len = 0.0;
+                    break;
+                };
+                n_fit = nf;
+                d_fit = df;
+                n_len = nl;
+            }
+
+            if n_len <= 0.0 {
+                self.clear_stale_synthetic_voxels(marker.center_mm, clear_r, None);
                 continue;
             }
-            let n_fit = scale(n_raw, 1.0 / n_len);
-            let d_fit = ring_pts
-                .iter()
-                .map(|&(d, sdf_mm, w)| w * (sdf_mm - dot(n_fit, d)))
-                .sum::<f64>()
-                / w_sum;
-            if d_fit.abs() > search_h {
+
+            // Verify fitted normal agrees with the marker's outward normal / viewing hint.
+            if has_hint && dot(n_fit, n_hint) < 0.5 {
+                self.clear_stale_synthetic_voxels(marker.center_mm, clear_r, None);
                 continue;
             }
-            let mse = ring_pts
-                .iter()
-                .map(|&(d, sdf_mm, w)| {
-                    let err = dot(n_fit, d) + d_fit - sdf_mm;
-                    w * err * err
-                })
-                .sum::<f64>()
-                / w_sum;
-            if mse.sqrt() > (trunc * 1.25).max(1.5) {
+            if d_fit.abs() > (trunc * 1.2).max(2.0) {
+                self.clear_stale_synthetic_voxels(marker.center_mm, clear_r, None);
+                continue;
+            }
+
+            // Recompute inlier coverage, RMSE, and color strictly from plane inliers.
+            let mut inlier_count = 0usize;
+            let mut inlier_sector_mask = 0u8;
+            let mut w_sum = 0.0f64;
+            let mut err2_sum = 0.0f64;
+            let mut rgb_sum = [0.0f64; 3];
+            let mut res_sum = 0.0f64;
+            for (s, &rob_w) in ring_pts.iter().zip(weights.iter()) {
+                let err_mm = dot(n_fit, s.d) + d_fit - s.sdf_mm / n_len;
+                if err_mm.abs() > outlier_cutoff || rob_w <= 1e-9 {
+                    continue;
+                }
+                inlier_count += 1;
+                inlier_sector_mask |= s.bit;
+                w_sum += s.base_w;
+                err2_sum += s.base_w * err_mm * err_mm;
+                for ch in 0..3 {
+                    rgb_sum[ch] += s.base_w * f64::from(s.rgb[ch]);
+                }
+                res_sum += s.base_w * f64::from(s.res);
+            }
+
+            let inlier_ratio = inlier_count as f64 / ring_pts.len() as f64;
+            let rmse_mm = if w_sum > 1e-6 {
+                (err2_sum / w_sum).sqrt()
+            } else {
+                f64::INFINITY
+            };
+            let max_rmse = (trunc * 0.5).clamp(0.4, 0.9);
+            if inlier_count < 12
+                || inlier_ratio < 0.6
+                || !has_balanced_coverage(inlier_sector_mask)
+                || rmse_mm > max_rmse
+            {
+                self.clear_stale_synthetic_voxels(marker.center_mm, clear_r, None);
                 continue;
             }
 
@@ -1077,6 +1345,14 @@ impl TsdfVolume {
             let min_frames = min_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
             let fill_obs_frames = fill_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
             let p0 = sub(marker.center_mm, scale(n_fit, d_fit));
+
+            // Remove any previously written synthetic voxels from an older orientation/position.
+            self.clear_stale_synthetic_voxels(
+                marker.center_mm,
+                clear_r,
+                Some((p0, n_fit, hole_r, trunc)),
+            );
+
             let (fmin, fmax) = disc_voxel_bounds(p0, n_fit, hole_r + vs, trunc + vs, vs);
 
             for iz in fmin[2]..=fmax[2] {
@@ -1243,8 +1519,8 @@ fn disc_voxel_bounds(
     let mut min_k = [0i32; 3];
     let mut max_k = [0i32; 3];
     for k in 0..3 {
-        let ext = radius * (1.0 - normal[k] * normal[k]).max(0.0).sqrt()
-            + half_height * normal[k].abs();
+        let ext =
+            radius * (1.0 - normal[k] * normal[k]).max(0.0).sqrt() + half_height * normal[k].abs();
         min_k[k] = ((center[k] - ext) / vs).floor() as i32;
         max_k[k] = ((center[k] + ext) / vs).ceil() as i32;
     }
@@ -1302,10 +1578,16 @@ mod saturation_tests {
             }
         }
         // Single-frame outlier far from plane
-        vol.integrate_points(&[[50.0, 50.0, 50.0]], &[[0.0, 0.0, 1.0]], None, &Pose3::identity());
+        vol.integrate_points(
+            &[[50.0, 50.0, 50.0]],
+            &[[0.0, 0.0, 1.0]],
+            None,
+            &Pose3::identity(),
+        );
         vol.integrate_points(&pts, &nrms, None, &Pose3::identity());
         let mesh_pass1 = vol.extract_mesh(1.0);
-        let q1 = mesh_pass1.quality.iter().copied().sum::<f32>() / mesh_pass1.quality.len().max(1) as f32;
+        let q1 = mesh_pass1.quality.iter().copied().sum::<f32>()
+            / mesh_pass1.quality.len().max(1) as f32;
 
         // 11 more consistent passes on the plane (not on the outlier)
         for _ in 0..11 {
@@ -1315,8 +1597,12 @@ mod saturation_tests {
         assert!(!mesh_pass12.vertices.is_empty());
         // Single-frame outlier at (50, 50, 50) must be suppressed by min_weight = 2.0
         assert!(mesh_pass12.vertices.iter().all(|v| v[0] < 20.0));
-        let q12 = mesh_pass12.quality.iter().copied().sum::<f32>() / mesh_pass12.quality.len() as f32;
-        assert!(q12 > q1 + 0.5, "expected quality growth: q1={q1}, q12={q12}");
+        let q12 =
+            mesh_pass12.quality.iter().copied().sum::<f32>() / mesh_pass12.quality.len() as f32;
+        assert!(
+            q12 > q1 + 0.5,
+            "expected quality growth: q1={q1}, q12={q12}"
+        );
     }
 
     #[test]
@@ -1386,7 +1672,11 @@ mod saturation_tests {
                 "filled vertex z={} should lie on z=0 plane",
                 v[2]
             );
-            assert_eq!(*c, [40, 120, 200], "filled color should match surrounding ring");
+            assert_eq!(
+                *c,
+                [40, 120, 200],
+                "filled color should match surrounding ring"
+            );
         }
     }
 
@@ -1494,11 +1784,20 @@ mod saturation_tests {
 
         // Tiny 1-point island observed across 3 distinct frames at (90, 90, 90)
         for _ in 0..3 {
-            vol.integrate_points(&[[90.0, 90.0, 90.0]], &[[0.0, 0.0, 1.0]], None, &Pose3::identity());
+            vol.integrate_points(
+                &[[90.0, 90.0, 90.0]],
+                &[[0.0, 0.0, 1.0]],
+                None,
+                &Pose3::identity(),
+            );
         }
 
         let mesh = vol.extract_mesh_filtered(3.0, 3, 24);
-        assert!(mesh.indices.len() >= 24, "expected real surface, got {} tris", mesh.indices.len());
+        assert!(
+            mesh.indices.len() >= 24,
+            "expected real surface, got {} tris",
+            mesh.indices.len()
+        );
         // Both the single-frame multi-splat burst (60,60,60) and the tiny 3-frame island (90,90,90)
         // must be eliminated.
         assert!(
@@ -1575,7 +1874,10 @@ mod saturation_tests {
         vol.integrate_samples(&[[0.0, 0.0, 0.0, 0.0]]);
 
         let pruned = vol.prune_noise_voxels(2.0, 2);
-        assert_eq!(pruned, 1, "only isolated floating confetti should be evicted");
+        assert_eq!(
+            pruned, 1,
+            "only isolated floating confetti should be evicted"
+        );
         assert!(vol.get_voxel([25, 0, 0]).is_none());
         assert!(vol.get_voxel([0, 0, 0]).is_some());
         assert!(
@@ -1612,8 +1914,13 @@ mod saturation_tests {
 
         // Ring chunks are dirty, so incremental dirty fill bridges the hole immediately.
         let filled = vol.fill_marker_holes_dirty(&marker, 2.0);
-        assert!(filled > 20, "expected live dirty marker hole fill, got {filled}");
-        let center_vox = vol.get_voxel([0, 0, 0]).expect("center voxel should be filled");
+        assert!(
+            filled > 20,
+            "expected live dirty marker hole fill, got {filled}"
+        );
+        let center_vox = vol
+            .get_voxel([0, 0, 0])
+            .expect("center voxel should be filled");
         assert!(center_vox.synthetic);
 
         // Drain dirty chunks; repeated dirty fill with no new scans is a no-op.
@@ -1628,5 +1935,152 @@ mod saturation_tests {
         assert_eq!(replaced.weight, 1.0);
         assert_eq!(replaced.obs_frames, 1);
         assert!((replaced.sdf - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fill_marker_holes_handles_angled_laser_view_ray_sdf() {
+        let mut vol = TsdfVolume::new(1.0);
+        // Simulate 7-line laser mode integrating a flat z=0 surface along a 58 deg viewing ray.
+        // SDF gradient magnitude is 1 / cos(58 deg) ~= 1.89, which previously failed the 1.8 gate.
+        let view_ray = normalize([0.848, 0.0, 0.530]);
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        for ix in -14..=14 {
+            for iy in -14..=14 {
+                let x = ix as f64;
+                let y = iy as f64;
+                if x * x + y * y <= 5.0 * 5.0 {
+                    continue;
+                }
+                pts.push([x, y, 0.0]);
+                nrms.push(view_ray);
+            }
+        }
+        for _ in 0..2 {
+            vol.integrate_points_world(&pts, &nrms, None, 2.5);
+        }
+
+        let filled = vol.fill_marker_holes(
+            &[MarkerHole {
+                center_mm: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                inner_diameter_mm: 6.0,
+            }],
+            2.0,
+        );
+        assert!(filled > 30, "expected angled laser hole fill, got {filled}");
+
+        let mesh = vol.extract_mesh(2.0);
+        let center_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v[0] * v[0] + v[1] * v[1] <= 9.0)
+            .collect();
+        assert!(!center_verts.is_empty());
+        for v in center_verts {
+            assert!(
+                v[2].abs() < 0.35,
+                "angled laser filled vertex z={} should lie on z=0",
+                v[2]
+            );
+        }
+    }
+
+    #[test]
+    fn fill_marker_holes_rejects_one_sided_coverage_and_clears_stale_synthetic() {
+        let mut vol = TsdfVolume::new(1.0);
+        // Populate only one half-plane (x > 5.0): 4 adjacent sectors on one side, nothing on x < 0.
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        for ix in 5..=14 {
+            for iy in -14..=14 {
+                pts.push([ix as f64, iy as f64, 0.0]);
+                nrms.push([0.0, 0.0, 1.0]);
+            }
+        }
+        for _ in 0..2 {
+            vol.integrate_points(&pts, &nrms, None, &Pose3::identity());
+        }
+
+        // Plant a stale synthetic voxel at a bogus perpendicular location near the marker.
+        let stale_key = [0, 0, 3];
+        vol.insert_voxel(
+            stale_key,
+            Voxel {
+                sdf: 0.0,
+                weight: 2.0,
+                residual_ema: 0.0,
+                rgb: [128.0; 3],
+                last_seen: 1,
+                obs_frames: 2,
+                synthetic: true,
+            },
+        );
+
+        let filled = vol.fill_marker_holes(
+            &[MarkerHole {
+                center_mm: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                inner_diameter_mm: 6.0,
+            }],
+            2.0,
+        );
+        assert_eq!(filled, 0, "one-sided coverage must not hallucinate a plate");
+        assert!(
+            vol.get_voxel(stale_key).is_none(),
+            "stale synthetic voxel must be cleared"
+        );
+    }
+
+    #[test]
+    fn fill_marker_holes_resists_adjacent_perpendicular_wall() {
+        let mut vol = TsdfVolume::new(1.0);
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        // Flat face z = 0 around origin with 5 mm hole, plus a perpendicular wall at x = 8.
+        for ix in -12..=8 {
+            for iy in -12..=12 {
+                let x = ix as f64;
+                let y = iy as f64;
+                if x * x + y * y <= 5.0 * 5.0 {
+                    continue;
+                }
+                pts.push([x, y, 0.0]);
+                nrms.push([0.0, 0.0, 1.0]);
+            }
+        }
+        for iz in 1..=6 {
+            for iy in -8..=8 {
+                pts.push([8.0, iy as f64, iz as f64]);
+                nrms.push([-1.0, 0.0, 0.0]);
+            }
+        }
+        for _ in 0..2 {
+            vol.integrate_points(&pts, &nrms, None, &Pose3::identity());
+        }
+
+        let filled = vol.fill_marker_holes(
+            &[MarkerHole {
+                center_mm: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                inner_diameter_mm: 6.0,
+            }],
+            2.0,
+        );
+        assert!(filled > 30);
+        let mesh = vol.extract_mesh(2.0);
+        let center_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v[0] * v[0] + v[1] * v[1] <= 9.0)
+            .collect();
+        assert!(!center_verts.is_empty());
+        for v in center_verts {
+            assert!(
+                v[2].abs() < 0.35,
+                "wall outlier tilted filled vertex to z={}",
+                v[2]
+            );
+        }
     }
 }

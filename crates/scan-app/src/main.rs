@@ -1,5 +1,6 @@
 pub mod app;
 pub mod icons;
+pub mod interaction;
 pub mod panels;
 pub mod theme;
 pub mod ui_kit;

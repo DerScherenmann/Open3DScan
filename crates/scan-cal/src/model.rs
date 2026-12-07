@@ -42,6 +42,18 @@ impl Default for RigidTransform {
 
 /// Laser sheet surface `a*x + b*y + c*z + d + cy2*y^2 = 0` in the reference (IR1) camera frame (mm).
 ///
+/// Laser stripe orientation of a scanner mode — device laser geometry, shared by the stripe
+/// extraction config (`scan_compute::StripeConfig`) and the marker mask cleanup in `board`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripeOrientation {
+    /// Standard vertical laser stripes scanned along horizontal rows (e.g. Raptor 7-line).
+    Vertical,
+    /// Horizontal laser stripes scanned along vertical columns.
+    Horizontal,
+    /// Cross-line laser grid (e.g. Raptor Pro / Raptor X): runs both passes.
+    CrossGrid,
+}
+
 /// For flat planes, `cy2 == 0.0`. Factory Raptor blue-laser calibration records store
 /// `x = c0*y^2 + py*y + pz*z + pd`, which normalizes to `(a, b, c, d, cy2) = (1, -py, -pz, -pd, -c0) / norm`.
 #[derive(Debug, Clone, Copy, PartialEq)]

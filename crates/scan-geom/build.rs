@@ -24,7 +24,10 @@ fn main() {
         .arg(&obj_path)
         .status()
         .expect("failed to invoke ar");
-    assert!(status.success(), "ar failed to archive libraptor_geom_cpp.a");
+    assert!(
+        status.success(),
+        "ar failed to archive libraptor_geom_cpp.a"
+    );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=raptor_geom_cpp");

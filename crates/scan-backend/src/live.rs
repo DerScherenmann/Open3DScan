@@ -8,6 +8,7 @@
 //!   (when supported by the driver's capabilities).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use scan_api::{
@@ -33,11 +34,11 @@ use scan_driver::{
 use scan_io::raw_recording::{RawRecord, RawRecorder, StreamKind};
 use scan_slam::live::LiveRegistration;
 use scan_slam::{
-    GlobalMarkerMap, ImuIntegrator, MarkerHole, Pose3, evaluate_distance_z_range,
-    rotation_align_to_plus_y,
+    BlobTrackSet, GlobalMarkerMap, ImuIntegrator, MarkerHole, MarkerMapMatch, Pose3, RelocTracker,
+    RelocTuning, TextureKeypointTracker, evaluate_distance_z_range, rotation_align_to_plus_y,
 };
 
-use super::auto_exposure::{AeInput, AutoExposureController};
+use super::auto_exposure::{AeInput, AutoExposureController, classify_exposure_hint};
 use super::fusion_worker::{FusionWorker, IntegrateJob};
 use super::ops::{
     SceneStore, compute_bounds, handle_edit_cmd, handle_mesh_cmd, handle_metrology_cmd,
@@ -47,6 +48,19 @@ use super::performance::{Performance, Stage};
 
 const PREVIEW_W: u32 = 320;
 const PREVIEW_H: u32 = 200;
+
+/// Gravity-consistency check for a candidate optical-frame camera pose given a precomputed
+/// IMU gravity-up prior `(cam_up_opt, world_up_opt, min_cos_angle)`. Free function so
+/// relocalization closures can filter hypotheses without borrowing the backend.
+fn pose_matches_gravity_with(prior: Option<([f64; 3], [f64; 3], f64)>, pose: &Pose3) -> bool {
+    let Some((cam_up_opt, world_up_opt, min_cos)) = prior else {
+        return true;
+    };
+    let mapped = mat3_mul_vec(&pose.r, cam_up_opt);
+    let dot =
+        mapped[0] * world_up_opt[0] + mapped[1] * world_up_opt[1] + mapped[2] * world_up_opt[2];
+    dot >= min_cos
+}
 
 fn profile_from_overrides(o: &ScannerComputeOverrides) -> ComputeProfile {
     ComputeProfile {
@@ -74,10 +88,10 @@ fn profile_from_overrides(o: &ScannerComputeOverrides) -> ComputeProfile {
         },
         markers: MarkerConfig {
             use_nir_detector: o.marker_use_nir_detector,
-            epipolar_tol_px: o.marker_epipolar_tol_px,
             z_min_mm: o.marker_z_min_mm,
             z_max_mm: o.marker_z_max_mm,
             map_tol_mm: 2.5,
+            ..Default::default()
         },
         tsdf: TsdfConfig::default(),
         quirks: ScannerQuirks {
@@ -106,10 +120,18 @@ pub struct LiveScannerBackend {
     visible_marker_indices: Vec<usize>,
     observed_marker_holes: Vec<MarkerHole>,
     current_marker_pose: Option<Pose3>,
-    pending_reloc_pose: Option<Pose3>,
-    pending_reloc_hits: u32,
-    last_global_reloc_us: i64,
+    /// Relocalization confirmation protocol (hit counting, throttle, continuity limits);
+    /// see `scan_slam::RelocTracker`.
+    reloc: RelocTracker<MarkerMapMatch>,
     last_ir2_blobs: Vec<DetectedBlob>,
+    /// Per-camera 2D blob track continuity for marker pairing (see `scan_slam::BlobTrackSet`).
+    ir1_tracks: BlobTrackSet,
+    ir2_tracks: BlobTrackSet,
+    /// Track IDs of `last_ir2_blobs`, parallel to it.
+    last_ir2_ids: Vec<u32>,
+    /// Previous frame's accepted stereo pairs as (IR1, IR2) track IDs; the triangulation
+    /// continuity bonus rewards pairs that reproduce it.
+    marker_pairing: Vec<(u32, u32)>,
     last_ir2_gray: Option<(u32, u32, Vec<u8>)>,
     compute_ctx: Option<Arc<ComputeContext>>,
     pipeline: DepthPipeline,
@@ -146,6 +168,7 @@ pub struct LiveScannerBackend {
     ir1_preview: Option<CameraPreviewFrame>,
     ir2_preview: Option<CameraPreviewFrame>,
     rgb_preview: Option<CameraPreviewFrame>,
+    active_preview_cam: Arc<AtomicU8>,
     rgb_keyframe: Option<scan_driver::texture::RgbKeyframe>,
     frame_index: u64,
     elapsed_secs: f64,
@@ -157,6 +180,11 @@ pub struct LiveScannerBackend {
     /// Monotonic timestamp (us) until which frames are skipped from preview/tracking/fusion
     /// while the sensor/strobe settles after an exposure or gain hardware write.
     ae_settle_until_us: i64,
+    /// IMU relative rotation at the last accepted registration frame, used to predict
+    /// frame-to-frame rotation for geometry-only ICP in NIR mode.
+    last_reg_imu_rot: Option<[[f64; 3]; 3]>,
+    /// 2D+3D visual texture keypoint tracker used as a pose prior in `TrackingMode::Texture`.
+    texture_tracker: TextureKeypointTracker,
 }
 
 impl Default for LiveScannerBackend {
@@ -191,10 +219,12 @@ impl LiveScannerBackend {
             visible_marker_indices: Vec::new(),
             observed_marker_holes: Vec::new(),
             current_marker_pose: None,
-            pending_reloc_pose: None,
-            pending_reloc_hits: 0,
-            last_global_reloc_us: i64::MIN / 2,
+            reloc: RelocTracker::new(RelocTuning::default()),
             last_ir2_blobs: Vec::new(),
+            ir1_tracks: BlobTrackSet::new(),
+            ir2_tracks: BlobTrackSet::new(),
+            last_ir2_ids: Vec::new(),
+            marker_pairing: Vec::new(),
             last_ir2_gray: None,
             compute_ctx: None,
             pipeline: DepthPipeline::cpu_reference(ComputeProfile::default()),
@@ -226,6 +256,7 @@ impl LiveScannerBackend {
             ir1_preview: None,
             ir2_preview: None,
             rgb_preview: None,
+            active_preview_cam: Arc::new(AtomicU8::new(0)),
             rgb_keyframe: None,
             frame_index: 0,
             elapsed_secs: 0.0,
@@ -235,6 +266,8 @@ impl LiveScannerBackend {
             usb_poll_accum: 0.0,
             auto_exposure: AutoExposureController::new(),
             ae_settle_until_us: 0,
+            last_reg_imu_rot: None,
+            texture_tracker: TextureKeypointTracker::default(),
         }
     }
 
@@ -280,6 +313,10 @@ impl LiveScannerBackend {
         {
             self.state.device.scan_mode = first_mode;
         }
+        self.state
+            .device
+            .capabilities
+            .apply_mode_distance_bounds(self.state.device.scan_mode);
         let (exp_min, exp_max) = dev.info.capabilities.exposure_range_us;
         self.state.device.exposure_us = self.state.device.exposure_us.clamp(exp_min, exp_max);
         let (gain_min, gain_max) = dev.info.capabilities.gain_range;
@@ -433,8 +470,8 @@ impl LiveScannerBackend {
         }
         let a_cad = self.latest_accel_cad?;
         let cam_raw = [a_cad[0], -a_cad[1], -a_cad[2]];
-        let cam_len = (cam_raw[0] * cam_raw[0] + cam_raw[1] * cam_raw[1] + cam_raw[2] * cam_raw[2])
-            .sqrt();
+        let cam_len =
+            (cam_raw[0] * cam_raw[0] + cam_raw[1] * cam_raw[1] + cam_raw[2] * cam_raw[2]).sqrt();
         if cam_len < 1e-3 {
             return None;
         }
@@ -465,14 +502,19 @@ impl LiveScannerBackend {
     /// live IMU gravity vector relative to the scan's locked world +Y up axis.
     /// Rejects upside-down, sideways, or wrong-face relocalization matches.
     fn pose_matches_gravity(&self, pose: &Pose3) -> bool {
-        let Some((cam_up_opt, world_up_opt, min_cos)) = self.reloc_gravity_prior() else {
-            return true;
-        };
-        let mapped = mat3_mul_vec(&pose.r, cam_up_opt);
-        let dot = mapped[0] * world_up_opt[0]
-            + mapped[1] * world_up_opt[1]
-            + mapped[2] * world_up_opt[2];
-        dot >= min_cos
+        pose_matches_gravity_with(self.reloc_gravity_prior(), pose)
+    }
+
+    pub(crate) fn set_preview_camera_handle(&mut self, handle: Arc<AtomicU8>) {
+        self.active_preview_cam = handle;
+    }
+
+    fn active_preview_camera(&self) -> PreviewCamera {
+        match self.active_preview_cam.load(Ordering::Relaxed) {
+            1 => PreviewCamera::Ir2,
+            2 => PreviewCamera::Rgb,
+            _ => PreviewCamera::Ir1,
+        }
     }
 
     /// Publish persistent world-anchored 3D markers from `GlobalMarkerMap` into `state.markers`
@@ -488,7 +530,10 @@ impl LiveScannerBackend {
             .scanner_pose
             .map(|sp| sp.eye_mm)
             .unwrap_or([0.0, 0.0, -275.0]);
-        let mut out = Vec::with_capacity(self.marker_map.markers_world.len());
+        self.state.markers.clear();
+        self.state
+            .markers
+            .reserve(self.marker_map.markers_world.len());
         for (i, m) in self.marker_map.markers_world.iter().enumerate() {
             let local = [m[0] - origin[0], -(m[1] - origin[1]), -(m[2] - origin[2])];
             let gw = mat3_mul_vec(&world_rot, local);
@@ -516,7 +561,7 @@ impl LiveScannerBackend {
                 .get(i)
                 .copied()
                 .unwrap_or(6.0) as f32;
-            out.push(DetectedMarker {
+            self.state.markers.push(DetectedMarker {
                 image_uv: [0.5, 0.5],
                 position_mm: pos,
                 normal,
@@ -526,14 +571,26 @@ impl LiveScannerBackend {
                 visible: self.visible_marker_indices.contains(&i),
             });
         }
-        self.state.markers = out;
+    }
+
+    /// Persist current `state.markers` onto the active scan's stored `PointCloudBuffer`.
+    /// Called only on low-frequency lifecycle transitions (stop / load markers), never per-tick,
+    /// because `Arc::make_mut` would deep-clone the entire point cloud while UI holds a snapshot.
+    fn sync_markers_to_active_cloud(&mut self) {
+        if let Some(scan_id) = self.active_scan_node
+            && let Some(slot) = self.store.clouds.get_mut(&scan_id)
+        {
+            let buf = Arc::make_mut(slot);
+            buf.markers = self.state.markers.clone();
+        }
     }
 
     fn update_scanner_pose(&mut self) {
         let active_pose = if self.state.device.session_state == ScanSessionState::Scanning {
             self.registration.pose().or(self.current_marker_pose)
         } else {
-            self.current_marker_pose.or_else(|| self.registration.pose())
+            self.current_marker_pose
+                .or_else(|| self.registration.pose())
         };
         // Freeze the viewport camera while tracking is lost (or before initial lock during scanning)
         // so uncalibrated IMU drift or failed relocalization never relocates/rotates a stationary view.
@@ -560,8 +617,20 @@ impl LiveScannerBackend {
         } else {
             275.0
         };
-        let cam_eye = [66.8, 0.0, 0.0];
-        let cam_target = [66.8, 0.0, look_dist];
+        let (cam_eye, cam_target) = if matches!(
+            self.state.device.scan_mode,
+            ScanMode::NirStructuredLight | ScanMode::NirBinned
+        ) && let Some(ref cal) = self.calibration
+        {
+            let (x_l, x_r, y_t, y_b) = nir_stereo_overlap_bounds(cal, look_dist);
+            let cx_mm = 0.5 * (x_l + x_r);
+            let cy_mm = 0.5 * (y_t + y_b);
+            // Place the virtual viewport camera along the stereo-overlap centerline (midpoint of
+            // both IR cameras projected to the overlap axis) so the NIR scan field stays dead-center.
+            ([cx_mm, cy_mm, 0.0], [cx_mm, cy_mm, look_dist])
+        } else {
+            ([66.8, 0.0, 0.0], [66.8, 0.0, look_dist])
+        };
 
         let world_rot = if active_pose.is_some() {
             let r_start = *self.scan_start_rot.get_or_insert(r_rel);
@@ -627,6 +696,9 @@ impl LiveScannerBackend {
         let mut profile = profile_from_overrides(&driver.compute_overrides(mode));
         if matches!(mode, ScanMode::NirStructuredLight | ScanMode::NirBinned) {
             profile.tsdf.voxel_size_mm = 1.0;
+            if self.state.device.exposure_us > AutoExposureController::NIR_MAX_AE_US {
+                self.state.device.exposure_us = AutoExposureController::NIR_MAX_AE_US;
+            }
         }
         profile.tsdf.max_voxels = scan_api::max_voxels_for_ram_mb(self.state.device.fusion_ram_mb);
         profile.tsdf.prune_noise_voxels = self.state.device.prune_noise_voxels;
@@ -642,7 +714,8 @@ impl LiveScannerBackend {
             exposure_us: self.state.device.exposure_us,
             gain: self.state.device.gain,
             laser_power: self.state.device.laser_power,
-            enable_rgb: self.state.device.tracking_mode == TrackingMode::Texture,
+            enable_rgb: self.state.device.color_mapping
+                || self.state.device.tracking_mode == TrackingMode::Texture,
             enable_imu: dev.info.capabilities.has_imu,
             start_armed: true,
         };
@@ -667,9 +740,7 @@ impl LiveScannerBackend {
         self.visible_marker_indices.clear();
         self.observed_marker_holes.clear();
         self.current_marker_pose = None;
-        self.pending_reloc_pose = None;
-        self.pending_reloc_hits = 0;
-        self.last_global_reloc_us = i64::MIN / 2;
+        self.reloc.reset();
         self.synchronizer =
             StereoSynchronizer::with_tolerance_us(profile.quirks.stereo_pair_tolerance_us);
         self.registration = LiveRegistration::default();
@@ -677,11 +748,17 @@ impl LiveScannerBackend {
         self.performance_capture_counts = (0, 0);
         self.fusion.reset(profile.tsdf.voxel_size_mm);
         self.ae_settle_until_us = 0;
+        self.last_reg_imu_rot = None;
+        self.texture_tracker.reset();
         self.frame_index = 0;
         self.last_marker_timestamp = None;
         self.last_ir2_gray = None;
         self.rgb_keyframe = None;
         self.last_ir2_blobs.clear();
+        self.last_ir2_ids.clear();
+        self.marker_pairing.clear();
+        self.ir1_tracks = BlobTrackSet::new();
+        self.ir2_tracks = BlobTrackSet::new();
         self.is_armed_preview = true;
         self.imu = ImuIntegrator::default();
         self.last_imu_ts_us = None;
@@ -692,7 +769,25 @@ impl LiveScannerBackend {
         self.scan_start_rot = self.marker_map_preloaded.then_some(Pose3::identity().r);
         self.consecutive_reg_failures = 0;
         self.frames_without_distance = 0;
-        self.world_origin_mm = Some(profile.quirks.world_origin_mm);
+        self.world_origin_mm = if matches!(mode, ScanMode::NirStructuredLight | ScanMode::NirBinned)
+            && let Some(ref cal) = self.calibration
+        {
+            let (x_l, x_r, y_t, y_b) = nir_stereo_overlap_bounds(cal, 275.0);
+            Some([0.5 * (x_l + x_r), 0.5 * (y_t + y_b), 275.0])
+        } else {
+            Some(profile.quirks.world_origin_mm)
+        };
+
+        // Hide previous scan nodes in the viewport so a new scan starts on a clean canvas
+        // (previous scans stay preserved in the Scene Outliner for alignment/merging).
+        for node in &mut self.state.scene {
+            node.visible = false;
+        }
+        self.state.device.total_points = 0;
+        self.state.device.detected_markers = 0;
+        if !self.marker_map_preloaded {
+            self.state.markers.clear();
+        }
 
         let scan_id = self.store.alloc_id();
         self.store.clouds.insert(
@@ -704,6 +799,9 @@ impl LiveScannerBackend {
                 deviation_mm: None,
                 quality: None,
                 selected: Vec::new(),
+                markers: Vec::new(),
+                point_spacing_mm: self.fusion.voxel_size_mm(),
+                unchanged_prefix_len: 0,
                 revision: 1,
             }),
         );
@@ -743,13 +841,17 @@ impl LiveScannerBackend {
             sess.set_emitter_state(EmitterState::ArmedPreview)
                 .map_err(|e| e.to_string())?;
         }
+        if !self.marker_map_preloaded && self.marker_map.len() >= 3 {
+            let rms = self.marker_map.optimize_bundle(25);
+            if rms > 0.0 {
+                self.sync_persistent_markers_to_state();
+            }
+        }
         self.publish_surface();
         self.is_armed_preview = true;
         self.visible_marker_indices.clear();
         self.consecutive_reg_failures = 0;
-        self.pending_reloc_pose = None;
-        self.pending_reloc_hits = 0;
-        self.last_global_reloc_us = i64::MIN / 2;
+        self.reloc.reset();
         self.state.device.session_state = ScanSessionState::Paused;
         self.state.device.laser_enabled = matches!(
             self.state.device.scan_mode,
@@ -769,6 +871,7 @@ impl LiveScannerBackend {
         self.state.device.detected_markers = 0;
         self.visible_marker_indices.clear();
         self.sync_persistent_markers_to_state();
+        self.sync_markers_to_active_cloud();
         self.state.laser_lines.clear();
         self.laser_profile.clear();
     }
@@ -815,8 +918,7 @@ impl LiveScannerBackend {
             );
             self.current_marker_pose = None;
             self.visible_marker_indices.clear();
-            self.pending_reloc_pose = None;
-            self.pending_reloc_hits = 0;
+            self.reloc.abort();
             self.registration.clear_pose();
             self.last_marker_timestamp = None;
             self.state.device.session_state = ScanSessionState::Scanning;
@@ -940,6 +1042,9 @@ impl LiveScannerBackend {
                     deviation_mm: None,
                     quality: Some(update.quality),
                     selected: Vec::new(),
+                    markers: self.state.markers.clone(),
+                    point_spacing_mm: update.point_spacing_mm,
+                    unchanged_prefix_len: update.unchanged_prefix_len,
                     revision: next_revision,
                 });
                 let prev_arc = std::mem::replace(slot, new_arc);
@@ -966,12 +1071,10 @@ impl LiveScannerBackend {
         let (min_weight, min_obs_frames, min_component_tris) =
             self.pipeline.profile.tsdf.surface_filter();
         let marker_holes = self.current_marker_holes();
-        if let Some((mesh, elapsed)) = self.fusion.publish_final(
-            marker_holes,
-            min_weight,
-            min_obs_frames,
-            min_component_tris,
-        ) {
+        if let Some((mesh, elapsed)) =
+            self.fusion
+                .publish_final(marker_holes, min_weight, min_obs_frames, min_component_tris)
+        {
             self.performance.record(Stage::SurfaceMesh, elapsed);
             self.apply_surface(mesh);
         }
@@ -999,6 +1102,9 @@ impl LiveScannerBackend {
                     deviation_mm: None,
                     quality: Some(mesh.quality),
                     selected: Vec::new(),
+                    markers: self.state.markers.clone(),
+                    point_spacing_mm: self.fusion.voxel_size_mm(),
+                    unchanged_prefix_len: 0,
                     revision: next_revision,
                 }),
             );
@@ -1082,7 +1188,10 @@ impl LiveScannerBackend {
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
-                        cell_map.entry([cx + dx, cy + dy, cz + dz]).or_default().push(i);
+                        cell_map
+                            .entry([cx + dx, cy + dy, cz + dz])
+                            .or_default()
+                            .push(i);
                     }
                 }
             }
@@ -1217,14 +1326,16 @@ impl LiveScannerBackend {
         match pkt {
             SessionPacket::Ir1 { .. } | SessionPacket::Ir2 { .. } => unreachable!(),
             SessionPacket::Rgb(frame) => {
-                self.rgb_preview = Some(downsample_rgb_to_rgba(
-                    &frame.rgb8,
-                    frame.width,
-                    frame.height,
-                    PREVIEW_W,
-                    PREVIEW_H,
-                    frame.timestamp_us,
-                ));
+                if self.active_preview_camera() == PreviewCamera::Rgb {
+                    self.rgb_preview = Some(downsample_rgb_to_rgba(
+                        &frame.rgb8,
+                        frame.width,
+                        frame.height,
+                        PREVIEW_W,
+                        PREVIEW_H,
+                        frame.timestamp_us,
+                    ));
+                }
                 self.rgb_keyframe = Some(frame);
                 self.events.push(BackendEvent::CameraFrameUpdated);
             }
@@ -1239,9 +1350,8 @@ impl LiveScannerBackend {
                 // Lock world +Y to real-world gravity Up on first valid 1g accelerometer sample.
                 // Verified from live Raptor IMU telemetry: IMU axes match optical (+X, +Y, +Z),
                 // so the same right-handed 180° X-rotation (+x, -y, -z) maps raw IMU -> CAD world.
-                let imu_to_cad = |v: [f32; 3]| -> [f64; 3] {
-                    [v[0] as f64, -(v[1] as f64), -(v[2] as f64)]
-                };
+                let imu_to_cad =
+                    |v: [f32; 3]| -> [f64; 3] { [v[0] as f64, -(v[1] as f64), -(v[2] as f64)] };
                 let a = imu_to_cad(sample.accel_mps2);
                 let anorm = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
                 if (anorm - 9.81).abs() < 2.5 {
@@ -1306,9 +1416,9 @@ impl LiveScannerBackend {
     fn ae_settle_duration_us(&self) -> i64 {
         match self.state.device.scan_mode {
             ScanMode::NirStructuredLight => 140_000,
-            ScanMode::BlueLaser7Line
-            | ScanMode::BlueLaserCrossLines
-            | ScanMode::NirBinned => 90_000,
+            ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines | ScanMode::NirBinned => {
+                90_000
+            }
         }
     }
 
@@ -1323,22 +1433,35 @@ impl LiveScannerBackend {
         else {
             return;
         };
-        let settle_until = self
-            .ae_settle_until_us
-            .max(self.session.as_ref().map_or(0, |s| s.control_settle_until_us()));
+        let settle_until = self.ae_settle_until_us.max(
+            self.session
+                .as_ref()
+                .map_or(0, |s| s.control_settle_until_us()),
+        );
         if timestamp_us < settle_until {
             return;
         }
-        self.ir2_preview = Some(downsample_gray_to_rgba(
-            &gray8,
-            width,
-            height,
-            PREVIEW_W,
-            PREVIEW_H,
-            timestamp_us,
-            false,
-        ));
-        self.last_ir2_blobs = self.pipeline.detect_blobs(&gray8, width, height);
+        if self.active_preview_camera() == PreviewCamera::Ir2 {
+            self.ir2_preview = Some(downsample_gray_to_rgba(
+                &gray8,
+                width,
+                height,
+                PREVIEW_W,
+                PREVIEW_H,
+                timestamp_us,
+                false,
+            ));
+        }
+        let use_markers =
+            self.state.device.tracking_mode == TrackingMode::Marker || !self.marker_map.is_empty();
+        self.last_ir2_blobs = if use_markers {
+            self.pipeline
+                .detect_blobs(&gray8, width, height, self.calibration.as_ref())
+        } else {
+            Vec::new()
+        };
+        // Track update runs even when detection is gated off so IR2 identities coast and expire.
+        self.last_ir2_ids = self.ir2_tracks.update(&blob_uv(&self.last_ir2_blobs));
         self.last_ir2_gray = Some((width, height, gray8));
         if let SessionPacket::Ir1 {
             width,
@@ -1355,6 +1478,9 @@ impl LiveScannerBackend {
     }
 
     fn update_auto_exposure(&mut self, gray8: &[u8], width: u32, height: u32) {
+        let scanning = self.state.device.session_state == ScanSessionState::Scanning;
+        self.state.device.exposure_hint =
+            classify_exposure_hint(gray8, width, height, self.state.device.scan_mode, scanning);
         if !self.state.device.auto_exposure {
             return;
         }
@@ -1363,10 +1489,12 @@ impl LiveScannerBackend {
         };
         let input = AeInput {
             scan_mode: self.state.device.scan_mode,
-            scanning: self.state.device.session_state == ScanSessionState::Scanning,
+            scanning,
             exposure_us: self.state.device.exposure_us,
             gain: self.state.device.gain,
             exposure_range_us: self.state.device.capabilities.exposure_range_us,
+            ae_laser_range_us: self.state.device.capabilities.ae_laser_range_us,
+            ae_nir_max_us: self.state.device.capabilities.ae_nir_max_us,
             gain_range: self.state.device.capabilities.gain_range,
         };
         let Some(upd) = self
@@ -1375,20 +1503,19 @@ impl LiveScannerBackend {
         else {
             return;
         };
-        let mut hw_changed = false;
+        let mut exp_changed = false;
         if upd.exposure_us != self.state.device.exposure_us
             && sess.set_exposure_us(upd.exposure_us).is_ok()
         {
             self.state.device.exposure_us = upd.exposure_us;
-            hw_changed = true;
+            exp_changed = true;
         }
         if upd.gain != self.state.device.gain && sess.set_gain(upd.gain).is_ok() {
             self.state.device.gain = upd.gain;
-            hw_changed = true;
         }
-        if hw_changed {
-            // Hold previous clean preview and skip pose/fusion while the async USB control
-            // write, 4-buffer V4L2 ring, and sensor/strobe pipeline settle.
+        if exp_changed {
+            // Only pause preview/fusion on exposure writes (gain transitions cleanly without
+            // tearing and must not introduce mid-scan microfreezes).
             let settle_until = monotonic_us() + self.ae_settle_duration_us();
             self.ae_settle_until_us = self.ae_settle_until_us.max(settle_until);
             if self.state.device.session_state == ScanSessionState::Scanning {
@@ -1405,21 +1532,34 @@ impl LiveScannerBackend {
         timestamp_us: i64,
         is_laser_frame: bool,
     ) {
-        self.ir1_preview = Some(downsample_gray_to_rgba(
-            gray8,
-            width,
-            height,
-            PREVIEW_W,
-            PREVIEW_H,
-            timestamp_us,
-            is_laser_frame,
-        ));
+        if self.active_preview_camera() == PreviewCamera::Ir1 {
+            self.ir1_preview = Some(downsample_gray_to_rgba(
+                gray8,
+                width,
+                height,
+                PREVIEW_W,
+                PREVIEW_H,
+                timestamp_us,
+                is_laser_frame,
+            ));
+        }
         self.events.push(BackendEvent::CameraFrameUpdated);
         self.update_auto_exposure(gray8, width, height);
 
-        // Real laser frames contain markers and stripes together. Marker shape and
-        // stereo correspondence validate observations, not inter-frame brightness.
-        let blobs = self.pipeline.detect_blobs(gray8, width, height);
+        // Only detect/display markers when Marker tracking is active (or a Global Marker Map is
+        // loaded). Skipping NIR marker detection in markerless Geometry/Texture modes avoids
+        // distracting false blobs and saves ~3–5 ms/frame on CPU.
+        let use_markers =
+            self.state.device.tracking_mode == TrackingMode::Marker || !self.marker_map.is_empty();
+        let blobs = if use_markers {
+            self.pipeline
+                .detect_blobs(gray8, width, height, self.calibration.as_ref())
+        } else {
+            self.state.device.detected_markers = 0;
+            self.state.markers.clear();
+            Vec::new()
+        };
+        let left_ids = self.ir1_tracks.update(&blob_uv(&blobs));
         let front_offset_mm = self.state.device.capabilities.optical_to_front_mm as f64;
         let mut stereo_marker_zs: Vec<f64> = Vec::new();
         let mut frame_stereo_markers = None;
@@ -1429,19 +1569,32 @@ impl LiveScannerBackend {
             let previous_pose = if self.state.device.tracking_health == TrackingHealth::Lost {
                 self.current_marker_pose
             } else {
-                self.current_marker_pose.or_else(|| self.registration.pose())
+                self.current_marker_pose
+                    .or_else(|| self.registration.pose())
             };
             if !blobs.is_empty() {
                 let stereo_sized = if let Some(cal) = &self.calibration
                     && !self.last_ir2_blobs.is_empty()
                 {
-                    let s = self
-                        .pipeline
-                        .triangulate_markers_sized(&blobs, &self.last_ir2_blobs, cal);
-                    stereo_marker_zs.extend(
-                        s.iter()
-                            .map(|m| (cal.scanner_forward_distance_mm(m.position_mm) - front_offset_mm).max(0.0)),
+                    let s = self.pipeline.triangulate_markers_sized(
+                        &blobs,
+                        &left_ids,
+                        &self.last_ir2_blobs,
+                        &self.last_ir2_ids,
+                        &self.marker_pairing,
+                        cal,
                     );
+                    // 2D pairing memory for the next frame: survives brief blinks so a
+                    // reappearing marker re-pairs to its previous partner instead of swapping
+                    // with a neighbour.
+                    self.marker_pairing = s
+                        .iter()
+                        .map(|m| (left_ids[m.left], self.last_ir2_ids[m.right]))
+                        .collect();
+                    stereo_marker_zs.extend(s.iter().map(|m| {
+                        (cal.scanner_forward_distance_mm(m.marker.position_mm) - front_offset_mm)
+                            .max(0.0)
+                    }));
                     Some(s)
                 } else {
                     None
@@ -1451,36 +1604,44 @@ impl LiveScannerBackend {
                 // seeded yet; prefer true stereo 3D positions over monocular size guessing so
                 // preview markers never hallucinate into mid-air.
                 if self.marker_map.is_empty() {
-                    let r_rel = self.current_imu_rel_rot();
-                    let preview_rot = mat3_mul(&self.gravity_rot, &r_rel);
+                    let active_pose = self.registration.pose();
+                    let preview_rot = if active_pose.is_some() {
+                        self.world_rot()
+                    } else {
+                        let r_rel = self.current_imu_rel_rot();
+                        mat3_mul(&self.gravity_rot, &r_rel)
+                    };
                     let raw_detected = if let Some(ref sized) = stereo_sized {
                         let origin = self.world_origin_mm.unwrap_or([66.8, 0.0, 275.0]);
                         // Fit a trimmed coplanar plane normal whenever 4+ stereo markers share a
                         // plane (e.g. table/board); non-coplanar 3D markers face the view ray.
-                        let pts_opt: Vec<[f64; 3]> = sized.iter().map(|m| m.position_mm).collect();
+                        let pts_opt: Vec<[f64; 3]> =
+                            sized.iter().map(|m| m.marker.position_mm).collect();
                         sized
                             .iter()
                             .map(|m| {
-                                let p = m.position_mm;
-                                let v_len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
-                                    .sqrt()
-                                    .max(1e-6);
+                                let p = m.marker.position_mm;
+                                let v_len =
+                                    (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-6);
                                 let vd = [-p[0] / v_len, -p[1] / v_len, -p[2] / v_len];
                                 let no = scan_slam::multiscan::estimate_coplanar_marker_normal(
-                                    p,
-                                    vd,
-                                    &pts_opt,
-                                    180.0,
+                                    p, vd, &pts_opt, 180.0,
                                 )
                                 .unwrap_or(vd);
-                                let gn = mat3_mul_vec(&preview_rot, [no[0], -no[1], -no[2]]);
+                                let (reg_p, reg_n) = if let Some(pose) = active_pose {
+                                    (pose.transform_point(p), pose.transform_normal(no))
+                                } else {
+                                    (p, no)
+                                };
+                                let gn =
+                                    mat3_mul_vec(&preview_rot, [reg_n[0], -reg_n[1], -reg_n[2]]);
                                 let n_len = (gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2])
                                     .sqrt()
                                     .max(1e-6);
                                 let local = [
-                                    p[0] - origin[0],
-                                    -(p[1] - origin[1]),
-                                    -(p[2] - origin[2]),
+                                    reg_p[0] - origin[0],
+                                    -(reg_p[1] - origin[1]),
+                                    -(reg_p[2] - origin[2]),
                                 ];
                                 let world = mat3_mul_vec(&preview_rot, local);
                                 let dist_mm = self
@@ -1490,7 +1651,11 @@ impl LiveScannerBackend {
                                     - front_offset_mm;
                                 DetectedMarker {
                                     image_uv: [0.5, 0.5],
-                                    position_mm: [world[0] as f32, world[1] as f32, world[2] as f32],
+                                    position_mm: [
+                                        world[0] as f32,
+                                        world[1] as f32,
+                                        world[2] as f32,
+                                    ],
                                     normal: [
                                         (gn[0] / n_len) as f32,
                                         (gn[1] / n_len) as f32,
@@ -1498,7 +1663,7 @@ impl LiveScannerBackend {
                                     ],
                                     curvature: [0.0; 3],
                                     distance_mm: dist_mm.max(0.0) as f32,
-                                    diameter_mm: m.diameter_mm as f32,
+                                    diameter_mm: m.marker.diameter_mm as f32,
                                     visible: true,
                                 }
                             })
@@ -1536,19 +1701,34 @@ impl LiveScannerBackend {
                     && self.state.device.tracking_mode == TrackingMode::Marker
                     && let Some(ref sized) = stereo_sized
                 {
-                    let markers_3d: Vec<[f64; 3]> = sized.iter().map(|m| m.position_mm).collect();
-                    let diameters_mm: Vec<f64> = sized.iter().map(|m| m.diameter_mm).collect();
+                    let markers_3d: Vec<[f64; 3]> =
+                        sized.iter().map(|m| m.marker.position_mm).collect();
+                    let diameters_mm: Vec<f64> =
+                        sized.iter().map(|m| m.marker.diameter_mm).collect();
                     let tol = self.pipeline.profile.markers.map_tol_mm;
                     let gravity_prior = self.reloc_gravity_prior();
                     let was_empty = self.marker_map.is_empty();
                     let relocalizing = !was_empty && previous_pose.is_none();
                     let min_reloc_markers = if self.marker_map.len() >= 4 { 4 } else { 3 };
                     let accepted = if relocalizing {
-                        if let Some(cand) = self.pending_reloc_pose {
-                            // Final confirmation frame runs an independent global search so a
-                            // bad Frame-1 lock cannot be rubber-stamped by local verification.
-                            let step = if self.pending_reloc_hits >= 2 {
-                                self.marker_map.localize_with_prior(
+                        // Hit counting, global-search throttle, and the hand-repositioning
+                        // continuity limits live in `scan_slam::RelocTracker`; the marker-map
+                        // solves are injected as closures with gravity filtering inside.
+                        let map = &self.marker_map;
+                        self.reloc.step(
+                            timestamp_us,
+                            |cand| {
+                                map.verify_relocalize_with_diameters(
+                                    &markers_3d,
+                                    Some(&diameters_mm),
+                                    cand,
+                                    tol,
+                                    min_reloc_markers,
+                                )
+                                .filter(|m| pose_matches_gravity_with(gravity_prior, &m.pose))
+                            },
+                            || {
+                                map.localize_with_prior(
                                     &markers_3d,
                                     Some(&diameters_mm),
                                     None,
@@ -1557,78 +1737,9 @@ impl LiveScannerBackend {
                                     tol,
                                     min_reloc_markers,
                                 )
-                            } else {
-                                self.marker_map.verify_relocalize_with_diameters(
-                                    &markers_3d,
-                                    Some(&diameters_mm),
-                                    cand,
-                                    tol,
-                                    min_reloc_markers,
-                                )
-                            };
-                            if let Some(m) = step.filter(|m| self.pose_matches_gravity(&m.pose)) {
-                                let dt_mm = {
-                                    let d = [
-                                        m.pose.t[0] - cand.t[0],
-                                        m.pose.t[1] - cand.t[1],
-                                        m.pose.t[2] - cand.t[2],
-                                    ];
-                                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-                                };
-                                let trace_rel = (0..3)
-                                    .map(|r| {
-                                        m.pose.r[r][0] * cand.r[r][0]
-                                            + m.pose.r[r][1] * cand.r[r][1]
-                                            + m.pose.r[r][2] * cand.r[r][2]
-                                    })
-                                    .sum::<f64>();
-                                let cos_ang = ((trace_rel - 1.0) * 0.5).clamp(-1.0, 1.0);
-                                // Allow natural hand repositioning speed (~30 mm / 15° per 20 ms frame)
-                                // while still rejecting wrong-marker teleports across the object.
-                                if dt_mm <= 30.0 && cos_ang >= 15.0_f64.to_radians().cos() {
-                                    self.pending_reloc_pose = Some(m.pose);
-                                    self.pending_reloc_hits += 1;
-                                    if self.pending_reloc_hits >= 3 {
-                                        self.pending_reloc_pose = None;
-                                        self.pending_reloc_hits = 0;
-                                        Some(m)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    self.pending_reloc_pose = None;
-                                    self.pending_reloc_hits = 0;
-                                    None
-                                }
-                            } else {
-                                self.pending_reloc_pose = None;
-                                self.pending_reloc_hits = 0;
-                                None
-                            }
-                        } else {
-                            // Throttle global 360° relocalization to ~16 Hz so lost tracking
-                            // recovers rapidly while keeping 50 fps preview drop-free.
-                            if timestamp_us.saturating_sub(self.last_global_reloc_us) >= 60_000 {
-                                self.last_global_reloc_us = timestamp_us;
-                                if let Some(m) = self
-                                    .marker_map
-                                    .localize_with_prior(
-                                        &markers_3d,
-                                        Some(&diameters_mm),
-                                        None,
-                                        gravity_prior,
-                                        tol,
-                                        tol,
-                                        min_reloc_markers,
-                                    )
-                                    .filter(|m| self.pose_matches_gravity(&m.pose))
-                                {
-                                    self.pending_reloc_pose = Some(m.pose);
-                                    self.pending_reloc_hits = 1;
-                                }
-                            }
-                            None
-                        }
+                                .filter(|m| pose_matches_gravity_with(gravity_prior, &m.pose))
+                            },
+                        )
                     } else {
                         self.marker_map.track_local_with_prior(
                             &markers_3d,
@@ -1677,8 +1788,10 @@ impl LiveScannerBackend {
                     && self.state.device.tracking_mode == TrackingMode::Marker
                     && let Some(ref sized) = stereo_sized
                 {
-                    let markers_3d: Vec<[f64; 3]> = sized.iter().map(|m| m.position_mm).collect();
-                    let diameters_mm: Vec<f64> = sized.iter().map(|m| m.diameter_mm).collect();
+                    let markers_3d: Vec<[f64; 3]> =
+                        sized.iter().map(|m| m.marker.position_mm).collect();
+                    let diameters_mm: Vec<f64> =
+                        sized.iter().map(|m| m.marker.diameter_mm).collect();
                     let tol = self.pipeline.profile.markers.map_tol_mm;
                     let armed_prev_pose = self.current_marker_pose.filter(|_| {
                         self.last_marker_timestamp
@@ -1690,11 +1803,12 @@ impl LiveScannerBackend {
                         3
                     };
                     let armed_gravity = self.reloc_gravity_prior();
+                    // Shares the relocalization global-search throttle (armed-preview cadence).
                     let run_search = armed_prev_pose.is_some()
-                        || timestamp_us.saturating_sub(self.last_global_reloc_us) >= 100_000;
+                        || self.reloc.global_search_due(timestamp_us, 100_000);
                     if run_search {
                         if armed_prev_pose.is_none() {
-                            self.last_global_reloc_us = timestamp_us;
+                            self.reloc.note_global_search(timestamp_us);
                         }
                         if let Some(m) = self
                             .marker_map
@@ -1751,40 +1865,40 @@ impl LiveScannerBackend {
         // Mask ONLY stereo-validated 3D markers from laser triangulation so unvalidated 2D
         // blobs (laser-stripe bends, specular glints on black objects, reflections) never
         // punch holes in scanned geometry, and every masked footprint matches `current_marker_holes`.
-        let (mask_ir1, mask_ir2): (Vec<DetectedBlob>, Vec<DetectedBlob>) =
-            if let Some(ref sized) = frame_stereo_markers {
-                let mut proj1 = Vec::with_capacity(sized.len());
-                let mut proj2 = Vec::with_capacity(sized.len());
-                let unmap_u = |u: f64, w: u32| -> f64 {
-                    if cal.frame_mapping.flip_x {
-                        (w.saturating_sub(1) as f64) - u
-                    } else {
-                        u
-                    }
-                };
-                for m in sized {
-                    if let Some((u1, v1)) = scan_cal::geometry::project_point(
-                        m.position_mm,
-                        &cal.ir1_intrinsics,
-                        &cal.ir1_distortion,
-                    ) {
-                        proj1.push((unmap_u(u1, cal.ir1_intrinsics.width), v1));
-                    }
-                    let p2 = cal.ir1_to_ir2.transform_point(m.position_mm);
-                    if let Some((u2, v2)) = scan_cal::geometry::project_point(
-                        p2,
-                        &cal.ir2_intrinsics,
-                        &cal.ir2_distortion,
-                    ) {
-                        proj2.push((unmap_u(u2, cal.ir2_intrinsics.width), v2));
-                    }
-                }
-                let (p_ir1, p_ir2) = if cal.frame_mapping.swap_cameras {
-                    (&proj2, &proj1)
+        let (mask_ir1, mask_ir2): (Vec<DetectedBlob>, Vec<DetectedBlob>) = if let Some(ref sized) =
+            frame_stereo_markers
+        {
+            let mut proj1 = Vec::with_capacity(sized.len());
+            let mut proj2 = Vec::with_capacity(sized.len());
+            let unmap_u = |u: f64, w: u32| -> f64 {
+                if cal.frame_mapping.flip_x {
+                    (w.saturating_sub(1) as f64) - u
                 } else {
-                    (&proj1, &proj2)
-                };
-                let filter_matched = |src: &[DetectedBlob], projs: &[(f64, f64)]| -> Vec<DetectedBlob> {
+                    u
+                }
+            };
+            for m in sized {
+                if let Some((u1, v1)) = scan_cal::geometry::project_point(
+                    m.marker.position_mm,
+                    &cal.ir1_intrinsics,
+                    &cal.ir1_distortion,
+                ) {
+                    proj1.push((unmap_u(u1, cal.ir1_intrinsics.width), v1));
+                }
+                let p2 = cal.ir1_to_ir2.transform_point(m.marker.position_mm);
+                if let Some((u2, v2)) =
+                    scan_cal::geometry::project_point(p2, &cal.ir2_intrinsics, &cal.ir2_distortion)
+                {
+                    proj2.push((unmap_u(u2, cal.ir2_intrinsics.width), v2));
+                }
+            }
+            let (p_ir1, p_ir2) = if cal.frame_mapping.swap_cameras {
+                (&proj2, &proj1)
+            } else {
+                (&proj1, &proj2)
+            };
+            let filter_matched =
+                |src: &[DetectedBlob], projs: &[(f64, f64)]| -> Vec<DetectedBlob> {
                     src.iter()
                         .copied()
                         .filter(|b| {
@@ -1796,67 +1910,54 @@ impl LiveScannerBackend {
                         })
                         .collect()
                 };
-                (
-                    filter_matched(&blobs, p_ir1),
-                    filter_matched(&self.last_ir2_blobs, p_ir2),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            (
+                filter_matched(&blobs, p_ir1),
+                filter_matched(&self.last_ir2_blobs, p_ir2),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let depth_start = Instant::now();
-        let (all_pts_mm, labeled_laser_pts): (Vec<[f64; 3]>, Vec<TriangulatedLaserPoint>) =
-            if let Some((w2, h2, ref g2)) = self.last_ir2_gray {
-                if w2 != width || h2 != height {
-                    return;
-                }
-                if is_laser_mode {
-                    match self.pipeline.reconstruct_laser_points_masked(
-                        gray8,
-                        g2,
-                        width,
-                        height,
-                        &mask_ir1,
-                        &mask_ir2,
-                        cal,
-                        25.0,
-                        700.0,
-                    ) {
-                        Ok(labeled) => {
-                            let pts = labeled.iter().map(|p| p.point_mm).collect();
-                            (pts, labeled)
-                        }
-                        Err(e) => {
-                            self.state.device.tracking_health = TrackingHealth::Lost;
-                            self.state.laser_lines.clear();
-                            self.report_error(e);
-                            return;
-                        }
+        let (all_pts_mm, all_nir_normals, labeled_laser_pts): (
+            Vec<[f64; 3]>,
+            Vec<[f64; 3]>,
+            Vec<TriangulatedLaserPoint>,
+        ) = if let Some((w2, h2, ref g2)) = self.last_ir2_gray {
+            if w2 != width || h2 != height {
+                return;
+            }
+            if is_laser_mode {
+                match self.pipeline.reconstruct_laser_points_masked(
+                    gray8, g2, width, height, &mask_ir1, &mask_ir2, cal, 25.0, 700.0,
+                ) {
+                    Ok(labeled) => {
+                        let pts = labeled.iter().map(|p| p.point_mm).collect();
+                        (pts, Vec::new(), labeled)
                     }
-                } else {
-                    match self.pipeline.reconstruct_depth_masked(
-                        self.state.device.scan_mode,
-                        gray8,
-                        g2,
-                        width,
-                        height,
-                        &mask_ir1,
-                        &mask_ir2,
-                        cal,
-                        25.0,
-                        700.0,
-                    ) {
-                        Ok(points) => (points, Vec::new()),
-                        Err(e) => {
-                            self.state.device.tracking_health = TrackingHealth::Lost;
-                            self.state.laser_lines.clear();
-                            self.report_error(e);
-                            return;
-                        }
+                    Err(e) => {
+                        self.state.device.tracking_health = TrackingHealth::Lost;
+                        self.state.laser_lines.clear();
+                        self.report_error(e);
+                        return;
                     }
                 }
             } else {
-                (Vec::new(), Vec::new())
-            };
+                match self
+                    .pipeline
+                    .reconstruct_nir_with_normals(gray8, g2, width, height, cal)
+                {
+                    Ok(frame) => (frame.points, frame.normals, Vec::new()),
+                    Err(e) => {
+                        self.state.device.tracking_health = TrackingHealth::Lost;
+                        self.state.laser_lines.clear();
+                        self.report_error(e);
+                        return;
+                    }
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         self.performance.record(Stage::Depth, depth_start.elapsed());
         let mut z_samples: Vec<f64> = all_pts_mm
@@ -1890,8 +1991,12 @@ impl LiveScannerBackend {
             // Detect near-field stereo blind zone (< ~60 mm) when the scanner moves too close
             // to the surface and stereo overlap drops while bright near reflections fill IR1.
             let sample_count = (gray8.len() / 256).max(1) as u64;
-            let mean_luma =
-                gray8.iter().step_by(256).map(|&b| u64::from(b)).sum::<u64>() / sample_count;
+            let mean_luma = gray8
+                .iter()
+                .step_by(256)
+                .map(|&b| u64::from(b))
+                .sum::<u64>()
+                / sample_count;
             let prev = self.state.device.working_distance_mm;
             if prev.is_some_and(|p| p < opt_range[0] + 15.0)
                 && mean_luma >= 45
@@ -1907,18 +2012,36 @@ impl LiveScannerBackend {
             }
         }
 
-        // Filter laser points to the calibrated working volume before registration & TSDF fusion
-        let (pts_mm, filtered_laser_pts): (Vec<[f64; 3]>, Vec<TriangulatedLaserPoint>) =
-            if is_laser_mode {
-                let filtered: Vec<TriangulatedLaserPoint> = labeled_laser_pts
-                    .into_iter()
-                    .filter(|p| (120.0..=500.0).contains(&p.point_mm[2]))
-                    .collect();
-                let pts = filtered.iter().map(|p| p.point_mm).collect();
-                (pts, filtered)
+        // Filter points to the calibrated working volume before registration & TSDF fusion
+        // (prevents background desk, cables, and distant clutter from polluting NIR ICP/TSDF).
+        let (pts_mm, precomputed_normals, filtered_laser_pts) = if is_laser_mode {
+            let filtered: Vec<TriangulatedLaserPoint> = labeled_laser_pts
+                .into_iter()
+                .filter(|p| (120.0..=500.0).contains(&p.point_mm[2]))
+                .collect();
+            let pts: Vec<[f64; 3]> = filtered.iter().map(|p| p.point_mm).collect();
+            (pts, None, filtered)
+        } else {
+            let z_lo = (f64::from(opt_range[0]) - 20.0).max(120.0);
+            let z_hi = (f64::from(opt_range[1]) + 60.0).min(500.0);
+            if all_nir_normals.len() == all_pts_mm.len() {
+                let mut f_pts = Vec::with_capacity(all_pts_mm.len());
+                let mut f_nrms = Vec::with_capacity(all_nir_normals.len());
+                for (p, n) in all_pts_mm.into_iter().zip(all_nir_normals) {
+                    if (z_lo..=z_hi).contains(&p[2]) {
+                        f_pts.push(p);
+                        f_nrms.push(n);
+                    }
+                }
+                (f_pts, Some(f_nrms), Vec::new())
             } else {
-                (all_pts_mm, Vec::new())
-            };
+                let f_pts: Vec<[f64; 3]> = all_pts_mm
+                    .into_iter()
+                    .filter(|p| (z_lo..=z_hi).contains(&p[2]))
+                    .collect();
+                (f_pts, None, Vec::new())
+            }
+        };
 
         let look_dist_mm = self
             .state
@@ -1953,7 +2076,9 @@ impl LiveScannerBackend {
             || timestamp_us < self.capture_after_us
         {
             if self.is_armed_preview {
-                let armed_pose = self.current_marker_pose.or_else(|| self.registration.pose());
+                let armed_pose = self
+                    .current_marker_pose
+                    .or_else(|| self.registration.pose());
                 let origin = self.world_origin_mm.unwrap_or([66.8, 0.0, 275.0]);
                 let cal_clone = self.calibration.clone();
                 let world_rot = if armed_pose.is_some() {
@@ -1988,9 +2113,45 @@ impl LiveScannerBackend {
         let registration_start = Instant::now();
         let compute_normals =
             !is_laser_mode || self.state.device.tracking_mode != TrackingMode::Marker;
-        let registered = self.registration.register_with_normals(
+        let r_rel_now = self.current_imu_rel_rot();
+        let ir1_intr = self.calibration.as_ref().map(|c| c.ir1_intrinsics);
+        let texture_pose = if marker_pose.is_none()
+            && self.state.device.tracking_mode == TrackingMode::Texture
+            && let Some(intr) = ir1_intr
+        {
+            self.texture_tracker
+                .estimate_pose(gray8, width, height, &pts_mm, &intr)
+        } else {
+            None
+        };
+        let imu_prior_pose = if texture_pose.is_some() {
+            texture_pose
+        } else if marker_pose.is_none()
+            && let (Some(prev_pose), Some(r_prev)) =
+                (self.registration.last_pose(), self.last_reg_imu_rot)
+        {
+            // Relative CAD rotation `d_cad = r_prev^T * r_curr`, conjugated by diag(1, -1, -1)
+            // into optical camera coordinates so ICP starts pre-aligned to scanner rotation.
+            let d_cad = mat3_transpose_mul(&r_prev, &r_rel_now);
+            let s = [1.0, -1.0, -1.0];
+            let mut d_opt = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    d_opt[i][j] = s[i] * s[j] * d_cad[i][j];
+                }
+            }
+            Some(Pose3 {
+                r: mat3_mul(&prev_pose.r, &d_opt),
+                t: prev_pose.t,
+            })
+        } else {
+            None
+        };
+        let registered = self.registration.register_with_prior_and_normals(
             &pts_mm,
+            precomputed_normals.as_deref(),
             marker_pose,
+            imu_prior_pose,
             self.state.device.tracking_mode == TrackingMode::Marker,
             compute_normals,
         );
@@ -2001,6 +2162,7 @@ impl LiveScannerBackend {
             let acquiring_markers = self.state.device.tracking_mode == TrackingMode::Marker
                 && self.marker_map.is_empty();
             let lost_threshold = if acquiring_markers { 10 } else { 8 };
+            let prev_health = self.state.device.tracking_health;
             self.state.device.tracking_health = if self.consecutive_reg_failures >= lost_threshold {
                 self.current_marker_pose = None;
                 self.registration.clear_pose();
@@ -2009,6 +2171,11 @@ impl LiveScannerBackend {
                 self.sync_persistent_markers_to_state();
                 self.state.laser_lines.clear();
                 self.laser_profile.clear();
+                if prev_health != TrackingHealth::Lost
+                    && let Some(ref sess) = self.session
+                {
+                    let _ = sess.set_led_level(6); // FlashingRed: tracking lost
+                }
                 TrackingHealth::Lost
             } else {
                 TrackingHealth::Degraded
@@ -2016,12 +2183,30 @@ impl LiveScannerBackend {
             return;
         };
         self.consecutive_reg_failures = 0;
-        self.pending_reloc_pose = None;
-        self.pending_reloc_hits = 0;
-        self.last_global_reloc_us = i64::MIN / 2;
+        self.reloc.reset();
+        let was_lost = self.state.device.tracking_health == TrackingHealth::Lost;
+        if self.state.device.tracking_health != TrackingHealth::Locked
+            && let Some(ref sess) = self.session
+        {
+            let led = if is_laser_mode { 1 } else { 2 }; // StaticBlue / StaticLightBlue
+            let _ = sess.set_led_level(led);
+        }
         self.state.device.tracking_health = TrackingHealth::Locked;
-        let r_rel = self.current_imu_rel_rot();
+        let r_rel = r_rel_now;
+        self.last_reg_imu_rot = Some(r_rel);
         self.scan_start_rot.get_or_insert(r_rel);
+        if self.state.device.tracking_mode == TrackingMode::Texture
+            && let Some(ref cal) = self.calibration
+        {
+            self.texture_tracker.update_reference(
+                gray8,
+                width,
+                height,
+                &pts_mm,
+                &cal.ir1_intrinsics,
+                registered.pose,
+            );
+        }
         let world_rot = self.world_rot();
         let origin = self.world_origin_mm.unwrap_or([0.0; 3]);
         if let Some(ref cal) = self.calibration {
@@ -2035,6 +2220,11 @@ impl LiveScannerBackend {
                 origin,
             );
         }
+        // Skip TSDF fusion on the very first frame after relocalization (matches CrealityScan's
+        // reloc-frame skip rule) so transient reloc jitter never bakes ghost double-shells.
+        if was_lost {
+            return;
+        }
         let cam_world = {
             let c = registered.pose.transform_point([0.0, 0.0, 0.0]);
             mat3_mul_vec(
@@ -2044,7 +2234,7 @@ impl LiveScannerBackend {
         };
         if let Some(sized) = frame_stereo_markers {
             for m in sized {
-                let p_reg = registered.pose.transform_point(m.position_mm);
+                let p_reg = registered.pose.transform_point(m.marker.position_mm);
                 let center_mm = mat3_mul_vec(
                     &world_rot,
                     [
@@ -2066,14 +2256,23 @@ impl LiveScannerBackend {
                 }) {
                     for k in 0..3 {
                         existing.center_mm[k] = existing.center_mm[k] * 0.8 + center_mm[k] * 0.2;
+                        existing.normal[k] = existing.normal[k] * 0.8 + normal[k] * 0.2;
+                    }
+                    let nlen = (existing.normal[0] * existing.normal[0]
+                        + existing.normal[1] * existing.normal[1]
+                        + existing.normal[2] * existing.normal[2])
+                        .sqrt()
+                        .max(1e-6);
+                    for n in &mut existing.normal {
+                        *n /= nlen;
                     }
                     existing.inner_diameter_mm =
-                        existing.inner_diameter_mm * 0.8 + m.diameter_mm * 0.2;
+                        existing.inner_diameter_mm * 0.8 + m.marker.diameter_mm * 0.2;
                 } else if self.observed_marker_holes.len() < 512 {
                     self.observed_marker_holes.push(MarkerHole {
                         center_mm,
                         normal,
-                        inner_diameter_mm: m.diameter_mm,
+                        inner_diameter_mm: m.marker.diameter_mm,
                     });
                 }
             }
@@ -2311,23 +2510,15 @@ fn build_laser_line_segments(
             }
         }
     } else {
-        // NIR structured light mode: draw a translucent cyan aiming reticle at look_dist_mm.
+        // NIR structured light mode: draw translucent cyan brackets matching the actual rectified
+        // stereo overlap FOV at `look_dist_mm` so markers inside stereo range stay inside the frame.
         const NIR_COLOR: [f32; 4] = [0.20, 0.82, 0.96, 0.55];
-        let fx = cal.ir1_intrinsics.fx.max(100.0);
-        let fy = cal.ir1_intrinsics.fy.max(100.0);
-        let w = cal.ir1_intrinsics.width.max(100) as f64;
-        let h = cal.ir1_intrinsics.height.max(100) as f64;
-        let cx = cal.ir1_intrinsics.cx;
-        let cy = cal.ir1_intrinsics.cy;
-        let x_l = (0.25 * w - cx) / fx * look_dist_mm;
-        let x_r = (0.75 * w - cx) / fx * look_dist_mm;
-        let y_t = (0.25 * h - cy) / fy * look_dist_mm;
-        let y_b = (0.75 * h - cy) / fy * look_dist_mm;
+        let (x_l, x_r, y_t, y_b) = nir_stereo_overlap_bounds(cal, look_dist_mm);
         let x_c = 0.5 * (x_l + x_r);
         let y_c = 0.5 * (y_t + y_b);
-        let arm_x = (x_r - x_l) * 0.18;
-        let arm_y = (y_b - y_t) * 0.18;
-        let cross = (x_r - x_l).min(y_b - y_t) * 0.08;
+        let arm_x = (x_r - x_l) * 0.14;
+        let arm_y = (y_b - y_t) * 0.14;
+        let cross = (x_r - x_l).min(y_b - y_t) * 0.05;
 
         let pairs = [
             // Top-left corner
@@ -2343,8 +2534,14 @@ fn build_laser_line_segments(
             ([x_r, y_b, look_dist_mm], [x_r - arm_x, y_b, look_dist_mm]),
             ([x_r, y_b, look_dist_mm], [x_r, y_b - arm_y, look_dist_mm]),
             // Center crosshair
-            ([x_c - cross, y_c, look_dist_mm], [x_c + cross, y_c, look_dist_mm]),
-            ([x_c, y_c - cross, look_dist_mm], [x_c, y_c + cross, look_dist_mm]),
+            (
+                [x_c - cross, y_c, look_dist_mm],
+                [x_c + cross, y_c, look_dist_mm],
+            ),
+            (
+                [x_c, y_c - cross, look_dist_mm],
+                [x_c, y_c + cross, look_dist_mm],
+            ),
         ];
         for (a, b) in pairs {
             segments.push(LaserLineSegment {
@@ -2358,9 +2555,45 @@ fn build_laser_line_segments(
     segments
 }
 
+/// Compute the rectified NIR stereo-overlap bounds `(x_left, x_right, y_top, y_bottom)` in mm
+/// in the IR1 optical frame at depth `z_mm`.
+fn nir_stereo_overlap_bounds(cal: &ScannerCalibration, z_mm: f64) -> (f64, f64, f64, f64) {
+    let fx1 = cal.ir1_intrinsics.fx.max(100.0);
+    let fy1 = cal.ir1_intrinsics.fy.max(100.0);
+    let w1 = cal.ir1_intrinsics.width.max(100) as f64;
+    let h1 = cal.ir1_intrinsics.height.max(100) as f64;
+    let cx1 = cal.ir1_intrinsics.cx;
+    let cy1 = cal.ir1_intrinsics.cy;
+
+    let x1_l = -cx1 / fx1 * z_mm;
+    let x1_r = (w1 - cx1) / fx1 * z_mm;
+    let y_t = -cy1 / fy1 * z_mm;
+    let y_b = (h1 - cy1) / fy1 * z_mm;
+
+    let baseline = -cal.ir1_to_ir2.translation[0];
+    if baseline > 1.0 && cal.ir2_intrinsics.fx > 100.0 && cal.ir2_intrinsics.width >= 100 {
+        let fx2 = cal.ir2_intrinsics.fx;
+        let w2 = cal.ir2_intrinsics.width as f64;
+        let cx2 = cal.ir2_intrinsics.cx;
+        let x2_l = -cx2 / fx2 * z_mm + baseline;
+        let x2_r = (w2 - cx2) / fx2 * z_mm + baseline;
+        let x_l = x1_l.max(x2_l);
+        let x_r = x1_r.min(x2_r);
+        if x_r > x_l + 10.0 {
+            return (x_l, x_r, y_t, y_b);
+        }
+    }
+    (x1_l, x1_r, y_t, y_b)
+}
+
 /// Convert 2D retro-reflective blobs from `detect_retro_markers` into 2D+3D `DetectedMarker`s
 /// with per-marker optical depth (mm) for Red (<150 mm) / Green (150–400 mm) / Blue (>400 mm) overlays.
 #[allow(clippy::too_many_arguments)]
+/// Blob centroids as (u, v) pairs for [`BlobTrackSet::update`].
+fn blob_uv(blobs: &[DetectedBlob]) -> Vec<(f64, f64)> {
+    blobs.iter().map(|b| (b.u, b.v)).collect()
+}
+
 fn blobs_to_detected_markers(
     blobs: &[DetectedBlob],
     width: u32,
@@ -2514,8 +2747,9 @@ fn downsample_gray_to_rgba(
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    // Area box-average downsample eliminates Moiré checkerboard aliasing of high-frequency
-    // NIR speckle patterns; in blue-laser mode, blend with block peak so thin 2 px stripes stay crisp.
+    // Area box-average downsample eliminates coarse aliasing of high-frequency NIR speckles;
+    // in blue-laser mode, blend with block peak so thin 2 px stripes stay crisp.
+    let mut luma = vec![0u8; dw * dh];
     for y in 0..dh {
         let sy0 = (y * sh) / dh;
         let sy1 = (((y + 1) * sh) / dh).max(sy0 + 1).min(sh);
@@ -2536,23 +2770,50 @@ fn downsample_gray_to_rgba(
                 count += row.len() as u32;
             }
             let avg = (sum / count.max(1)) as u8;
-            let v = if blue_tint {
+            luma[y * dw + x] = if blue_tint {
                 ((u16::from(avg) + u16::from(peak)) / 2) as u8
             } else {
                 avg
             };
-            let idx = (y * dw + x) * 4;
-            if blue_tint {
-                rgba8[idx] = v / 3;
-                rgba8[idx + 1] = v / 2;
-                rgba8[idx + 2] = v;
-            } else {
-                rgba8[idx] = v;
-                rgba8[idx + 1] = v;
-                rgba8[idx + 2] = v;
-            }
-            rgba8[idx + 3] = 255;
         }
+    }
+    // In NIR mode, suppress DOE speckle-grid Moiré checkerboard beats (box-filter sidelobes +
+    // PiP bilinear scaling) with a fast separable [1, 2, 1] / 4 low-pass on the preview only.
+    if !blue_tint && dw >= 3 && dh >= 3 {
+        let mut tmp = luma.clone();
+        for y in 0..dh {
+            let row = y * dw;
+            for x in 1..dw - 1 {
+                tmp[row + x] = ((u16::from(luma[row + x - 1])
+                    + 2 * u16::from(luma[row + x])
+                    + u16::from(luma[row + x + 1])
+                    + 2)
+                    / 4) as u8;
+            }
+        }
+        for y in 1..dh - 1 {
+            let row = y * dw;
+            for x in 0..dw {
+                luma[row + x] = ((u16::from(tmp[row - dw + x])
+                    + 2 * u16::from(tmp[row + x])
+                    + u16::from(tmp[row + dw + x])
+                    + 2)
+                    / 4) as u8;
+            }
+        }
+    }
+    for (i, &v) in luma.iter().enumerate() {
+        let idx = i * 4;
+        if blue_tint {
+            rgba8[idx] = v / 3;
+            rgba8[idx + 1] = v / 2;
+            rgba8[idx + 2] = v;
+        } else {
+            rgba8[idx] = v;
+            rgba8[idx + 1] = v;
+            rgba8[idx + 2] = v;
+        }
+        rgba8[idx + 3] = 255;
     }
     CameraPreviewFrame {
         width: dst_w,
@@ -2725,6 +2986,16 @@ impl ScannerBackend for LiveScannerBackend {
                         ));
                     }
                     self.state.device.scan_mode = mode;
+                    self.state
+                        .device
+                        .capabilities
+                        .apply_mode_distance_bounds(mode);
+                    if matches!(
+                        mode,
+                        ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
+                    ) {
+                        self.state.device.color_mapping = false;
+                    }
                     push_log(
                         &mut self.state,
                         &mut self.events,
@@ -2737,6 +3008,16 @@ impl ScannerBackend for LiveScannerBackend {
                         return Err("Stop scanning before changing tracking".into());
                     }
                     self.state.device.tracking_mode = mode;
+                }
+                CaptureCmd::SetColorMapping(en) => {
+                    if self.session.is_some() {
+                        return Err("Stop scanning before changing color mapping".into());
+                    }
+                    let is_blue_laser = matches!(
+                        self.state.device.scan_mode,
+                        ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
+                    );
+                    self.state.device.color_mapping = en && !is_blue_laser;
                 }
                 CaptureCmd::SetLaserEnabled(en) => {
                     if let Some(sess) = &self.session {
@@ -2789,10 +3070,8 @@ impl ScannerBackend for LiveScannerBackend {
                     self.state.device.gain = clamped;
                 }
                 CaptureCmd::SetFusionRamMb(mb) => {
-                    let clamped = mb.clamp(
-                        scan_api::FUSION_RAM_MIN_MB,
-                        scan_api::FUSION_RAM_MAX_MB,
-                    );
+                    let clamped =
+                        mb.clamp(scan_api::FUSION_RAM_MIN_MB, scan_api::FUSION_RAM_MAX_MB);
                     self.state.device.fusion_ram_mb = clamped;
                     self.pipeline.profile.tsdf.max_voxels =
                         scan_api::max_voxels_for_ram_mb(clamped);
@@ -2805,8 +3084,7 @@ impl ScannerBackend for LiveScannerBackend {
                             let (min_weight, min_obs_frames, _) =
                                 self.pipeline.profile.tsdf.surface_filter();
                             if self.state.device.session_state == ScanSessionState::Scanning {
-                                self.fusion
-                                    .rebuild_live_surface(min_weight, min_obs_frames);
+                                self.fusion.rebuild_live_surface(min_weight, min_obs_frames);
                             } else {
                                 self.publish_surface();
                             }
@@ -2949,13 +3227,13 @@ impl ScannerBackend for LiveScannerBackend {
                     self.marker_map_preloaded = true;
                     self.visible_marker_indices.clear();
                     self.current_marker_pose = None;
-                    self.pending_reloc_pose = None;
-                    self.pending_reloc_hits = 0;
+                    self.reloc.abort();
                     self.registration.clear_pose();
                     if self.world_origin_mm.is_none() {
                         self.world_origin_mm = Some([66.8, 0.0, 275.0]);
                     }
                     self.sync_persistent_markers_to_state();
+                    self.sync_markers_to_active_cloud();
                     push_log(
                         &mut self.state,
                         &mut self.events,
@@ -2990,7 +3268,18 @@ impl ScannerBackend for LiveScannerBackend {
                 }
                 SceneCmd::SetSelectionTool(tool) => self.state.selection_tool = tool,
                 SceneCmd::SetShadingMode(mode) => self.state.shading_mode = mode,
-                SceneCmd::Undo | SceneCmd::Redo => {}
+                SceneCmd::Undo => {
+                    if self.session.is_some() {
+                        return Err("Stop scanning before undoing edits".into());
+                    }
+                    self.store.undo(&mut self.state, &mut self.events);
+                }
+                SceneCmd::Redo => {
+                    if self.session.is_some() {
+                        return Err("Stop scanning before redoing edits".into());
+                    }
+                    self.store.redo(&mut self.state, &mut self.events);
+                }
             },
             UiCommand::Edit(cmd) => {
                 handle_edit_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
@@ -3021,6 +3310,15 @@ impl ScannerBackend for LiveScannerBackend {
             PreviewCamera::Ir2 => self.ir2_preview.as_ref(),
             PreviewCamera::Rgb => self.rgb_preview.as_ref(),
         }
+    }
+
+    fn set_preview_camera(&self, cam: PreviewCamera) {
+        let code = match cam {
+            PreviewCamera::Ir1 => 0,
+            PreviewCamera::Ir2 => 1,
+            PreviewCamera::Rgb => 2,
+        };
+        self.active_preview_cam.store(code, Ordering::Relaxed);
     }
 
     fn point_cloud_buffer(&self, id: SceneNodeId) -> Option<&PointCloudBuffer> {
@@ -3092,6 +3390,9 @@ mod reconstruction_tests {
                 deviation_mm: None,
                 quality: None,
                 selected: Vec::new(),
+                markers: Vec::new(),
+                point_spacing_mm: 0.0,
+                unchanged_prefix_len: 0,
                 revision: 0,
             }),
         );
@@ -3268,7 +3569,9 @@ mod scheduling_tests {
 
         // Simulate rotating the scanner while aiming during Armed preview.
         for _ in 0..25 {
-            backend.imu.update([0.4, -0.6, 0.2], [0.0, -9.81, 0.0], 0.02);
+            backend
+                .imu
+                .update([0.4, -0.6, 0.2], [0.0, -9.81, 0.0], 0.02);
         }
         backend.update_scanner_pose();
         let armed_pose = backend.state.scanner_pose.expect("armed pose");
@@ -3365,7 +3668,9 @@ mod scheduling_tests {
         backend.state.device.tracking_health = TrackingHealth::Lost;
         backend.state.device.working_distance_mm = Some(420.0);
         for _ in 0..20 {
-            backend.imu.update([0.5, -0.4, 0.3], [0.0, -9.81, 0.0], 0.02);
+            backend
+                .imu
+                .update([0.5, -0.4, 0.3], [0.0, -9.81, 0.0], 0.02);
         }
         backend.update_scanner_pose();
         let after_lost = backend.state.scanner_pose.expect("frozen pose");
@@ -3623,8 +3928,14 @@ mod scheduling_tests {
             "unhit plane 1 and off-surface spans should emit continuous aiming guide segments"
         );
 
-        // NIR mode emits 10 reticle segments (4 corners x 2 + center crosshair x 2)
+        // NIR mode emits 10 reticle segments (4 corners x 2 + center crosshair x 2) centered on
+        // the rectified stereo overlap, even when `cx1` is shifted away from `w / 2`.
         cal.laser_planes.clear();
+        cal.ir1_intrinsics.cx = 963.05;
+        cal.ir2_intrinsics.cx = 963.05 + 658.0;
+        cal.ir1_to_ir2.translation[0] = -131.26;
+        let (x_l, x_r, y_t, y_b) = nir_stereo_overlap_bounds(&cal, 275.0);
+        let origin = [0.5 * (x_l + x_r), 0.5 * (y_t + y_b), 275.0];
         let nir_segs = build_laser_line_segments(
             &profile,
             &cal,
@@ -3632,9 +3943,16 @@ mod scheduling_tests {
             275.0,
             Some(Pose3::identity()),
             &Pose3::identity().r,
-            [66.8, 0.0, 275.0],
+            origin,
         );
         assert_eq!(nir_segs.len(), 10);
+        // Crosshair segments (last 2) must sit at CAD world X = 0, Y = 0.
+        let cross_h = &nir_segs[8];
+        let cross_x = 0.5 * (cross_h.start_mm[0] + cross_h.end_mm[0]);
+        assert!(
+            cross_x.abs() < 1e-3,
+            "NIR reticle must be centered, got x={cross_x}"
+        );
     }
 
     #[test]

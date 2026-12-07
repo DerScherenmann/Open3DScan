@@ -36,10 +36,42 @@ struct LineVertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PointInstance {
     position: [f32; 3],
-    normal: [f32; 3],
-    color: [f32; 4],
-    deviation: f32,
-    quality: f32,
+    /// Octahedral-encoded unit normal packed as `snorm16x2` (`unpack2x16snorm` in WGSL).
+    normal_oct: u32,
+    /// Linear/sRGB RGBA8 packed as `unorm8x4` (`unpack4x8unorm` in WGSL).
+    color_rgba8: u32,
+    /// Low 16 bits: signed deviation in `[-100, 100]` mm (`snorm16`).
+    /// High 16 bits: scan quality in `[0, 1]` (`unorm16`).
+    dev_quality: u32,
+}
+
+#[inline]
+fn encode_oct_normal(n: [f32; 3]) -> u32 {
+    let len_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+    let (nx, ny, nz) = if len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        (n[0] * inv, n[1] * inv, n[2] * inv)
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+    let l1 = nx.abs() + ny.abs() + nz.abs();
+    let mut ox = nx / l1;
+    let mut oy = ny / l1;
+    if nz < 0.0 {
+        let (tx, ty) = (ox, oy);
+        ox = (1.0 - ty.abs()) * if tx >= 0.0 { 1.0 } else { -1.0 };
+        oy = (1.0 - tx.abs()) * if ty >= 0.0 { 1.0 } else { -1.0 };
+    }
+    let ix = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    let iy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    (ix as u32) | ((iy as u32) << 16)
+}
+
+#[inline]
+fn pack_dev_quality(deviation_mm: f32, quality: f32) -> u32 {
+    let dev_snorm = ((deviation_mm / 100.0).clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    let qual_unorm = (quality.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    (dev_snorm as u32) | ((qual_unorm as u32) << 16)
 }
 
 #[repr(C)]
@@ -49,7 +81,7 @@ struct MeshVertex {
     normal: [f32; 3],
     uv: [f32; 2],
     deviation: f32,
-    _pad: f32,
+    color: [f32; 4],
 }
 
 struct GpuPointCloud {
@@ -57,6 +89,7 @@ struct GpuPointCloud {
     instance_buf: wgpu::Buffer,
     capacity: usize,
     count: u32,
+    point_spacing_mm: f32,
 }
 
 struct GpuMesh {
@@ -158,7 +191,7 @@ impl ViewportRenderer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
                     min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<CameraUniform>() as u64,
+                        std::mem::size_of::<CameraUniform>() as u64
                     ),
                 },
                 count: None,
@@ -186,6 +219,11 @@ impl ViewportRenderer {
         let color_target = [Some(wgpu::ColorTargetState {
             format: COLOR_FORMAT,
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let opaque_target = [Some(wgpu::ColorTargetState {
+            format: COLOR_FORMAT,
+            blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
@@ -230,10 +268,9 @@ impl ViewportRenderer {
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
                         0 => Float32x3,
-                        1 => Float32x3,
-                        2 => Float32x4,
-                        3 => Float32,
-                        4 => Float32
+                        1 => Uint32,
+                        2 => Uint32,
+                        3 => Uint32
                     ],
                 })],
             },
@@ -247,7 +284,7 @@ impl ViewportRenderer {
                 module: &shader,
                 entry_point: Some("fs_point"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
+                targets: &opaque_target,
             }),
             multiview_mask: None,
             cache: None,
@@ -260,7 +297,8 @@ impl ViewportRenderer {
                 0 => Float32x3,
                 1 => Float32x3,
                 2 => Float32x2,
-                3 => Float32
+                3 => Float32,
+                4 => Float32x4
             ],
         });
 
@@ -284,7 +322,7 @@ impl ViewportRenderer {
                 module: &shader,
                 entry_point: Some("fs_mesh"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
+                targets: &opaque_target,
             }),
             multiview_mask: None,
             cache: None,
@@ -481,18 +519,34 @@ impl ViewportRenderer {
             self.clouds.remove(&id);
             return;
         }
+        let instance_count = buf.positions.len();
+        let can_incremental = self.clouds.get(&id).is_some_and(|existing| {
+            instance_count <= existing.capacity
+                && existing.revision.wrapping_add(1) == buf.revision
+                && buf.unchanged_prefix_len <= existing.count as usize
+        });
+        let start_idx = if can_incremental {
+            buf.unchanged_prefix_len.min(instance_count)
+        } else {
+            0
+        };
+
         self.scratch_instances.clear();
-        self.scratch_instances.reserve(buf.positions.len());
-        for (i, &pos) in buf.positions.iter().enumerate() {
+        self.scratch_instances.reserve(instance_count - start_idx);
+        for i in start_idx..instance_count {
+            let pos = buf.positions[i];
             let normal = buf.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let is_selected = buf.selected.get(i).copied().unwrap_or(false);
             let rgba = if is_selected {
-                [245, 52, 52, 255]
+                // Alpha < 0.75 flags selected points so red highlight persists across all shading modes.
+                [245, 52, 52, 128]
             } else {
-                buf.colors_rgba
+                let c = buf
+                    .colors_rgba
                     .get(i)
                     .copied()
-                    .unwrap_or([180, 210, 240, 255])
+                    .unwrap_or([180, 210, 240, 255]);
+                [c[0], c[1], c[2], 255]
             };
             let dev = buf
                 .deviation_mm
@@ -506,25 +560,22 @@ impl ViewportRenderer {
                 .unwrap_or(0.5);
             self.scratch_instances.push(PointInstance {
                 position: pos,
-                normal,
-                color: [
-                    rgba[0] as f32 / 255.0,
-                    rgba[1] as f32 / 255.0,
-                    rgba[2] as f32 / 255.0,
-                    rgba[3] as f32 / 255.0,
-                ],
-                deviation: dev,
-                quality,
+                normal_oct: encode_oct_normal(normal),
+                color_rgba8: u32::from_le_bytes(rgba),
+                dev_quality: pack_dev_quality(dev, quality),
             });
         }
-        let instance_count = self.scratch_instances.len();
         let bytes = bytemuck::cast_slice(&self.scratch_instances);
         if let Some(existing) = self.clouds.get_mut(&id)
             && instance_count <= existing.capacity
         {
-            queue.write_buffer(&existing.instance_buf, 0, bytes);
+            if !bytes.is_empty() {
+                let byte_offset = (start_idx * std::mem::size_of::<PointInstance>()) as u64;
+                queue.write_buffer(&existing.instance_buf, byte_offset, bytes);
+            }
             existing.revision = buf.revision;
             existing.count = instance_count as u32;
+            existing.point_spacing_mm = buf.point_spacing_mm;
             return;
         }
         let capacity = instance_count.next_power_of_two().max(4096);
@@ -542,6 +593,7 @@ impl ViewportRenderer {
                 instance_buf,
                 capacity,
                 count: instance_count as u32,
+                point_spacing_mm: buf.point_spacing_mm,
             },
         );
     }
@@ -568,18 +620,26 @@ impl ViewportRenderer {
                 .as_ref()
                 .and_then(|d| d.get(i).copied())
                 .unwrap_or(0.0);
+            let rgba = buf
+                .colors_rgba
+                .get(i)
+                .copied()
+                .unwrap_or([204, 218, 234, 255]);
             verts.push(MeshVertex {
                 position: pos,
                 normal,
                 uv,
                 deviation: dev,
-                _pad: 0.0,
+                color: [
+                    rgba[0] as f32 / 255.0,
+                    rgba[1] as f32 / 255.0,
+                    rgba[2] as f32 / 255.0,
+                    rgba[3] as f32 / 255.0,
+                ],
             });
         }
-        let mut tri_indices = Vec::with_capacity(buf.indices.len() * 3);
         let mut wire_indices = Vec::with_capacity(buf.indices.len() * 6);
         for &[a, b, c] in &buf.indices {
-            tri_indices.extend_from_slice(&[a, b, c]);
             wire_indices.extend_from_slice(&[a, b, b, c, c, a]);
         }
 
@@ -590,7 +650,7 @@ impl ViewportRenderer {
         });
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raptor_mesh_ib"),
-            contents: bytemuck::cast_slice(&tri_indices),
+            contents: bytemuck::cast_slice(&buf.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
         let wire_index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -604,7 +664,7 @@ impl ViewportRenderer {
                 revision: buf.revision,
                 vertex_buf,
                 index_buf,
-                index_count: tri_indices.len() as u32,
+                index_count: (buf.indices.len() * 3) as u32,
                 wire_index_buf,
                 wire_index_count: wire_indices.len() as u32,
             },
@@ -714,8 +774,20 @@ impl ViewportRenderer {
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&grid_u));
 
-        // Slots 1..=N: Per-item model transforms
+        // Slots 1..=N: Per-item model transforms & per-cloud surfel radius
+        let radius_scale = 0.85 * (self.point_size_px / 3.0);
         for (idx, item) in items.iter().enumerate() {
+            let item_world_radius_mm = if !item.is_mesh {
+                let spacing = self
+                    .clouds
+                    .get(&item.id)
+                    .map(|pc| pc.point_spacing_mm)
+                    .filter(|&s| s > 0.01)
+                    .unwrap_or(0.65);
+                spacing * radius_scale
+            } else {
+                world_radius_mm
+            };
             let u = CameraUniform {
                 view_proj,
                 model: item.transform,
@@ -724,7 +796,7 @@ impl ViewportRenderer {
                     shading_id,
                     self.point_size_px,
                     self.deviation_range_mm,
-                    world_radius_mm,
+                    item_world_radius_mm,
                 ],
                 viewport,
             };
@@ -964,4 +1036,47 @@ fn build_grid_and_axes(extent_mm: f32, step_mm: f32) -> Vec<LineVertex> {
         color: [0.25, 0.55, 0.98, 1.0],
     });
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_oct_normal_cpu(packed: u32) -> [f32; 3] {
+        let ex = ((packed & 0xffff) as i16 as f32 / 32767.0).clamp(-1.0, 1.0);
+        let ey = (((packed >> 16) & 0xffff) as i16 as f32 / 32767.0).clamp(-1.0, 1.0);
+        let mut nx = ex;
+        let mut ny = ey;
+        let nz = 1.0 - ex.abs() - ey.abs();
+        if nz < 0.0 {
+            let sx = if nx >= 0.0 { 1.0 } else { -1.0 };
+            let sy = if ny >= 0.0 { 1.0 } else { -1.0 };
+            nx = (1.0 - ey.abs()) * sx;
+            ny = (1.0 - ex.abs()) * sy;
+        }
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        [nx / len, ny / len, nz / len]
+    }
+
+    #[test]
+    fn packed_point_instance_size_and_encoding() {
+        assert_eq!(std::mem::size_of::<PointInstance>(), 24);
+        let samples = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [-0.57735026, 0.57735026, -0.57735026],
+            [0.3, -0.7, 0.648_074_1],
+        ];
+        for n in samples {
+            let d = decode_oct_normal_cpu(encode_oct_normal(n));
+            let dot = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+            assert!(dot > 0.9999, "oct normal round-trip dot={dot} for {n:?}");
+        }
+        let packed = pack_dev_quality(-12.5, 0.75);
+        let dev = ((packed & 0xffff) as i16 as f32 / 32767.0) * 100.0;
+        let qual = ((packed >> 16) & 0xffff) as f32 / 65535.0;
+        assert!((dev + 12.5).abs() < 0.01);
+        assert!((qual - 0.75).abs() < 0.001);
+    }
 }

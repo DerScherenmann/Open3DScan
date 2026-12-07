@@ -57,14 +57,35 @@ pub struct ScannerCapabilities {
     pub has_physical_buttons: bool,
     pub laser_power_supported: bool,
     pub exposure_range_us: (u32, u32),
+    /// Safe auto-exposure `[min_us, max_us]` window in blue-laser modes.
+    pub ae_laser_range_us: (u32, u32),
+    /// Safe auto-exposure maximum (µs) in NIR structured-light modes.
+    pub ae_nir_max_us: u32,
     /// IR camera sensor gain range (V4L2 units, e.g. `1000..=15000` for `1.0x..=15.0x`).
     pub gain_range: (u32, u32),
     /// Optimal working distance `[min_mm, max_mm]` (e.g. `[150.0, 400.0]` for Raptor).
+    /// Defaults mirror the canonical compile-time range in `scan_slam::distance`
+    /// (`OPTIMAL_MIN_MM`/`OPTIMAL_MAX_MM`, `HIST_MIN_MM`/`HIST_MAX_MM`); these runtime values
+    /// are what backend telemetry and the distance HUD derive from.
     pub working_distance_mm: [f32; 2],
     /// Distance histogram bar bounds `[min_mm, max_mm]` (e.g. `[100.0, 500.0]`).
     pub distance_bar_range_mm: [f32; 2],
+    /// Per-mode optimal working distance `[min_mm, max_mm]` overrides from the device profile.
+    pub mode_working_distance_mm: Vec<(ScanMode, [f32; 2])>,
     /// Distance (mm) from the stereo optical baseline plane to the scanner's front glass/housing.
     pub optical_to_front_mm: f32,
+}
+
+impl ScannerCapabilities {
+    /// Update active `working_distance_mm` and `distance_bar_range_mm` for `mode` if the
+    /// scanner profile defines mode-specific depth bounds.
+    pub fn apply_mode_distance_bounds(&mut self, mode: ScanMode) {
+        if let Some(&(_, [lo, hi])) = self.mode_working_distance_mm.iter().find(|(m, _)| *m == mode)
+        {
+            self.working_distance_mm = [lo, hi];
+            self.distance_bar_range_mm = [(lo - 50.0).max(50.0), hi + 100.0];
+        }
+    }
 }
 
 impl Default for ScannerCapabilities {
@@ -85,9 +106,12 @@ impl Default for ScannerCapabilities {
             has_physical_buttons: true,
             laser_power_supported: false,
             exposure_range_us: (100, 12000),
+            ae_laser_range_us: (1000, 3000),
+            ae_nir_max_us: 3000,
             gain_range: (1000, 15000),
             working_distance_mm: [150.0, 400.0],
             distance_bar_range_mm: [100.0, 500.0],
+            mode_working_distance_mm: Vec::new(),
             optical_to_front_mm: 0.0,
         }
     }
@@ -119,6 +143,15 @@ pub fn max_voxels_for_ram_mb(ram_mb: u32) -> usize {
     clamped * (1024 * 1024 / BYTES_PER_TSDF_VOXEL)
 }
 
+/// Operator guidance when manual exposure is under- or over-exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExposureHint {
+    #[default]
+    Optimal,
+    TooDark,
+    TooBright,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
     pub connected: bool,
@@ -132,6 +165,7 @@ pub struct DeviceStatus {
     pub capabilities: ScannerCapabilities,
     pub scan_mode: ScanMode,
     pub tracking_mode: TrackingMode,
+    pub color_mapping: bool,
     pub session_state: ScanSessionState,
     pub tracking_health: TrackingHealth,
     pub laser_enabled: bool,
@@ -141,6 +175,8 @@ pub struct DeviceStatus {
     pub led_level: u8,
     /// Automatic closed-loop exposure & gain control (enabled by default).
     pub auto_exposure: bool,
+    /// Live exposure metering hint (surfaced to the operator when manual exposure is active).
+    pub exposure_hint: ExposureHint,
     /// Exposure in microseconds (`100..=12000`)
     pub exposure_us: u32,
     /// IR sensor gain in V4L2 units (`1000..=15000`, where `1000` = `1.0x`)
@@ -173,12 +209,14 @@ impl Default for DeviceStatus {
             capabilities: ScannerCapabilities::default(),
             scan_mode: ScanMode::BlueLaser7Line,
             tracking_mode: TrackingMode::Marker,
+            color_mapping: false,
             session_state: ScanSessionState::Disconnected,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,
             laser_power: 4,
             led_level: 0,
             auto_exposure: true,
+            exposure_hint: ExposureHint::Optimal,
             exposure_us: 2403,
             gain: 1000,
             fusion_ram_mb: DEFAULT_FUSION_RAM_MB,
@@ -238,6 +276,12 @@ pub struct PointCloudBuffer {
     pub quality: Option<Vec<f32>>,
     /// Per-point selection flags (highlighted in red in the 3D viewport).
     pub selected: Vec<bool>,
+    /// Per-scan 3D tracking markers in the cloud's coordinate frame.
+    pub markers: Vec<DetectedMarker>,
+    /// Nominal spacing between adjacent points in mm (e.g. TSDF `voxel_size_mm`), or `0.0` if unknown.
+    pub point_spacing_mm: f32,
+    /// Number of leading points guaranteed bit-identical to `revision - 1` (enables incremental GPU upload).
+    pub unchanged_prefix_len: usize,
     /// Incremented whenever buffers mutate so the renderer knows when to re-upload.
     pub revision: u64,
 }
@@ -247,6 +291,7 @@ pub struct PointCloudBuffer {
 pub struct MeshBuffer {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub colors_rgba: Vec<[u8; 4]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<[u32; 3]>,
     pub deviation_mm: Option<Vec<f32>>,
@@ -259,7 +304,9 @@ pub enum SelectionTool {
     None,
     Box,
     Lasso,
-    Brush { radius_px: f32 },
+    Brush {
+        radius_px: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -329,6 +376,30 @@ pub enum AlignMethod {
     MarkerBased,
     ManualThreePoint,
     GlobalBundleRefine,
+}
+
+/// Coordinate system alignment operation baked into a point cloud or mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CoordAlignAction {
+    /// PCA auto-align: longest axis -> X, second -> Z, height -> Y.
+    AutoPca { place_on_xz: bool, center_xz: bool },
+    /// Place a 3-point plane flat onto the world X-Z plane (`Y = 0`), optionally centering Y-axis.
+    PlaneToXz {
+        points: [[f32; 3]; 3],
+        flip_up: bool,
+        center_xz: bool,
+    },
+    /// Translate Y so the bottom of the object rests on the X-Z plane (`min Y = 0`).
+    PlaceOnXzPlane,
+    /// Translate X and Z so the Y axis passes through the object's center (`center X = 0, Z = 0`).
+    CenterOnYAxis,
+    /// Translate X, Y, Z so the object's bounding-box center sits at `(0, 0, 0)`.
+    CenterOrigin,
+    /// Rotate by Euler angles (degrees around bounding-box center) and translate (mm).
+    Transform {
+        rot_deg: [f32; 3],
+        translate_mm: [f32; 3],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

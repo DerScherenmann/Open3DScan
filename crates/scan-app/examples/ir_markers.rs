@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => continue,
         };
         counts[cam] += 1;
-        let blobs = scan_cal::board::detect_nir_markers(&gray8, width, height);
+        let blobs = scan_cal::board::detect_nir_markers(&gray8, width, height, None, 150.0, 650.0);
         if counts[cam].is_multiple_of(30) {
             println!("IR{} seq={} markers={}", cam + 1, sequence, blobs.len());
         }

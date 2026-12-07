@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use scan_api::PointCloudBuffer;
 use scan_compute::compute::{TsdfConfig, TsdfIntegrator};
-use scan_slam::tsdf::{TsdfMesh, TsdfVolume};
 use scan_slam::MarkerHole;
+use scan_slam::tsdf::{TsdfMesh, TsdfVolume};
 
 use super::surface::LiveSurfaceCache;
 
@@ -24,6 +24,8 @@ pub(super) struct LiveSurfaceUpdate {
     pub normals: Vec<[f32; 3]>,
     pub colors_rgba: Vec<[u8; 4]>,
     pub quality: Vec<f32>,
+    pub point_spacing_mm: f32,
+    pub unchanged_prefix_len: usize,
     pub vertex_count: usize,
     pub bounds_mm: [[f32; 3]; 2],
     pub mesh_elapsed: Duration,
@@ -46,6 +48,7 @@ pub(super) struct IntegrateJob {
     pub normals: Vec<[f64; 3]>,
     pub colors: Option<Vec<[u8; 3]>>,
     pub marker_holes: Vec<MarkerHole>,
+    #[allow(dead_code)]
     pub tsdf: Arc<dyn TsdfIntegrator>,
     pub tsdf_cfg: TsdfConfig,
     pub frame_index: u64,
@@ -289,7 +292,7 @@ fn fusion_thread_main(
                             reply,
                         }) => {
                             let res = run_publish_final(
-                                &volume,
+                                &mut volume,
                                 &marker_holes,
                                 min_weight,
                                 min_obs_frames,
@@ -326,7 +329,12 @@ fn fusion_thread_main(
                     ) {
                         last_vertex_count = update.vertex_count;
                         if let Ok(mut guard) = inbox.lock() {
-                            guard.latest_surface = Some(update);
+                            let mut merged = update;
+                            if let Some(prev) = &guard.latest_surface {
+                                merged.unchanged_prefix_len =
+                                    merged.unchanged_prefix_len.min(prev.unchanged_prefix_len);
+                            }
+                            guard.latest_surface = Some(merged);
                         }
                         last_surface_at = Some(Instant::now());
                     }
@@ -368,7 +376,7 @@ fn fusion_thread_main(
                 reply,
             } => {
                 let res = run_publish_final(
-                    &volume,
+                    &mut volume,
                     &marker_holes,
                     min_weight,
                     min_obs_frames,
@@ -378,6 +386,21 @@ fn fusion_thread_main(
             }
         }
     }
+}
+
+fn marker_holes_differ(prev: &[MarkerHole], next: &[MarkerHole]) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    prev.iter().zip(next.iter()).any(|(a, b)| {
+        let dx = a.center_mm[0] - b.center_mm[0];
+        let dy = a.center_mm[1] - b.center_mm[1];
+        let dz = a.center_mm[2] - b.center_mm[2];
+        let dot_n = a.normal[0] * b.normal[0]
+            + a.normal[1] * b.normal[1]
+            + a.normal[2] * b.normal[2];
+        dx * dx + dy * dy + dz * dz > 0.25 * 0.25 || dot_n < 0.996
+    })
 }
 
 fn process_integrate_job(
@@ -390,7 +413,7 @@ fn process_integrate_job(
     marker_holes_changed: &mut bool,
 ) {
     if !job.marker_holes.is_empty() {
-        if job.marker_holes.len() != latest_marker_holes.len() {
+        if marker_holes_differ(latest_marker_holes, &job.marker_holes) {
             *marker_holes_changed = true;
         }
         *latest_marker_holes = job.marker_holes;
@@ -410,28 +433,15 @@ fn process_integrate_job(
         return;
     }
 
-    let tsdf_start = Instant::now();
-    let samples = match job
-        .tsdf
-        .compute_samples(&job.points, &job.normals, &job.tsdf_cfg)
-    {
-        Ok(samples) => {
-            let tsdf_elapsed = tsdf_start.elapsed();
-            if let Ok(mut guard) = inbox.lock() {
-                guard.tsdf_elapsed.push(tsdf_elapsed);
-            }
-            samples
-        }
-        Err(err) => {
-            if let Ok(mut guard) = inbox.lock() {
-                guard.tsdf_error = Some(err);
-            }
-            return;
-        }
-    };
-
+    // Integrate directly into the sparse CPU TSDF volume on the dedicated fusion thread,
+    // avoiding the 125× GPU->CPU staging readback (20-40 MB/frame) and GPU queue stalls.
     let start = Instant::now();
-    volume.integrate_colored_samples(&samples, job.colors.as_deref());
+    volume.integrate_points_world(
+        &job.points,
+        &job.normals,
+        job.colors.as_deref(),
+        job.tsdf_cfg.truncation_voxels,
+    );
     let elapsed = start.elapsed();
     voxel_count.store(volume.voxel_count(), Ordering::Relaxed);
     if let Ok(mut guard) = inbox.lock() {
@@ -461,12 +471,15 @@ fn build_live_surface(
         return None;
     }
     let mut buf = recycled.unwrap_or_default();
-    let (vertex_count, bounds_mm) = live_surface.write_to_buffer(&mut buf);
+    let voxel_size_mm = volume.voxel_size_mm;
+    let (vertex_count, bounds_mm) = live_surface.write_to_buffer(&mut buf, voxel_size_mm);
     Some(LiveSurfaceUpdate {
         positions: buf.positions,
         normals: buf.normals,
         colors_rgba: buf.colors_rgba,
         quality: buf.quality.unwrap_or_default(),
+        point_spacing_mm: buf.point_spacing_mm,
+        unchanged_prefix_len: buf.unchanged_prefix_len,
         vertex_count,
         bounds_mm,
         mesh_elapsed,
@@ -474,29 +487,22 @@ fn build_live_surface(
 }
 
 fn run_publish_final(
-    volume: &TsdfVolume,
+    volume: &mut TsdfVolume,
     marker_holes: &[MarkerHole],
     min_weight: f32,
     min_obs_frames: u16,
     min_component_tris: usize,
 ) -> (TsdfMesh, Duration) {
     let start = Instant::now();
-    let mut snapshot = if marker_holes.is_empty() {
-        None
-    } else {
-        let mut s = volume.clone();
-        s.fill_marker_holes(marker_holes, min_weight);
-        Some(s)
-    };
-    let mut mesh = snapshot
-        .as_ref()
-        .unwrap_or(volume)
-        .extract_mesh_filtered(min_weight, min_obs_frames, min_component_tris);
+    if !marker_holes.is_empty() {
+        volume.fill_marker_holes(marker_holes, min_weight);
+    }
+    let mut mesh = volume.extract_mesh_filtered(min_weight, min_obs_frames, min_component_tris);
     if mesh.vertices.is_empty() && min_weight > 1.0 {
-        if let Some(s) = snapshot.as_mut() {
-            s.fill_marker_holes(marker_holes, 1.0);
+        if !marker_holes.is_empty() {
+            volume.fill_marker_holes(marker_holes, 1.0);
         }
-        mesh = snapshot.as_ref().unwrap_or(volume).extract_mesh(1.0);
+        mesh = volume.extract_mesh(1.0);
     }
     (mesh, start.elapsed())
 }

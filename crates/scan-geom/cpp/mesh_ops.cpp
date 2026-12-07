@@ -24,21 +24,29 @@ struct EdgeHash {
 
 void laplacian_step(
     std::vector<float>& pos,
-    const std::vector<std::vector<uint32_t>>& adj,
+    std::vector<float>& next,
+    const std::vector<uint32_t>& offsets,
+    const std::vector<uint32_t>& nbrs,
     float factor
 ) {
-    const size_t n = adj.size();
-    std::vector<float> next = pos;
+    const size_t n = offsets.size() - 1;
     for (size_t i = 0; i < n; ++i) {
-        const auto& nbs = adj[i];
-        if (nbs.empty()) continue;
+        const uint32_t beg = offsets[i];
+        const uint32_t end = offsets[i + 1];
+        if (beg == end) {
+            next[i * 3 + 0] = pos[i * 3 + 0];
+            next[i * 3 + 1] = pos[i * 3 + 1];
+            next[i * 3 + 2] = pos[i * 3 + 2];
+            continue;
+        }
         double sx = 0.0, sy = 0.0, sz = 0.0;
-        for (uint32_t j : nbs) {
+        for (uint32_t k = beg; k < end; ++k) {
+            const uint32_t j = nbrs[k];
             sx += pos[j * 3 + 0];
             sy += pos[j * 3 + 1];
             sz += pos[j * 3 + 2];
         }
-        const double inv = 1.0 / static_cast<double>(nbs.size());
+        const double inv = 1.0 / static_cast<double>(end - beg);
         const double dx = sx * inv - pos[i * 3 + 0];
         const double dy = sy * inv - pos[i * 3 + 1];
         const double dz = sz * inv - pos[i * 3 + 2];
@@ -62,25 +70,54 @@ extern "C" void raptor_taubin_smooth(
 ) {
     if (!positions_xyz || !indices_tri || vertex_count == 0 || triangle_count == 0) return;
 
-    std::vector<std::vector<uint32_t>> adj(vertex_count);
+    // Build flat CSR vertex adjacency (2 allocations instead of vertex_count heap vectors).
+    std::vector<uint32_t> counts(vertex_count, 0);
     for (size_t t = 0; t < triangle_count; ++t) {
         uint32_t i0 = indices_tri[t * 3 + 0];
         uint32_t i1 = indices_tri[t * 3 + 1];
         uint32_t i2 = indices_tri[t * 3 + 2];
         if (i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count) continue;
-        adj[i0].push_back(i1); adj[i0].push_back(i2);
-        adj[i1].push_back(i0); adj[i1].push_back(i2);
-        adj[i2].push_back(i0); adj[i2].push_back(i1);
+        counts[i0] += 2;
+        counts[i1] += 2;
+        counts[i2] += 2;
     }
-    for (auto& nbs : adj) {
-        std::sort(nbs.begin(), nbs.end());
-        nbs.erase(std::unique(nbs.begin(), nbs.end()), nbs.end());
+    std::vector<uint32_t> offsets(vertex_count + 1, 0);
+    for (size_t i = 0; i < vertex_count; ++i) {
+        offsets[i + 1] = offsets[i] + counts[i];
     }
+    std::vector<uint32_t> nbrs(offsets[vertex_count]);
+    std::vector<uint32_t> cursor(offsets.begin(), offsets.begin() + vertex_count);
+    for (size_t t = 0; t < triangle_count; ++t) {
+        uint32_t i0 = indices_tri[t * 3 + 0];
+        uint32_t i1 = indices_tri[t * 3 + 1];
+        uint32_t i2 = indices_tri[t * 3 + 2];
+        if (i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count) continue;
+        nbrs[cursor[i0]++] = i1; nbrs[cursor[i0]++] = i2;
+        nbrs[cursor[i1]++] = i0; nbrs[cursor[i1]++] = i2;
+        nbrs[cursor[i2]++] = i0; nbrs[cursor[i2]++] = i1;
+    }
+    // Sort and compact unique neighbors in-place.
+    uint32_t write = 0;
+    for (size_t i = 0; i < vertex_count; ++i) {
+        const uint32_t beg = offsets[i];
+        const uint32_t end = offsets[i + 1];
+        offsets[i] = write;
+        if (beg < end) {
+            std::sort(nbrs.begin() + beg, nbrs.begin() + end);
+            auto uniq_end = std::unique(nbrs.begin() + beg, nbrs.begin() + end);
+            for (auto it = nbrs.begin() + beg; it != uniq_end; ++it) {
+                nbrs[write++] = *it;
+            }
+        }
+    }
+    offsets[vertex_count] = write;
+    nbrs.resize(write);
 
     std::vector<float> buf(positions_xyz, positions_xyz + vertex_count * 3);
+    std::vector<float> next(vertex_count * 3);
     for (uint32_t it = 0; it < iterations; ++it) {
-        laplacian_step(buf, adj, lambda);
-        laplacian_step(buf, adj, mu);
+        laplacian_step(buf, next, offsets, nbrs, lambda);
+        laplacian_step(buf, next, offsets, nbrs, mu);
     }
     std::copy(buf.begin(), buf.end(), positions_xyz);
 }
@@ -147,8 +184,8 @@ extern "C" size_t raptor_fill_holes(
     if (out_new_vertex_count) *out_new_vertex_count = 0;
     if (!positions_xyz || !indices_tri || !out_new_vertices_xyz || !out_new_indices_tri) return 0;
 
-    // Count directed half-edges: boundary half-edges have no opposite half-edge.
-    std::unordered_map<EdgeKey, int, EdgeHash> half_edges;
+    // Pack directed half-edges into a flat sorted array (zero per-edge hash node allocations).
+    std::vector<uint64_t> half_edges;
     half_edges.reserve(triangle_count * 3);
     for (size_t t = 0; t < triangle_count; ++t) {
         uint32_t tri[3] = {
@@ -156,24 +193,43 @@ extern "C" size_t raptor_fill_holes(
             indices_tri[t * 3 + 1],
             indices_tri[t * 3 + 2],
         };
+        if (tri[0] >= vertex_count || tri[1] >= vertex_count || tri[2] >= vertex_count) continue;
         for (int e = 0; e < 3; ++e) {
-            half_edges[EdgeKey{tri[e], tri[(e + 1) % 3]}] += 1;
+            const uint32_t a = tri[e];
+            const uint32_t b = tri[(e + 1) % 3];
+            half_edges.push_back((static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b));
         }
     }
+    std::sort(half_edges.begin(), half_edges.end());
 
-    // Build boundary next-vertex map (reversed direction so hole fan matches outward winding)
-    std::unordered_map<uint32_t, uint32_t> next_b;
-    for (const auto& [edge, count] : half_edges) {
-        if (count == 1 && half_edges.find(EdgeKey{edge.b, edge.a}) == half_edges.end()) {
-            next_b[edge.b] = edge.a;
+    // Build flat boundary next-vertex array (reversed direction so hole fan matches outward winding).
+    constexpr uint32_t kNoNext = UINT32_MAX;
+    std::vector<uint32_t> next_b(vertex_count, kNoNext);
+    std::vector<uint32_t> boundary_starts;
+    for (size_t idx = 0; idx < half_edges.size(); ) {
+        size_t end = idx + 1;
+        while (end < half_edges.size() && half_edges[end] == half_edges[idx]) {
+            ++end;
         }
+        if (end - idx == 1) {
+            const uint32_t a = static_cast<uint32_t>(half_edges[idx] >> 32);
+            const uint32_t b = static_cast<uint32_t>(half_edges[idx] & 0xFFFFFFFFu);
+            const uint64_t rev = (static_cast<uint64_t>(b) << 32) | static_cast<uint64_t>(a);
+            if (!std::binary_search(half_edges.begin(), half_edges.end(), rev)) {
+                if (next_b[b] == kNoNext) {
+                    boundary_starts.push_back(b);
+                }
+                next_b[b] = a;
+            }
+        }
+        idx = end;
     }
 
     size_t added_verts = 0;
     size_t added_tris = 0;
-    std::unordered_map<uint32_t, bool> visited;
+    std::vector<uint8_t> visited(vertex_count, 0);
 
-    for (const auto& [start_v, _] : next_b) {
+    for (uint32_t start_v : boundary_starts) {
         if (visited[start_v]) continue;
         std::vector<uint32_t> loop;
         uint32_t cur = start_v;
@@ -183,11 +239,11 @@ extern "C" size_t raptor_fill_holes(
                 closed = (cur == start_v && loop.size() >= 3);
                 break;
             }
-            visited[cur] = true;
+            visited[cur] = 1;
             loop.push_back(cur);
-            auto it = next_b.find(cur);
-            if (it == next_b.end()) break;
-            cur = it->second;
+            const uint32_t nxt = next_b[cur];
+            if (nxt == kNoNext) break;
+            cur = nxt;
         }
         if (!closed) continue;
 

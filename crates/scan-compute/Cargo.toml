@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
+rustc-hash = "2"
 scan-api = { path = "../scan-api" }
 scan-cal = { path = "../scan-cal" }
 wgpu = { version = "30.0", default-features = false, features = ["vulkan", "wgsl"] }

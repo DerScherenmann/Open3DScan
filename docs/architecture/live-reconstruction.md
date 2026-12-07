@@ -57,6 +57,15 @@ Marker poses require stereo-measured markers. No constant-depth marker fallback 
 The marker map requires initial steady observations (currently five frames); hold still briefly
 when starting. A laser frame may use a preceding marker pose for at most 40 ms.
 
+Retro-marker coarse segmentation runs on the CPU in the live pipeline: a 2x2 max-pool,
+global-threshold, laser-stripe-suppressed, tiled connected-component pass feeds shared
+full-resolution window validation, so segmentation and validation are one implementation.
+A parity-tested Vulkan detector (`VulkanMarkerDetector` in `scan-compute`) performs the
+coarse pass on the GPU and reuses the same validation; it is intentionally **not** the
+default because the synchronous dispatch round-trip measured ~2.1 ms at 1920x1200 versus
+~1.3 ms for the CPU pass. It becomes worthwhile only when dispatch is pipelined or the
+frame is already GPU-resident.
+
 Markerless registration uses the existing point-to-plane ICP, bounded sampling, normal-rank,
 overlap, Euclidean residual and motion gates. Failure preserves the last accepted reference
 and freezes fusion. Flat surfaces alone cannot constrain all translations and are rejected

@@ -57,7 +57,11 @@ pub enum SmoothStrength {
     /// Strong smoothing for organic/noisy scans (`12` iters, `λ=0.60, μ=-0.64`).
     High,
     /// Explicit Taubin parameters.
-    Custom { iterations: u32, lambda: f32, mu: f32 },
+    Custom {
+        iterations: u32,
+        lambda: f32,
+        mu: f32,
+    },
 }
 
 impl SmoothStrength {
@@ -226,11 +230,16 @@ mod tests {
             [-5.0, 5.0, 5.0],
         ];
         let mut tris = vec![
-            [0, 2, 1], [0, 3, 2], // bottom
-            [0, 1, 5], [0, 5, 4], // front
-            [1, 2, 6], [1, 6, 5], // right
-            [2, 3, 7], [2, 7, 6], // back
-            [3, 0, 4], [3, 4, 7], // left
+            [0, 2, 1],
+            [0, 3, 2], // bottom
+            [0, 1, 5],
+            [0, 5, 4], // front
+            [1, 2, 6],
+            [1, 6, 5], // right
+            [2, 3, 7],
+            [2, 7, 6], // back
+            [3, 0, 4],
+            [3, 4, 7], // left
         ];
         let added = fill_holes(&mut verts, &mut tris, 100.0);
         assert_eq!(added, 4);
@@ -259,7 +268,11 @@ mod tests {
         }
         let orig = tris.len(); // 162 tris
         let (dv, dt) = decimate_qem_to_target(&verts, &tris, 60);
-        assert!(dt.len() < orig && dt.len() >= 10, "orig={orig}, dec={}", dt.len());
+        assert!(
+            dt.len() < orig && dt.len() >= 10,
+            "orig={orig}, dec={}",
+            dt.len()
+        );
         assert!(!dv.is_empty());
         let mut sm = dv.clone();
         taubin_smooth_preset(&mut sm, &dt, SmoothStrength::Medium);

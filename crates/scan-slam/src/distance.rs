@@ -66,8 +66,9 @@ pub fn evaluate_distance_z_range(
         return DistanceTelemetry::default();
     }
 
-    valid.sort_by(|a, b| a.total_cmp(b));
-    let median = valid[valid.len() / 2];
+    let mid = valid.len() / 2;
+    let (_, median_ref, _) = valid.select_nth_unstable_by(mid, f64::total_cmp);
+    let median = *median_ref;
 
     let mut bins = [0u32; 16];
     let mut optimal_count = 0usize;
@@ -109,11 +110,17 @@ mod tests {
 
     #[test]
     fn classifies_near_optimal_and_far_zones() {
-        assert_eq!(evaluate_distance_z(&[120.0, 130.0]).zone, DistanceZone::TooNear);
+        assert_eq!(
+            evaluate_distance_z(&[120.0, 130.0]).zone,
+            DistanceZone::TooNear
+        );
         let opt = evaluate_distance_z(&[260.0, 275.0, 290.0]);
         assert_eq!(opt.zone, DistanceZone::Optimal);
         assert!((opt.optimal_ratio - 1.0).abs() < 1e-6);
         assert!(opt.histogram.iter().any(|&v| (v - 1.0).abs() < 1e-6));
-        assert_eq!(evaluate_distance_z(&[450.0, 480.0]).zone, DistanceZone::TooFar);
+        assert_eq!(
+            evaluate_distance_z(&[450.0, 480.0]).zone,
+            DistanceZone::TooFar
+        );
     }
 }

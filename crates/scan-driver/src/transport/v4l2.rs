@@ -18,6 +18,7 @@ const VIDIOC_STREAMOFF: u64 = 0x4004_5613;
 const VIDIOC_S_PARM: u64 = 0xc0cc_5616;
 const VIDIOC_S_CTRL: u64 = 0xc008_561c;
 pub const V4L2_CID_GAIN: u32 = 0x0098_0913;
+pub const V4L2_CID_EXPOSURE_ABSOLUTE: u32 = 0x009a_0902;
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
@@ -167,6 +168,10 @@ impl V4l2Camera {
 
     pub fn set_gain(&self, gain: u32) -> io::Result<()> {
         self.set_ctrl(V4L2_CID_GAIN, gain as i32)
+    }
+
+    pub fn set_exposure_absolute(&self, exposure_us: u32) -> io::Result<()> {
+        self.set_ctrl(V4L2_CID_EXPOSURE_ABSOLUTE, exposure_us as i32)
     }
 
     pub fn get_format(&self) -> io::Result<StreamFormat> {

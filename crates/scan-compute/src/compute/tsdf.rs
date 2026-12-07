@@ -83,13 +83,14 @@ impl TsdfIntegrator for VulkanTsdfIntegrator {
             trunc_voxels: cfg.truncation_voxels,
             _pad0: 0,
         };
-        self.ctx.dispatch_1d_with_scratch(
+        self.ctx.dispatch_1d_slices_with_scratch(
             &self.scratch,
             &self.pipeline,
             bytemuck::bytes_of(&params),
-            bytemuck::cast_slice(&input),
+            &[bytemuck::cast_slice(&input)],
             points.len() * 125,
             points.len() as u32 * 125,
+            false,
         )
     }
 }

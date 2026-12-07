@@ -2,7 +2,7 @@
 //! and retro-reflective tracking marker detection / stereo triangulation.
 
 use crate::geometry::undistort_pixel;
-use crate::model::ScannerCalibration;
+use crate::model::{ScannerCalibration, StripeOrientation};
 use crate::triangulate::triangulate_stereo_rays;
 
 /// Parsed Creality CBR1 calibration board geometry (38 factory-measured dot centers in mm).
@@ -54,30 +54,26 @@ impl CalibrationBoard {
     }
 }
 
-/// Configurable marker diameter filter (unlike CrealityScan, supports 3 mm, 6 mm,
-/// the CBR1 calibration board as a zero-drift marker plane, or any custom marker size).
+/// Per-unit lighting/exposure knobs for the retro-reflective detection path. The defaults
+/// reproduce the validated Raptor behaviour exactly; every other detection constant is either a
+/// physical marker property (see [`NIR_MARKER_MIN_DIAMETER_MM`]) or a shape/capacity heuristic
+/// that has never varied per scanner and stays a documented constant.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MarkerSizeFilter {
-    /// Standard 3 mm retro-reflective markers (`2.0..=4.2 mm`).
-    Mm3,
-    /// Standard 6 mm retro-reflective markers (`4.5..=7.5 mm`).
-    Mm6,
-    /// Both 3 mm and 6 mm standard markers.
-    Mm3And6,
-    /// Allow CBR1 calibration board fiducials (`2.0..=14.0 mm`) as a tracking marker plane.
-    CalibrationBoardPlane,
-    /// Accept any circular retro-reflective marker within `[min_mm, max_mm]`.
-    Custom { min_mm: f64, max_mm: f64 },
+pub struct RetroDetectorTuning {
+    /// DN added to the subsampled background mean to form the segmentation threshold.
+    pub threshold_offset_dn: u8,
+    /// Inclusive lower clamp of the segmentation threshold (DN).
+    pub threshold_min_dn: u8,
+    /// Inclusive upper clamp of the segmentation threshold (DN).
+    pub threshold_max_dn: u8,
 }
 
-impl MarkerSizeFilter {
-    pub fn accepts_diameter_mm(self, d_mm: f64) -> bool {
-        match self {
-            Self::Mm3 => (2.0..=4.2).contains(&d_mm),
-            Self::Mm6 => (4.5..=7.5).contains(&d_mm),
-            Self::Mm3And6 => (2.0..=7.5).contains(&d_mm),
-            Self::CalibrationBoardPlane => (2.0..=14.0).contains(&d_mm),
-            Self::Custom { min_mm, max_mm } => d_mm >= min_mm && d_mm <= max_mm,
+impl Default for RetroDetectorTuning {
+    fn default() -> Self {
+        Self {
+            threshold_offset_dn: 14,
+            threshold_min_dn: 28,
+            threshold_max_dn: 175,
         }
     }
 }
@@ -91,6 +87,12 @@ pub struct DetectedBlob {
     pub peak_intensity: u8,
     /// Bounding-box aspect ratio (`min_side / max_side`, closer to 1.0 = more circular).
     pub circularity: f64,
+    /// True ellipse semi-axes (px) from unweighted geometric second-order central moments.
+    /// Foreshortening-invariant shape data for diagnostics and future geometry consumers;
+    /// diameter classification deliberately keeps its tuned area/circularity proxy (see
+    /// `classify_marker_diameter_mm`).
+    pub semi_major_px: f64,
+    pub semi_minor_px: f64,
 }
 
 /// Detect bright retro-reflective circular blobs (markers or calibration dots) in an 8-bit IR image.
@@ -128,6 +130,12 @@ pub fn detect_bright_blobs(
             let mut sum_w = 0.0f64;
             let mut sum_wx = 0.0f64;
             let mut sum_wy = 0.0f64;
+            // Unweighted raw sums for geometric second-order central moments (ellipse axes).
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut sxx = 0.0f64;
+            let mut syy = 0.0f64;
+            let mut sxy = 0.0f64;
             let mut peak = 0u8;
             let mut min_x = x;
             let mut max_x = x;
@@ -141,6 +149,11 @@ pub fn detect_bright_blobs(
                 sum_w += weight;
                 sum_wx += weight * cx as f64;
                 sum_wy += weight * cy as f64;
+                sx += cx as f64;
+                sy += cy as f64;
+                sxx += (cx as f64) * (cx as f64);
+                syy += (cy as f64) * (cy as f64);
+                sxy += (cx as f64) * (cy as f64);
                 if val > peak {
                     peak = val;
                 }
@@ -170,12 +183,22 @@ pub fn detect_bright_blobs(
                 let bw = (max_x - min_x + 1) as f64;
                 let bh = (max_y - min_y + 1) as f64;
                 let circ = bw.min(bh) / bw.max(bh);
+                let inv_n = 1.0 / f64::from(area);
+                let gx = sx * inv_n;
+                let gy = sy * inv_n;
+                let (semi_major, semi_minor) = ellipse_semi_axes(
+                    sxx * inv_n - gx * gx,
+                    syy * inv_n - gy * gy,
+                    sxy * inv_n - gx * gy,
+                );
                 blobs.push(DetectedBlob {
                     u: sum_wx / sum_w,
                     v: sum_wy / sum_w,
                     area_px: area,
                     peak_intensity: peak,
                     circularity: circ,
+                    semi_major_px: semi_major,
+                    semi_minor_px: semi_minor,
                 });
             }
         }
@@ -256,6 +279,47 @@ fn strip_vertical_laser_mask(
         }
     }
     clean
+}
+
+/// Transpose a binary mask; returned dimensions are `(h, w)`.
+fn transpose_mask(mask: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let mut t = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            t[x * h + y] = mask[y * w + x];
+        }
+    }
+    (t, h, w)
+}
+
+/// Sever laser stripes from a binary marker mask according to the device's stripe orientation.
+/// Vertical stripes use the primitive directly; horizontal stripes transpose, strip, and
+/// transpose back; [`StripeOrientation::CrossGrid`] runs both passes. Stripe width/length bounds
+/// are expressed in the stripe's own frame, so the transposed passes reuse them unchanged.
+fn strip_laser_mask(
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    orientation: StripeOrientation,
+    max_laser_w: usize,
+    min_laser_h: usize,
+) -> Vec<u8> {
+    match orientation {
+        StripeOrientation::Vertical => {
+            strip_vertical_laser_mask(mask, w, h, max_laser_w, min_laser_h)
+        }
+        StripeOrientation::Horizontal => {
+            let (t, tw, th) = transpose_mask(mask, w, h);
+            let ct = strip_vertical_laser_mask(&t, tw, th, max_laser_w, min_laser_h);
+            transpose_mask(&ct, tw, th).0
+        }
+        StripeOrientation::CrossGrid => {
+            let v = strip_vertical_laser_mask(mask, w, h, max_laser_w, min_laser_h);
+            let (t, tw, th) = transpose_mask(&v, w, h);
+            let ct = strip_vertical_laser_mask(&t, tw, th, max_laser_w, min_laser_h);
+            transpose_mask(&ct, tw, th).0
+        }
+    }
 }
 
 /// Evaluate a connected set of full-resolution pixels as an elliptical retro-reflective marker.
@@ -364,6 +428,8 @@ fn validate_retro_component(
     if !(0.70..=1.28).contains(&solidity) {
         return None;
     }
+    let semi_major_px = a;
+    let semi_minor_px = b;
 
     // Sample 12 points along the fitted outer black border ring `(1.40*a + 1.5, 1.40*b + 1.5)`.
     let theta = 0.5 * (2.0 * mu11).atan2(mu20 - mu02);
@@ -418,19 +484,35 @@ fn validate_retro_component(
         area_px: area,
         peak_intensity: peak,
         circularity: aspect,
+        semi_major_px,
+        semi_minor_px,
     })
 }
 
+/// True ellipse semi-axes (px, major ≥ minor) from unweighted geometric second-order central
+/// moments `(mu20, mu02, mu11)`, matching the validated retro-component formula.
+fn ellipse_semi_axes(mu20: f64, mu02: f64, mu11: f64) -> (f64, f64) {
+    let tr = mu20 + mu02;
+    let det = ((mu20 - mu02).powi(2) + 4.0 * mu11 * mu11).max(0.0).sqrt();
+    (
+        2.0 * (0.5 * (tr + det)).max(0.25).sqrt(),
+        2.0 * (0.5 * (tr - det)).max(0.25).sqrt(),
+    )
+}
+
 /// Full-resolution segmentation threshold for retro-reflective markers: subsampled background
-/// mean + 14, clamped to `[28, 175]`. Shared by the CPU path and the GPU coarse pass so both
-/// segment with the identical value.
-pub fn retro_marker_threshold(gray: &[u8]) -> u8 {
+/// mean + [`RetroDetectorTuning::threshold_offset_dn`], clamped to the tuning range. Shared by
+/// the CPU path and the GPU coarse pass so both segment with the identical value.
+pub fn retro_marker_threshold(gray: &[u8], tuning: &RetroDetectorTuning) -> u8 {
     let sample_count = (gray.len() / 256).max(1);
     let bg_sum: u64 = gray.iter().step_by(256).map(|&b| u64::from(b)).sum();
     let bg_mean = (bg_sum / sample_count as u64) as u32;
     // Grazing-angle 3 mm markers on dark surfaces often sit at 35-75 DN on a 15-20 DN ring.
     // Lower the segmentation floor and rely on elliptical solidity + black-ring + stereo checks.
-    (bg_mean + 14).clamp(28, 175) as u8
+    (bg_mean + u32::from(tuning.threshold_offset_dn)).clamp(
+        u32::from(tuning.threshold_min_dn),
+        u32::from(tuning.threshold_max_dn),
+    ) as u8
 }
 
 /// Coarse (2×2-pooled) bounding box of one connected marker-mask component in half-resolution
@@ -530,15 +612,21 @@ pub fn merge_adjacent_coarse_boxes(boxes: &[CoarseBox]) -> Vec<CoarseBox> {
 /// Detect retro-reflective circular/elliptical tracking markers (3 mm / 6 mm) using
 /// laser-stripe suppression, 2×2 max-pooled coarse-to-fine detection on full-res frames,
 /// laser-immune sub-pixel centroiding, and elliptical black-ring contrast validation.
-pub fn detect_retro_markers(gray: &[u8], width: u32, height: u32) -> Vec<DetectedBlob> {
+pub fn detect_retro_markers(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    tuning: &RetroDetectorTuning,
+    orientation: StripeOrientation,
+) -> Vec<DetectedBlob> {
     let w = width as usize;
     let h = height as usize;
     if gray.len() < w * h || w == 0 || h == 0 {
         return Vec::new();
     }
-    let threshold = retro_marker_threshold(gray);
+    let threshold = retro_marker_threshold(gray, tuning);
 
-    let mut filtered = if w >= 1280 && h >= 800 {
+    let filtered = if w >= 1280 && h >= 800 {
         // 2×2 max-pooled binary mask so small 3 mm blobs are never skipped by point subsampling.
         let hw = w / 2;
         let hh = h / 2;
@@ -560,11 +648,11 @@ pub fn detect_retro_markers(gray: &[u8], width: u32, height: u32) -> Vec<Detecte
         }
         // Sever thin vertical laser stripes before coarse flood fill so markers crossed by a
         // laser line never merge with the stripe.
-        let clean_half = strip_vertical_laser_mask(&half_mask, hw, hh, 5, 11);
+        let clean_half = strip_laser_mask(&half_mask, hw, hh, orientation, 5, 11);
 
         let mut visited = vec![false; hw * hh];
         let mut stack = Vec::with_capacity(256);
-        let mut coarse_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut coarse_boxes: Vec<CoarseBox> = Vec::new();
         for y in 0..hh {
             for x in 0..hw {
                 let idx = y * hw + x;
@@ -598,135 +686,24 @@ pub fn detect_retro_markers(gray: &[u8], width: u32, height: u32) -> Vec<Detecte
                     }
                 }
                 if (3..=1500).contains(&area) {
-                    coarse_boxes.push((min_x * 2, min_y * 2, max_x * 2 + 1, max_y * 2 + 1));
+                    coarse_boxes.push(CoarseBox {
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                        area: area as usize,
+                    });
                 }
             }
         }
-        // Cap per-frame coarse candidates so high-gain sensor noise cannot stall tracking.
-        const MAX_COARSE_BOXES: usize = 192;
-        if coarse_boxes.len() > MAX_COARSE_BOXES {
-            coarse_boxes.select_nth_unstable_by(MAX_COARSE_BOXES, |a, b| {
-                let area_a = (a.2 - a.0 + 1) * (a.3 - a.1 + 1);
-                let area_b = (b.2 - b.0 + 1) * (b.3 - b.1 + 1);
-                area_b.cmp(&area_a)
-            });
-            coarse_boxes.truncate(MAX_COARSE_BOXES);
-        }
-
-        let mut out = Vec::with_capacity(coarse_boxes.len());
-        let mut pts = Vec::with_capacity(512);
-        let mut best_pts = Vec::with_capacity(512);
-        for (bx0, by0, bx1, by1) in coarse_boxes {
-            let x0 = bx0.saturating_sub(8);
-            let x1 = (bx1 + 8).min(w - 1);
-            let y0 = by0.saturating_sub(8);
-            let y1 = (by1 + 8).min(h - 1);
-            let win_w = x1 - x0 + 1;
-            let win_h = y1 - y0 + 1;
-            if win_w > 160 || win_h > 160 {
-                continue;
-            }
-            let mut sub_mask = vec![0u8; win_w * win_h];
-            let mut win_hist = [0u32; 256];
-            for ly in 0..win_h {
-                let src_row = (y0 + ly) * w + x0;
-                let dst_row = ly * win_w;
-                for lx in 0..win_w {
-                    let v = gray[src_row + lx];
-                    win_hist[usize::from(v)] += 1;
-                    if v >= threshold {
-                        sub_mask[dst_row + lx] = 1;
-                    }
-                }
-            }
-            // Estimate local dark surround (15th percentile in window) and initial disk median
-            // to compute a local half-maximum threshold. This prevents low global thresholds on
-            // dark scenes from bloating marker halos or turning laser-stripe halos into 2D blobs,
-            // while still keeping dim grazing 3 mm markers intact.
-            let win_pixels = (win_w * win_h) as u32;
-            let p15_target = win_pixels / 7;
-            let mut acc = 0u32;
-            let mut local_bg = 0u8;
-            for (v, &c) in win_hist.iter().enumerate() {
-                acc += c;
-                if acc > p15_target {
-                    local_bg = v as u8;
-                    break;
-                }
-            }
-            let mut above_count = 0u32;
-            for &c in &win_hist[usize::from(threshold)..] {
-                above_count += c;
-            }
-            let mut local_thr = threshold;
-            if above_count >= 10 {
-                let half_above = above_count / 2;
-                let mut acc_a = 0u32;
-                let mut above_med = threshold;
-                for (v, &c) in win_hist.iter().enumerate().skip(usize::from(threshold)) {
-                    acc_a += c;
-                    if acc_a > half_above {
-                        above_med = v as u8;
-                        break;
-                    }
-                }
-                let half_max = local_bg.saturating_add(above_med.saturating_sub(local_bg) / 2);
-                local_thr = half_max.max(threshold);
-            }
-            if local_thr > threshold {
-                for ly in 0..win_h {
-                    let src_row = (y0 + ly) * w + x0;
-                    let dst_row = ly * win_w;
-                    for lx in 0..win_w {
-                        sub_mask[dst_row + lx] = u8::from(gray[src_row + lx] >= local_thr);
-                    }
-                }
-            }
-            let clean_sub = strip_vertical_laser_mask(&sub_mask, win_w, win_h, 10, 20);
-            let mut wvis = vec![false; win_w * win_h];
-            best_pts.clear();
-            for ly in 0..win_h {
-                for lx in 0..win_w {
-                    let idx = ly * win_w + lx;
-                    if wvis[idx] || clean_sub[idx] == 0 {
-                        continue;
-                    }
-                    wvis[idx] = true;
-                    stack.clear();
-                    stack.push((lx, ly));
-                    pts.clear();
-                    while let Some((px, py)) = stack.pop() {
-                        pts.push((x0 + px, y0 + py));
-                        if pts.len() > 4500 {
-                            break;
-                        }
-                        for (nx, ny) in [
-                            (px.wrapping_sub(1), py),
-                            (px + 1, py),
-                            (px, py.wrapping_sub(1)),
-                            (px, py + 1),
-                        ] {
-                            if nx < win_w && ny < win_h {
-                                let nidx = ny * win_w + nx;
-                                if !wvis[nidx] && clean_sub[nidx] != 0 {
-                                    wvis[nidx] = true;
-                                    stack.push((nx, ny));
-                                }
-                            }
-                        }
-                    }
-                    if pts.len() > best_pts.len() {
-                        std::mem::swap(&mut best_pts, &mut pts);
-                    }
-                }
-            }
-            if let Some(blob) =
-                validate_retro_component(gray, w, h, &best_pts, local_thr, true)
-            {
-                out.push(blob);
-            }
-        }
-        out
+        return retro_markers_from_coarse_boxes(
+            gray,
+            width,
+            height,
+            threshold,
+            &coarse_boxes,
+            orientation,
+        );
     } else {
         let mut mask = vec![0u8; w * h];
         for i in 0..(w * h) {
@@ -734,7 +711,7 @@ pub fn detect_retro_markers(gray: &[u8], width: u32, height: u32) -> Vec<Detecte
                 mask[i] = 1;
             }
         }
-        let clean = strip_vertical_laser_mask(&mask, w, h, 6, 14);
+        let clean = strip_laser_mask(&mask, w, h, orientation, 6, 14);
         let mut visited = vec![false; w * h];
         let mut stack = Vec::with_capacity(256);
         let mut pts = Vec::with_capacity(256);
@@ -777,8 +754,158 @@ pub fn detect_retro_markers(gray: &[u8], width: u32, height: u32) -> Vec<Detecte
         out
     };
 
-    // 2D concentric deduplication: a single physical marker (e.g. a 6 mm dot with a bright
-    // specular core or split coarse seed) must never emit two overlapping/concentric blobs.
+    sort_and_dedupe_retro(filtered)
+}
+
+/// Cap per-frame coarse candidates so high-gain sensor noise cannot stall tracking, then run
+/// full-resolution window extraction, laser-immune sub-pixel centroiding, elliptical
+/// black-ring validation, and 2D deduplication around each coarse box.
+///
+/// Shared by `detect_retro_markers` and the GPU coarse-candidate path so identical candidate
+/// boxes always produce identical blobs.
+pub fn retro_markers_from_coarse_boxes(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    threshold: u8,
+    coarse_boxes: &[CoarseBox],
+    orientation: StripeOrientation,
+) -> Vec<DetectedBlob> {
+    let w = width as usize;
+    let h = height as usize;
+    const MAX_COARSE_BOXES: usize = 192;
+    let mut boxes: Vec<CoarseBox> = coarse_boxes.to_vec();
+    if boxes.len() > MAX_COARSE_BOXES {
+        boxes.select_nth_unstable_by(MAX_COARSE_BOXES, |a, b| {
+            let area_a = (a.max_x - a.min_x + 1) * (a.max_y - a.min_y + 1);
+            let area_b = (b.max_x - b.min_x + 1) * (b.max_y - b.min_y + 1);
+            area_b.cmp(&area_a)
+        });
+        boxes.truncate(MAX_COARSE_BOXES);
+    }
+
+    let mut out = Vec::with_capacity(boxes.len());
+    let mut stack = Vec::with_capacity(256);
+    let mut pts = Vec::with_capacity(512);
+    let mut best_pts = Vec::with_capacity(512);
+    for &cb in &boxes {
+        let bx0 = cb.min_x * 2;
+        let by0 = cb.min_y * 2;
+        let bx1 = cb.max_x * 2 + 1;
+        let by1 = cb.max_y * 2 + 1;
+        let x0 = bx0.saturating_sub(8);
+        let x1 = (bx1 + 8).min(w - 1);
+        let y0 = by0.saturating_sub(8);
+        let y1 = (by1 + 8).min(h - 1);
+        let win_w = x1 - x0 + 1;
+        let win_h = y1 - y0 + 1;
+        if win_w > 160 || win_h > 160 {
+            continue;
+        }
+        let mut sub_mask = vec![0u8; win_w * win_h];
+        let mut win_hist = [0u32; 256];
+        for ly in 0..win_h {
+            let src_row = (y0 + ly) * w + x0;
+            let dst_row = ly * win_w;
+            for lx in 0..win_w {
+                let v = gray[src_row + lx];
+                win_hist[usize::from(v)] += 1;
+                if v >= threshold {
+                    sub_mask[dst_row + lx] = 1;
+                }
+            }
+        }
+        // Estimate local dark surround (15th percentile in window) and initial disk median
+        // to compute a local half-maximum threshold. This prevents low global thresholds on
+        // dark scenes from bloating marker halos or turning laser-stripe halos into 2D blobs,
+        // while still keeping dim grazing 3 mm markers intact.
+        let win_pixels = (win_w * win_h) as u32;
+        let p15_target = win_pixels / 7;
+        let mut acc = 0u32;
+        let mut local_bg = 0u8;
+        for (v, &c) in win_hist.iter().enumerate() {
+            acc += c;
+            if acc > p15_target {
+                local_bg = v as u8;
+                break;
+            }
+        }
+        let mut above_count = 0u32;
+        for &c in &win_hist[usize::from(threshold)..] {
+            above_count += c;
+        }
+        let mut local_thr = threshold;
+        if above_count >= 10 {
+            let half_above = above_count / 2;
+            let mut acc_a = 0u32;
+            let mut above_med = threshold;
+            for (v, &c) in win_hist.iter().enumerate().skip(usize::from(threshold)) {
+                acc_a += c;
+                if acc_a > half_above {
+                    above_med = v as u8;
+                    break;
+                }
+            }
+            let half_max = local_bg.saturating_add(above_med.saturating_sub(local_bg) / 2);
+            local_thr = half_max.max(threshold);
+        }
+        if local_thr > threshold {
+            for ly in 0..win_h {
+                let src_row = (y0 + ly) * w + x0;
+                let dst_row = ly * win_w;
+                for lx in 0..win_w {
+                    sub_mask[dst_row + lx] = u8::from(gray[src_row + lx] >= local_thr);
+                }
+            }
+        }
+        let clean_sub = strip_laser_mask(&sub_mask, win_w, win_h, orientation, 10, 20);
+        let mut wvis = vec![false; win_w * win_h];
+        best_pts.clear();
+        for ly in 0..win_h {
+            for lx in 0..win_w {
+                let idx = ly * win_w + lx;
+                if wvis[idx] || clean_sub[idx] == 0 {
+                    continue;
+                }
+                wvis[idx] = true;
+                stack.clear();
+                stack.push((lx, ly));
+                pts.clear();
+                while let Some((px, py)) = stack.pop() {
+                    pts.push((x0 + px, y0 + py));
+                    if pts.len() > 4500 {
+                        break;
+                    }
+                    for (nx, ny) in [
+                        (px.wrapping_sub(1), py),
+                        (px + 1, py),
+                        (px, py.wrapping_sub(1)),
+                        (px, py + 1),
+                    ] {
+                        if nx < win_w && ny < win_h {
+                            let nidx = ny * win_w + nx;
+                            if !wvis[nidx] && clean_sub[nidx] != 0 {
+                                wvis[nidx] = true;
+                                stack.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                if pts.len() > best_pts.len() {
+                    std::mem::swap(&mut best_pts, &mut pts);
+                }
+            }
+        }
+        if let Some(blob) = validate_retro_component(gray, w, h, &best_pts, local_thr, true) {
+            out.push(blob);
+        }
+    }
+    sort_and_dedupe_retro(out)
+}
+
+/// 2D concentric deduplication: a single physical marker (e.g. a 6 mm dot with a bright
+/// specular core or split coarse seed) must never emit two overlapping/concentric blobs.
+fn sort_and_dedupe_retro(mut filtered: Vec<DetectedBlob>) -> Vec<DetectedBlob> {
     filtered.sort_by(|a, b| {
         b.area_px
             .cmp(&a.area_px)
@@ -805,28 +932,285 @@ pub fn detect_retro_markers(gray: &[u8], width: u32, height: u32) -> Vec<Detecte
     deduped
 }
 
+/// Speckle-tolerant elliptical dark-ring contrast validation for NIR marker candidates.
+/// Fits the ellipse `(a, b, theta)` from the opened disk pixels and samples 16 points along
+/// `(1.40*a + 1.5, 1.40*b + 1.5)` on raw `gray`, tolerating up to ~30% projected NIR speckles.
+fn has_dark_nir_ring(
+    gray: &[u8],
+    opened: &[u8],
+    w: usize,
+    h: usize,
+    blob: &DetectedBlob,
+    threshold: u8,
+) -> bool {
+    let r_maj =
+        (f64::from(blob.area_px) / (std::f64::consts::PI * blob.circularity.max(0.25))).sqrt();
+    let r_win = (r_maj + 2.0).ceil() as isize;
+    let r_win2 = f64::from((r_win + 1) as i32).powi(2);
+    let cx = blob.u.round() as isize;
+    let cy = blob.v.round() as isize;
+    let x0 = (cx - r_win).max(0) as usize;
+    let x1 = (cx + r_win).min(w as isize - 1) as usize;
+    let y0 = (cy - r_win).max(0) as usize;
+    let y1 = (cy + r_win).min(h as isize - 1) as usize;
+
+    let mut hist = [0u32; 256];
+    let mut n = 0u32;
+    let mut mu20 = 0.0f64;
+    let mut mu02 = 0.0f64;
+    let mut mu11 = 0.0f64;
+    for y in y0..=y1 {
+        let row = y * w;
+        let dy = y as f64 - blob.v;
+        for x in x0..=x1 {
+            if opened[row + x] == 0 {
+                continue;
+            }
+            let dx = x as f64 - blob.u;
+            if dx * dx + dy * dy > r_win2 {
+                continue;
+            }
+            hist[usize::from(gray[row + x])] += 1;
+            n += 1;
+            mu20 += dx * dx;
+            mu02 += dy * dy;
+            mu11 += dx * dy;
+        }
+    }
+    if n < 10 {
+        return false;
+    }
+    let inv_n = 1.0 / f64::from(n);
+    mu20 *= inv_n;
+    mu02 *= inv_n;
+    mu11 *= inv_n;
+
+    let half_n = n / 2;
+    let mut acc = 0u32;
+    let mut disk_med = threshold;
+    for (v, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc > half_n {
+            disk_med = v as u8;
+            break;
+        }
+    }
+
+    let tr = mu20 + mu02;
+    let det = ((mu20 - mu02).powi(2) + 4.0 * mu11 * mu11).max(0.0).sqrt();
+    let a = 2.0 * (0.5 * (tr + det)).max(0.25).sqrt();
+    let b = 2.0 * (0.5 * (tr - det)).max(0.25).sqrt();
+    let theta = 0.5 * (2.0 * mu11).atan2(mu20 - mu02);
+    let (st, ct) = theta.sin_cos();
+    let ra = a * 1.40 + 1.5;
+    let rb = b * 1.40 + 1.5;
+
+    let min_contrast = (disk_med / 3).max(16);
+    let ring_dark_cap = threshold.saturating_add(15).min(disk_med / 2);
+    let mut ring_vals = [0u8; 16];
+    let mut rcnt = 0usize;
+    let mut dcnt = 0usize;
+    for k in 0..16 {
+        let ang = (k as f64) * (std::f64::consts::TAU / 16.0);
+        let (sa, ca) = ang.sin_cos();
+        let lx = ra * ca;
+        let ly = rb * sa;
+        let sx = (blob.u + lx * ct - ly * st).round() as isize;
+        let sy = (blob.v + lx * st + ly * ct).round() as isize;
+        if sx >= 0 && sx < w as isize && sy >= 0 && sy < h as isize {
+            let s = gray[sy as usize * w + sx as usize];
+            ring_vals[rcnt] = s;
+            rcnt += 1;
+            if s <= ring_dark_cap && disk_med.saturating_sub(s) >= min_contrast {
+                dcnt += 1;
+            }
+        }
+    }
+    if rcnt < 12 || dcnt * 10 < rcnt * 7 {
+        return false;
+    }
+    ring_vals[..rcnt].sort_unstable();
+    let ring_med = ring_vals[rcnt / 2];
+    ring_med <= ring_dark_cap && disk_med.saturating_sub(ring_med) >= min_contrast
+}
+
+/// Standard retro-reflective tracking marker inner diameters (mm). The NIR detector's physical
+/// size gate and the stereo diameter classifier both derive from these.
+pub const NIR_MARKER_MIN_DIAMETER_MM: f64 = 3.0;
+pub const NIR_MARKER_MAX_DIAMETER_MM: f64 = 6.0;
+
+/// Occupancy margin (DN) over each block's local background for normal blocks. In uniformly
+/// dark scenes the local background percentile approximates the global mean, so this reproduces
+/// the legacy `mean + 20` threshold there while adapting per block in mixed scenes; the
+/// [`NIR_MIN_THRESHOLD_DN`] floor caps sensitivity in very dark scenes.
+const NIR_LOCAL_MARGIN_DN: u8 = 20;
+/// Absolute occupancy floor (DN). Prevents over-sensitivity in very dark scenes where the local
+/// background percentile alone would put the threshold below sensor noise.
+const NIR_MIN_THRESHOLD_DN: u8 = 40;
+/// Margin over local background for blocks holding a significant bright population (a lit
+/// foreground object). Keeps a marker's lit border ring below the threshold so the disk cannot
+/// merge into the bright surround.
+const NIR_BRIGHT_MARGIN_DN: u8 = 45;
+/// A pixel this far above the block background counts toward the bright population.
+const NIR_BRIGHT_JUMP_DN: u8 = 100;
+/// A block switches to [`NIR_BRIGHT_MARGIN_DN`] when at least this fraction of its samples are
+/// bright. Marker disks cover at most ~20% of a correctly sized block, so real markers and
+/// sparse speckle never trip the rule; lit foreground objects do.
+const NIR_BRIGHT_FRACTION_NUM: u32 = 1;
+const NIR_BRIGHT_FRACTION_DEN: u32 = 4;
+/// Bloom safety factor on the physical 6 mm area at the nearest working distance.
+const NIR_MAX_AREA_BLOOM_SAFETY: f64 = 1.5;
+/// Fraction of the physical 3 mm area at the farthest working distance used as the minimum area.
+const NIR_MIN_AREA_FRACTION: f64 = 0.5;
+/// Absolute sub-pixel detection floor (px²).
+const NIR_MIN_AREA_FLOOR_PX: u32 = 12;
+/// Nominal IR1 focal length (px) for the physical size gate when no factory calibration is
+/// supplied (diagnostic callers); the Raptor measures ~1681 px.
+const NIR_NOMINAL_FX_PX: f64 = 1680.0;
+/// Local-background block floor (px) and histogram sampling stride.
+const NIR_BLOCK_MIN_PX: usize = 64;
+const NIR_BG_SAMPLE_STEP: usize = 4;
+
+/// Per-block local background estimate and occupancy threshold for [`detect_nir_markers`].
+///
+/// Each block's background is the 20th percentile of a subsampled histogram — robust to the
+/// bright marker and sparse speckle that occupy the upper tail. The threshold is `bg + margin`,
+/// floored at [`NIR_MIN_THRESHOLD_DN`]. Blocks holding a significant bright population (a lit
+/// foreground object) use the wider [`NIR_BRIGHT_MARGIN_DN`] so a marker's lit border cannot
+/// merge it into the surround. Blocks are sized by the caller so the largest expected marker
+/// occupies well under a fifth of a block and cannot dominate its own background estimate.
+/// Returns the threshold map and its grid dimensions.
+fn nir_block_thresholds(gray: &[u8], w: usize, h: usize, block: usize) -> (Vec<u8>, usize, usize) {
+    let bx = w.div_ceil(block);
+    let by = h.div_ceil(block);
+    let mut thr = Vec::with_capacity(bx * by);
+    let mut hist = [0u32; 256];
+    for by_i in 0..by {
+        for bx_i in 0..bx {
+            hist.fill(0);
+            let x0 = bx_i * block;
+            let y0 = by_i * block;
+            let x1 = (x0 + block).min(w);
+            let y1 = (y0 + block).min(h);
+            let mut n = 0u32;
+            for y in (y0..y1).step_by(NIR_BG_SAMPLE_STEP) {
+                let row = y * w;
+                for x in (x0..x1).step_by(NIR_BG_SAMPLE_STEP) {
+                    hist[gray[row + x] as usize] += 1;
+                    n += 1;
+                }
+            }
+            let target = n / 5;
+            let mut acc = 0u32;
+            let mut bg = 0u8;
+            for (v, &c) in hist.iter().enumerate() {
+                acc += c;
+                if acc > target {
+                    bg = v as u8;
+                    break;
+                }
+            }
+            let bright_start = usize::from(bg.saturating_add(NIR_BRIGHT_JUMP_DN));
+            let bright: u32 = hist[bright_start..].iter().sum();
+            let margin = if bright * NIR_BRIGHT_FRACTION_DEN >= n * NIR_BRIGHT_FRACTION_NUM {
+                NIR_BRIGHT_MARGIN_DN
+            } else {
+                NIR_LOCAL_MARGIN_DN
+            };
+            thr.push(bg.saturating_add(margin).max(NIR_MIN_THRESHOLD_DN));
+        }
+    }
+    (thr, bx, by)
+}
+
+/// Dilate the per-block threshold map by one block ring (3×3 maximum).
+///
+/// A bright region's elevated threshold must extend over the boundary blocks it touches, or its
+/// corners leave low-threshold slivers that the widened physical area cap would admit as blobs.
+fn nir_dilate_thresholds(thr: &mut [u8], bx: usize, by: usize) {
+    let src = thr.to_vec();
+    for y in 0..by {
+        for x in 0..bx {
+            let mut m = src[y * bx + x];
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(by - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(bx - 1);
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    m = m.max(src[yy * bx + xx]);
+                }
+            }
+            thr[y * bx + x] = m;
+        }
+    }
+}
+
 /// Detect reflective disks under projected NIR speckle illumination.
-/// Opening removes isolated projected dots while preserving the continuous disk.
-/// These are candidates: stereo geometry must validate them before map insertion.
-pub fn detect_nir_markers(gray: &[u8], width: u32, height: u32) -> Vec<DetectedBlob> {
+///
+/// Occupancy uses a per-block local background estimate (20th percentile plus
+/// `NIR_LOCAL_MARGIN_DN`) instead of a global mean threshold, so a bright foreground
+/// self-suppresses and dim markers on dark backgrounds are not lost to mean inflation. The 5×5
+/// opening still removes isolated projected speckle while preserving the continuous disk.
+///
+/// Blob areas are gated by the physical size of the [`NIR_MARKER_MIN_DIAMETER_MM`] /
+/// [`NIR_MARKER_MAX_DIAMETER_MM`] markers across `[z_min_mm, z_max_mm]` (`cal` supplies the
+/// per-unit focal length; `None` falls back to `NIR_NOMINAL_FX_PX`), not fixed pixel counts —
+/// a 6 mm disk at the nearest working distance is no longer dropped for exceeding a legacy
+/// 2000 px² cap. Circularity, border-clip, and dark-ring validation are unchanged. These are
+/// candidates: stereo geometry must validate them before map insertion.
+pub fn detect_nir_markers(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    cal: Option<&ScannerCalibration>,
+    z_min_mm: f64,
+    z_max_mm: f64,
+) -> Vec<DetectedBlob> {
     let (w, h) = (width as usize, height as usize);
     if w < 7 || h < 7 || gray.len() < w * h {
         return Vec::new();
     }
-    let mean = gray[..w * h]
-        .iter()
-        .step_by(64)
-        .map(|&v| u64::from(v))
-        .sum::<u64>()
-        / (w * h).div_ceil(64) as u64;
-    let threshold = (mean + 20).clamp(40, 100) as u8;
-    // Integral occupancy makes the 5x5 opening linear in image size.
+    let fx = cal.map_or(NIR_NOMINAL_FX_PX, |c| c.ir1_intrinsics.fx);
+    let z_min = z_min_mm.max(1.0);
+    let z_max = z_max_mm.max(z_min);
+
+    // Physical size gate: the largest 6 mm marker at the nearest distance (with bloom safety) and
+    // the smallest 3 mm marker at the farthest distance (with threshold-erosion slack and a floor).
+    let max_radius_px = NIR_MARKER_MAX_DIAMETER_MM * fx / (2.0 * z_min);
+    let max_area =
+        (std::f64::consts::PI * max_radius_px * max_radius_px * NIR_MAX_AREA_BLOOM_SAFETY) as u32;
+    let min_radius_px = NIR_MARKER_MIN_DIAMETER_MM * fx / (2.0 * z_max);
+    let min_area = ((std::f64::consts::PI * min_radius_px * min_radius_px * NIR_MIN_AREA_FRACTION)
+        .max(NIR_MIN_AREA_FLOOR_PX as f64)) as u32;
+
+    // Blocks span twice the largest expected marker diameter so a marker never dominates its
+    // block's background estimate; the floor keeps tiny/low-fx frames from degenerate blocks.
+    let block =
+        ((2.0 * NIR_MARKER_MAX_DIAMETER_MM * fx / z_min).ceil() as usize).max(NIR_BLOCK_MIN_PX);
+    let (mut block_thr, bx, by) = nir_block_thresholds(gray, w, h, block);
+    nir_dilate_thresholds(&mut block_thr, bx, by);
+
+    // Integral occupancy makes the 5x5 opening linear in image size. Thresholds are constant
+    // per block column, so the row walk is segmented to keep the per-pixel path division-free.
     let mut integral = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
-        let mut row = 0;
-        for x in 0..w {
-            row += u32::from(gray[y * w + x] >= threshold);
-            integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row;
+        let row_base = y * w;
+        let up = y * (w + 1);
+        let down = up + w + 1;
+        let thr_row = (y / block) * bx;
+        let mut row = 0u32;
+        let mut x = 0usize;
+        let mut bi = 0usize;
+        while x < w {
+            let t = block_thr[thr_row + bi];
+            let x_end = ((bi + 1) * block).min(w);
+            for xx in x..x_end {
+                row += u32::from(gray[row_base + xx] >= t);
+                integral[down + xx + 1] = integral[up + xx + 1] + row;
+            }
+            x = x_end;
+            bi += 1;
         }
     }
     let mut opened = vec![0u8; w * h];
@@ -844,18 +1228,24 @@ pub fn detect_nir_markers(gray: &[u8], width: u32, height: u32) -> Vec<DetectedB
             }
         }
     }
-    detect_bright_blobs(&opened, width, height, 128, 40, 2000)
+    detect_bright_blobs(&opened, width, height, 128, min_area, max_area)
         .into_iter()
         .filter(|b| {
-            if b.circularity < 0.3 {
+            if b.circularity < 0.45 {
                 return false;
             }
             let radius = (f64::from(b.area_px) / std::f64::consts::PI).sqrt();
             // Do not publish clipped disks as stable marker centers.
-            b.u > radius + 2.0
+            if !(b.u > radius + 2.0
                 && b.v > radius + 2.0
                 && b.u + radius + 2.0 < f64::from(width)
-                && b.v + radius + 2.0 < f64::from(height)
+                && b.v + radius + 2.0 < f64::from(height))
+            {
+                return false;
+            }
+            let bi = (b.v as usize / block).min(by - 1);
+            let bj = (b.u as usize / block).min(bx - 1);
+            has_dark_nir_ring(gray, &opened, w, h, b, block_thr[bi * bx + bj])
         })
         .collect()
 }
@@ -868,36 +1258,66 @@ pub struct StereoMarker3D {
 }
 
 fn classify_marker_diameter_mm(blob: &DetectedBlob, z_mm: f64, fx: f64) -> f64 {
+    // Deliberately the area/circularity proxy, NOT `2 * semi_major_px`: the validated
+    // 3/6 mm classification windows (2.16..=3.84 / 5.55..=7.20, stereo mean >= 5.65) were
+    // tuned against this estimator. The moment-based major axis is physically cleaner but
+    // shifts real speckle-blob estimates enough to admit false positives (stationary golden
+    // 2026-12-06 drifts 20 -> 23 markers). Revisit only with a ground-truth re-validation.
     2.0 * (f64::from(blob.area_px) / (std::f64::consts::PI * blob.circularity.max(0.25))).sqrt()
         * z_mm
         / fx.max(1.0)
 }
 
 fn snap_standard_marker_mm(d1: f64, d2: f64) -> Option<f64> {
-    if (d1 - d2).abs() > 1.0 {
+    if (d1 - d2).abs() > 0.9 {
         return None;
     }
-    // 3 mm markers have larger relative pixel-quantization/threshold variance than 6 mm;
-    // ranges [2.16..3.84] and [4.50..7.50] remain cleanly disjoint.
-    for (std_d, tol) in [(3.0, 0.28), (6.0, 0.25)] {
-        if (d1 / std_d - 1.0).abs() < tol && (d2 / std_d - 1.0).abs() < tol {
-            return Some(std_d);
-        }
+    // 3 mm markers have larger relative pixel-quantization/threshold variance (`2.16..=3.84 mm`).
+    // 6 mm markers use a tighter lower bound (`5.55..=7.20 mm`, stereo mean `>= 5.65 mm`) so
+    // CBR1 calibration board dots (5.0 mm small, 10.0 mm large) are rejected even with slight bloom.
+    if (2.16..=3.84).contains(&d1) && (2.16..=3.84).contains(&d2) {
+        return Some(NIR_MARKER_MIN_DIAMETER_MM);
+    }
+    if (5.55..=7.20).contains(&d1) && (5.55..=7.20).contains(&d2) && 0.5 * (d1 + d2) >= 5.65 {
+        return Some(NIR_MARKER_MAX_DIAMETER_MM);
     }
     None
 }
 
-/// Validate standard 3/6 mm disks in a rectified NIR stereo pair, returning positions and diameters.
-pub fn triangulate_nir_markers_sized(
+/// Continuity bonus (px) subtracted from a candidate's match score when the pair reproduces
+/// the previous frame's 2D track pairing. Large enough to win near-ties between adjacent
+/// markers, small relative to the NMS margin so a clearly worse geometric match still loses.
+const TRACK_CONTINUITY_BONUS_PX: f64 = 1.5;
+
+/// A stereo match plus the blob indices (in the caller's `left`/`right` slice order) that
+/// produced it, for temporal pairing bookkeeping.
+#[derive(Debug, Clone)]
+pub struct TrackedStereoMatch {
+    pub marker: StereoMarker3D,
+    /// Index into the left (IR1) blob slice.
+    pub left: usize,
+    /// Index into the right (IR2) blob slice.
+    pub right: usize,
+}
+
+/// Validate standard 3/6 mm disks in a rectified NIR stereo pair with temporal pairing
+/// continuity: candidates reproducing the previous frame's (IR1, IR2) track-ID pairing earn a
+/// small score bonus, so near-ties between adjacent markers resolve toward continuity.
+/// `left_ids`/`right_ids` are per-blob track IDs (see `scan_slam::BlobTrackSet`); empty slices
+/// and an empty `prior` reduce this to stateless [`triangulate_nir_markers`] exactly.
+pub fn triangulate_nir_markers_sized_tracked(
     left: &[DetectedBlob],
+    left_ids: &[u32],
     right: &[DetectedBlob],
+    right_ids: &[u32],
+    prior: &[(u32, u32)],
     cal: &ScannerCalibration,
-) -> Vec<StereoMarker3D> {
+) -> Vec<TrackedStereoMatch> {
     let mut candidates = Vec::new();
     for (i, a) in left.iter().enumerate() {
         for (j, b) in right.iter().enumerate() {
             let dy = (a.v - b.v).abs();
-            if dy > 1.5 {
+            if dy > 2.0 {
                 continue;
             }
             let disparity = a.u - b.u + cal.ir2_intrinsics.cx - cal.ir1_intrinsics.cx;
@@ -908,25 +1328,16 @@ pub fn triangulate_nir_markers_sized(
             if !(170.0..=1200.0).contains(&z) {
                 continue;
             }
-            let diameter = |blob: &DetectedBlob, f: f64| {
-                2.0 * (f64::from(blob.area_px)
-                    / (std::f64::consts::PI * blob.circularity.max(0.01)))
-                .sqrt()
-                    * z
-                    / f
-            };
-            let da = diameter(a, cal.ir1_intrinsics.fx);
-            let db = diameter(b, cal.ir2_intrinsics.fx);
-            let matched_std = [3.0, 6.0]
-                .into_iter()
-                .find(|&d| (da / d - 1.0).abs() < 0.25 && (db / d - 1.0).abs() < 0.25);
-            let Some(std_d) = matched_std else {
+            let da = classify_marker_diameter_mm(a, z, cal.ir1_intrinsics.fx);
+            let db = classify_marker_diameter_mm(b, z, cal.ir2_intrinsics.fx);
+            let Some(std_d) = snap_standard_marker_mm(da, db) else {
                 continue;
             };
-            if (da - db).abs() > 0.9 {
-                continue;
-            }
-            let score = dy + (da - db).abs();
+            let continuity = match (left_ids.get(i), right_ids.get(j)) {
+                (Some(&li), Some(&ri)) if prior.contains(&(li, ri)) => TRACK_CONTINUITY_BONUS_PX,
+                _ => 0.0,
+            };
+            let score = dy + (da - db).abs() - continuity;
             candidates.push((i, j, score, z, std_d));
         }
     }
@@ -939,45 +1350,71 @@ pub fn triangulate_nir_markers_sized(
                 return None;
             }
             let a = &left[i];
-            Some(StereoMarker3D {
-                position_mm: [
-                    (a.u - cal.ir1_intrinsics.cx) * z / cal.ir1_intrinsics.fx,
-                    (a.v - cal.ir1_intrinsics.cy) * z / cal.ir1_intrinsics.fy,
-                    z,
-                ],
-                diameter_mm: std_d,
+            Some(TrackedStereoMatch {
+                marker: StereoMarker3D {
+                    position_mm: [
+                        (a.u - cal.ir1_intrinsics.cx) * z / cal.ir1_intrinsics.fx,
+                        (a.v - cal.ir1_intrinsics.cy) * z / cal.ir1_intrinsics.fy,
+                        z,
+                    ],
+                    diameter_mm: std_d,
+                },
+                left: i,
+                right: j,
             })
         })
         .collect()
 }
 
-/// Validate standard 3/6 mm disks in a rectified NIR stereo pair.
+/// Validate standard 3/6 mm disks in a rectified NIR stereo pair and return their 3D centers.
 /// Ambiguous epipolar matches are omitted rather than assigned an invented depth.
 pub fn triangulate_nir_markers(
     left: &[DetectedBlob],
     right: &[DetectedBlob],
     cal: &ScannerCalibration,
 ) -> Vec<[f64; 3]> {
-    triangulate_nir_markers_sized(left, right, cal)
+    triangulate_nir_markers_sized_tracked(left, &[], right, &[], &[], cal)
         .into_iter()
-        .map(|m| m.position_mm)
+        .map(|m| m.marker.position_mm)
         .collect()
 }
 
+/// Continuity bonus (mm) subtracted from a candidate's epipolar skew score when the pair
+/// reproduces the previous frame's 2D track pairing (stereo path counterpart of
+/// [`TRACK_CONTINUITY_BONUS_PX`]; the NMS margin there is 1.0 mm).
+const TRACK_CONTINUITY_BONUS_MM: f64 = 0.05;
+
 /// Stereo-triangulate 3D retro-reflective marker centers and classified diameters (`3.0` / `6.0` mm)
-/// in the IR1 camera frame from simultaneous IR1 and IR2 marker detections.
-pub fn triangulate_stereo_markers_sized(
+/// in the IR1 camera frame from simultaneous IR1 and IR2 marker detections, with temporal pairing
+/// continuity (see [`triangulate_nir_markers_sized_tracked`]). Returned indices refer to the
+/// caller's `ir1_blobs`/`ir2_blobs` slices even when the camera mapping swaps them internally.
+#[allow(clippy::too_many_arguments)]
+pub fn triangulate_stereo_markers_sized_indexed(
     ir1_blobs: &[DetectedBlob],
+    ir1_ids: &[u32],
     ir2_blobs: &[DetectedBlob],
+    ir2_ids: &[u32],
+    prior: &[(u32, u32)],
     cal: &ScannerCalibration,
     max_skew_mm: f64,
     z_min_mm: f64,
     z_max_mm: f64,
-) -> Vec<StereoMarker3D> {
-    let (cam1_blobs, cam2_blobs) = if cal.frame_mapping.swap_cameras {
+) -> Vec<TrackedStereoMatch> {
+    let swapped = cal.frame_mapping.swap_cameras;
+    let (cam1_blobs, cam2_blobs) = if swapped {
         (ir2_blobs, ir1_blobs)
     } else {
         (ir1_blobs, ir2_blobs)
+    };
+    // Logical (IR1, IR2) track IDs for a cam-space candidate pair (i, j); when the cameras are
+    // swapped, cam1 indexes `ir2_blobs` and cam2 indexes `ir1_blobs`.
+    let logical_ids = |i: usize, j: usize| -> Option<(u32, u32)> {
+        let (id1, id2) = if swapped {
+            (ir1_ids.get(j)?, ir2_ids.get(i)?)
+        } else {
+            (ir1_ids.get(i)?, ir2_ids.get(j)?)
+        };
+        Some((*id1, *id2))
     };
     if cam1_blobs.is_empty() || cam2_blobs.is_empty() {
         return Vec::new();
@@ -1046,7 +1483,14 @@ pub fn triangulate_stereo_markers_sized(
                     continue;
                 }
                 if let Some(std_d) = snap_standard_marker_mm(d1, d2) {
-                    candidates.push((i, j, skew, pt, std_d));
+                    let continuity = logical_ids(i, j).is_some_and(|pair| prior.contains(&pair));
+                    let score = skew
+                        - if continuity {
+                            TRACK_CONTINUITY_BONUS_MM
+                        } else {
+                            0.0
+                        };
+                    candidates.push((i, j, score, pt, std_d));
                 }
             }
         }
@@ -1054,7 +1498,7 @@ pub fn triangulate_stereo_markers_sized(
 
     // Reject ambiguous epipolar correspondences where another pair sharing `i` or `j`
     // is within `1.0 mm` skew, preventing hallucinated mid-air markers.
-    let mut surviving: Vec<(f64, StereoMarker3D)> = candidates
+    let mut surviving: Vec<(f64, StereoMarker3D, usize, usize)> = candidates
         .iter()
         .filter_map(|&(i, j, score, pt, std_d)| {
             if candidates.iter().any(|&(ii, jj, ss, _, _)| {
@@ -1068,6 +1512,8 @@ pub fn triangulate_stereo_markers_sized(
                     position_mm: pt,
                     diameter_mm: std_d,
                 },
+                i,
+                j,
             ))
         })
         .collect();
@@ -1075,16 +1521,22 @@ pub fn triangulate_stereo_markers_sized(
     // 3D minimum-separation deduplication: physical markers cannot overlap within 3 mm
     // (smallest marker diameter), preventing concentric duplicate detections.
     surviving.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<StereoMarker3D> = Vec::with_capacity(surviving.len());
-    for (_, m) in surviving {
+    let mut out: Vec<TrackedStereoMatch> = Vec::with_capacity(surviving.len());
+    for (_, m, i, j) in surviving {
         let too_close = out.iter().any(|k| {
-            let dx = m.position_mm[0] - k.position_mm[0];
-            let dy = m.position_mm[1] - k.position_mm[1];
-            let dz = m.position_mm[2] - k.position_mm[2];
+            let dx = m.position_mm[0] - k.marker.position_mm[0];
+            let dy = m.position_mm[1] - k.marker.position_mm[1];
+            let dz = m.position_mm[2] - k.marker.position_mm[2];
             dx * dx + dy * dy + dz * dz < 3.0 * 3.0
         });
         if !too_close {
-            out.push(m);
+            // Report indices in the caller's logical (IR1, IR2) order.
+            let (left, right) = if swapped { (j, i) } else { (i, j) };
+            out.push(TrackedStereoMatch {
+                marker: m,
+                left,
+                right,
+            });
         }
     }
     out
@@ -1100,10 +1552,20 @@ pub fn triangulate_stereo_markers(
     z_min_mm: f64,
     z_max_mm: f64,
 ) -> Vec<[f64; 3]> {
-    triangulate_stereo_markers_sized(ir1_blobs, ir2_blobs, cal, max_skew_mm, z_min_mm, z_max_mm)
-        .into_iter()
-        .map(|m| m.position_mm)
-        .collect()
+    triangulate_stereo_markers_sized_indexed(
+        ir1_blobs,
+        &[],
+        ir2_blobs,
+        &[],
+        &[],
+        cal,
+        max_skew_mm,
+        z_min_mm,
+        z_max_mm,
+    )
+    .into_iter()
+    .map(|m| m.marker.position_mm)
+    .collect()
 }
 
 #[cfg(test)]
@@ -1145,9 +1607,98 @@ mod tests {
             img[y * w + 100] = 240;
             img[y * w + 101] = 240;
         }
-        assert_eq!(detect_retro_markers(&img, w as u32, h as u32).len(), 3);
-        assert!(detect_retro_markers(&vec![90; w * h], w as u32, h as u32).is_empty());
+        assert_eq!(
+            detect_retro_markers(
+                &img,
+                w as u32,
+                h as u32,
+                &RetroDetectorTuning::default(),
+                StripeOrientation::Vertical
+            )
+            .len(),
+            3
+        );
+        assert!(
+            detect_retro_markers(
+                &vec![90; w * h],
+                w as u32,
+                h as u32,
+                &RetroDetectorTuning::default(),
+                StripeOrientation::Vertical
+            )
+            .is_empty()
+        );
     }
+
+    #[test]
+    fn retro_threshold_tuning_shifts_and_clamps() {
+        // Defaults reproduce the validated `mean + 14` clamped to [28, 175] behaviour.
+        assert_eq!(
+            retro_marker_threshold(&[50u8; 1024], &RetroDetectorTuning::default()),
+            64
+        );
+        assert_eq!(
+            retro_marker_threshold(&[10u8; 1024], &RetroDetectorTuning::default()),
+            28
+        );
+        assert_eq!(
+            retro_marker_threshold(&[200u8; 1024], &RetroDetectorTuning::default()),
+            175
+        );
+        // A per-unit offset shifts the threshold; the clamp still bounds it.
+        let shifted = RetroDetectorTuning {
+            threshold_offset_dn: 40,
+            ..RetroDetectorTuning::default()
+        };
+        assert_eq!(retro_marker_threshold(&[50u8; 1024], &shifted), 90);
+        assert_eq!(retro_marker_threshold(&[200u8; 1024], &shifted), 175);
+        let capped = RetroDetectorTuning {
+            threshold_max_dn: 80,
+            ..shifted
+        };
+        assert_eq!(retro_marker_threshold(&[50u8; 1024], &capped), 80);
+    }
+
+    #[test]
+    fn strip_laser_mask_respects_orientation() {
+        let (w, h) = (64usize, 64usize);
+        let mut mask = vec![0u8; w * h];
+        // Horizontal laser stripe: 4 px tall, full width.
+        for y in 30..34 {
+            for x in 0..w {
+                mask[y * w + x] = 1;
+            }
+        }
+        // Two round markers away from the stripe.
+        for (cx, cy) in [(16i32, 16i32), (48, 48)] {
+            for dy in -5..=5 {
+                for dx in -5..=5 {
+                    if dx * dx + dy * dy <= 25 {
+                        mask[((cy + dy) * w as i32 + cx + dx) as usize] = 1;
+                    }
+                }
+            }
+        }
+        let vertical = strip_laser_mask(&mask, w, h, StripeOrientation::Vertical, 6, 14);
+        assert_eq!(
+            vertical[32 * w + 32],
+            1,
+            "vertical pass must keep a horizontal stripe"
+        );
+        let horizontal = strip_laser_mask(&mask, w, h, StripeOrientation::Horizontal, 6, 14);
+        assert_eq!(
+            horizontal[32 * w + 32],
+            0,
+            "horizontal pass must sever a horizontal stripe"
+        );
+        assert_eq!(horizontal[16 * w + 16], 1, "marker blob must survive");
+        assert_eq!(horizontal[48 * w + 48], 1, "marker blob must survive");
+        let cross = strip_laser_mask(&mask, w, h, StripeOrientation::CrossGrid, 6, 14);
+        assert_eq!(cross[32 * w + 32], 0, "cross pass must sever it too");
+        assert_eq!(cross[16 * w + 16], 1);
+        assert_eq!(cross[48 * w + 48], 1);
+    }
+
     #[test]
     fn detect_retro_markers_finds_dots_and_rejects_laser_lines() {
         let (w, h) = (128u32, 128u32);
@@ -1169,8 +1720,80 @@ mod tests {
             img[y * w as usize + 100] = 240;
             img[y * w as usize + 101] = 240;
         }
-        let markers = detect_retro_markers(&img, w, h);
+        let markers = detect_retro_markers(
+            &img,
+            w,
+            h,
+            &RetroDetectorTuning::default(),
+            StripeOrientation::Vertical,
+        );
         assert_eq!(markers.len(), 3);
+    }
+
+    #[test]
+    fn merge_adjacent_coarse_boxes_unions_touching_fragments_and_keeps_separated_ones() {
+        let a = CoarseBox {
+            min_x: 10,
+            min_y: 10,
+            max_x: 13,
+            max_y: 13,
+            area: 12,
+        };
+        let b = CoarseBox {
+            min_x: 14,
+            min_y: 11,
+            max_x: 16,
+            max_y: 15,
+            area: 9,
+        };
+        let c = CoarseBox {
+            min_x: 18,
+            min_y: 11,
+            max_x: 19,
+            max_y: 12,
+            area: 3,
+        };
+        let d = CoarseBox {
+            min_x: 30,
+            min_y: 30,
+            max_x: 31,
+            max_y: 31,
+            area: 4,
+        };
+        let merged = merge_adjacent_coarse_boxes(&[a, b, c, d]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0],
+            CoarseBox {
+                min_x: 10,
+                min_y: 10,
+                max_x: 19,
+                max_y: 15,
+                area: 24
+            }
+        );
+        assert_eq!(merged[1], d);
+        assert!(merge_adjacent_coarse_boxes(&[]).is_empty());
+
+        // Fragments of one component split across a horizontal tile boundary touch exactly.
+        let top = CoarseBox {
+            min_x: 5,
+            min_y: 0,
+            max_x: 9,
+            max_y: 15,
+            area: 40,
+        };
+        let bottom = CoarseBox {
+            min_x: 6,
+            min_y: 16,
+            max_x: 8,
+            max_y: 30,
+            area: 30,
+        };
+        let merged = merge_adjacent_coarse_boxes(&[top, bottom]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].area, 70);
+        assert_eq!(merged[0].max_y, 30);
     }
 
     #[test]
@@ -1212,7 +1835,13 @@ mod tests {
             }
         }
 
-        let markers = detect_retro_markers(&img, w as u32, h as u32);
+        let markers = detect_retro_markers(
+            &img,
+            w as u32,
+            h as u32,
+            &RetroDetectorTuning::default(),
+            StripeOrientation::Vertical,
+        );
         assert_eq!(markers.len(), 2, "markers={markers:?}");
         let m1 = markers
             .iter()
@@ -1256,7 +1885,7 @@ mod nir_tests {
                 }
             }
         }
-        let markers = detect_nir_markers(&image, w as u32, h as u32);
+        let markers = detect_nir_markers(&image, w as u32, h as u32, None, 100.0, 550.0);
         assert_eq!(markers.len(), 2);
         assert!((markers[0].u - 180.0).abs() < 0.5);
         assert!((markers[1].u - 80.0).abs() < 0.5);
@@ -1293,6 +1922,10 @@ mod nir_tests {
             area_px: 79,
             peak_intensity: 200,
             circularity: 1.0,
+            // Equivalent-circle axes consistent with the disk area (shape data only;
+            // classification uses the tuned area/circularity proxy).
+            semi_major_px: (79.0 / std::f64::consts::PI).sqrt(),
+            semi_minor_px: (79.0 / std::f64::consts::PI).sqrt(),
         };
         let right = DetectedBlob {
             u: 200.0 + 250.0 - 1000.0 / 3.0,
@@ -1308,21 +1941,112 @@ mod nir_tests {
         assert!(triangulate_nir_markers(&[left], &[right, ambiguous], &cal).is_empty());
         let tiny = DetectedBlob {
             area_px: 4,
+            semi_major_px: (4.0 / std::f64::consts::PI).sqrt(),
+            semi_minor_px: (4.0 / std::f64::consts::PI).sqrt(),
             ..right
         };
         assert!(triangulate_nir_markers(&[left], &[tiny], &cal).is_empty());
     }
 
     #[test]
+    fn nir_continuity_bonus_resolves_toward_previous_pairing() {
+        let k = crate::CameraIntrinsics {
+            width: 640,
+            height: 480,
+            fx: 1000.0,
+            fy: 1000.0,
+            cx: 320.0,
+            cy: 240.0,
+        };
+        let mut cal = crate::ScannerCalibration {
+            ir1_intrinsics: k,
+            ir2_intrinsics: k,
+            rgb_intrinsics: k,
+            ir1_distortion: Default::default(),
+            ir2_distortion: Default::default(),
+            rgb_distortion: Default::default(),
+            ir1_to_ir2: Default::default(),
+            ir1_to_rgb: Default::default(),
+            laser_planes: Vec::new(),
+            imu: Default::default(),
+            frame_mapping: Default::default(),
+        };
+        cal.ir2_intrinsics.cx += 250.0;
+        cal.ir1_to_ir2.translation[0] = -100.0;
+        // One IR1 blob (track 7); two IR2 candidates at equal diameter (track 11 geometrically
+        // closer with dy 0.5, track 12 worse with dy 1.2). NMS alone keeps the closer one.
+        let left = [DetectedBlob {
+            u: 200.0,
+            v: 200.0,
+            area_px: 79,
+            peak_intensity: 200,
+            circularity: 1.0,
+            semi_major_px: (79.0 / std::f64::consts::PI).sqrt(),
+            semi_minor_px: (79.0 / std::f64::consts::PI).sqrt(),
+        }];
+        let near = DetectedBlob {
+            u: 200.0 + 250.0 - 1000.0 / 3.0,
+            v: 200.5,
+            ..left[0]
+        };
+        let far = DetectedBlob {
+            u: 200.0 + 250.0 - 1000.0 / 3.0,
+            v: 201.2,
+            ..left[0]
+        };
+        let right = [near, far];
+        let left_ids = [7u32];
+        let right_ids = [11u32, 12u32];
+
+        // No history: geometry wins, the near candidate is kept.
+        let plain =
+            triangulate_nir_markers_sized_tracked(&left, &left_ids, &right, &right_ids, &[], &cal);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(
+            plain[0].right, 0,
+            "without history the geometrically closer blob wins"
+        );
+
+        // History pairs track 7 with the far blob (index 1): the 1.5 px continuity bonus
+        // outweighs the 0.7 px geometric disadvantage and flips the assignment.
+        let paired = triangulate_nir_markers_sized_tracked(
+            &left,
+            &left_ids,
+            &right,
+            &right_ids,
+            &[(7, 12)],
+            &cal,
+        );
+        assert_eq!(paired.len(), 1);
+        assert_eq!(
+            paired[0].right, 1,
+            "continuity should resolve toward the previous pairing"
+        );
+        assert_eq!(paired[0].left, 0);
+
+        // A history entry for the other blob must not distort the geometric result.
+        let other = triangulate_nir_markers_sized_tracked(
+            &left,
+            &left_ids,
+            &right,
+            &right_ids,
+            &[(7, 11)],
+            &cal,
+        );
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].right, 0);
+    }
+
+    #[test]
     fn nir_rejects_empty_truncated_and_speckle_only_images() {
-        assert!(detect_nir_markers(&[], 1280, 800).is_empty());
+        assert!(detect_nir_markers(&[], 1280, 800, None, 100.0, 550.0).is_empty());
         let mut image = vec![15; 100 * 100];
         for y in (0..100).step_by(8) {
             for x in (0..100).step_by(8) {
                 image[y * 100 + x] = 255;
             }
         }
-        assert!(detect_nir_markers(&image, 100, 100).is_empty());
+        assert!(detect_nir_markers(&image, 100, 100, None, 100.0, 550.0).is_empty());
     }
 
     #[test]
@@ -1377,6 +2101,8 @@ mod nir_tests {
             area_px: 220,
             peak_intensity: 200,
             circularity: 0.95,
+            semi_major_px: (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+            semi_minor_px: 0.95 * (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
         };
         let raw_cam2 = DetectedBlob {
             u: (k1.width - 1) as f64 - u1,
@@ -1384,18 +2110,414 @@ mod nir_tests {
             area_px: 220,
             peak_intensity: 200,
             circularity: 0.95,
+            semi_major_px: (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+            semi_minor_px: 0.95 * (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
         };
-        let out = triangulate_stereo_markers_sized(&[raw_cam1], &[raw_cam2], &cal, 0.5, 100.0, 600.0);
+        let sized = |l: &[DetectedBlob], r: &[DetectedBlob]| {
+            triangulate_stereo_markers_sized_indexed(l, &[], r, &[], &[], &cal, 0.5, 100.0, 600.0)
+                .into_iter()
+                .map(|m| m.marker)
+                .collect::<Vec<_>>()
+        };
+        let out = sized(&[raw_cam1], &[raw_cam2]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].diameter_mm, 3.0);
         for axis in 0..3 {
             assert!((out[0].position_mm[axis] - pt[axis]).abs() < 1e-6);
         }
 
-        let big1 = DetectedBlob { area_px: 950, ..raw_cam1 };
-        let big2 = DetectedBlob { area_px: 950, ..raw_cam2 };
-        let out_big = triangulate_stereo_markers_sized(&[big1], &[big2], &cal, 0.5, 100.0, 600.0);
+        // True 6.0 mm marker at z=320, fx=2100, circ=0.95 -> area ≈ 1157 px.
+        let big_axes = (1157.0 / (std::f64::consts::PI * 0.95)).sqrt();
+        let big1 = DetectedBlob {
+            area_px: 1157,
+            semi_major_px: big_axes,
+            semi_minor_px: 0.95 * big_axes,
+            ..raw_cam1
+        };
+        let big2 = DetectedBlob {
+            area_px: 1157,
+            semi_major_px: big_axes,
+            semi_minor_px: 0.95 * big_axes,
+            ..raw_cam2
+        };
+        let out_big = sized(&[big1], &[big2]);
         assert_eq!(out_big.len(), 1);
         assert_eq!(out_big[0].diameter_mm, 6.0);
+
+        // CBR1 calibration board dots (5.0 mm small -> ~803 px, bloomed 5.4 mm -> ~937 px,
+        // and 10.0 mm large -> ~3213 px) must be rejected in normal scan mode.
+        for calib_area in [803u32, 937, 3213] {
+            let axes = (f64::from(calib_area) / (std::f64::consts::PI * 0.95)).sqrt();
+            let c1 = DetectedBlob {
+                area_px: calib_area,
+                semi_major_px: axes,
+                semi_minor_px: 0.95 * axes,
+                ..raw_cam1
+            };
+            let c2 = DetectedBlob {
+                area_px: calib_area,
+                semi_major_px: axes,
+                semi_minor_px: 0.95 * axes,
+                ..raw_cam2
+            };
+            assert!(
+                sized(&[c1], &[c2]).is_empty(),
+                "calibration board dot (area={calib_area}) should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_indexed_reports_logical_indices_under_swapped_mapping() {
+        let k1 = crate::CameraIntrinsics {
+            width: 1920,
+            height: 1200,
+            fx: 2100.0,
+            fy: 2100.0,
+            cx: 974.0,
+            cy: 610.0,
+        };
+        let k2 = crate::CameraIntrinsics {
+            width: 1920,
+            height: 1200,
+            fx: 2098.0,
+            fy: 2098.0,
+            cx: 954.0,
+            cy: 599.0,
+        };
+        let cal = crate::ScannerCalibration {
+            ir1_intrinsics: k1,
+            ir2_intrinsics: k2,
+            rgb_intrinsics: k1,
+            ir1_distortion: Default::default(),
+            ir2_distortion: Default::default(),
+            rgb_distortion: Default::default(),
+            ir1_to_ir2: crate::RigidTransform {
+                translation: [-130.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ir1_to_rgb: Default::default(),
+            laser_planes: Vec::new(),
+            imu: Default::default(),
+            frame_mapping: crate::StereoFrameMapping {
+                swap_cameras: true,
+                flip_x: true,
+            },
+        };
+        // Two well-separated 3 mm markers; stream 1 carries the flipped IR2 view, stream 2 the
+        // flipped IR1 view (swap_cameras semantics).
+        let pts = [[15.0, -40.0, 320.0], [60.0, 10.0, 340.0]];
+        let mut stream1 = Vec::new();
+        let mut stream2 = Vec::new();
+        for pt in pts {
+            let (u1, v1) = crate::geometry::project_point(pt, &k1, &cal.ir1_distortion).unwrap();
+            let (u2, v2) = crate::geometry::project_point(
+                cal.ir1_to_ir2.transform_point(pt),
+                &k2,
+                &cal.ir2_distortion,
+            )
+            .unwrap();
+            stream1.push(DetectedBlob {
+                u: (k2.width - 1) as f64 - u2,
+                v: v2,
+                area_px: 220,
+                peak_intensity: 200,
+                circularity: 0.95,
+                semi_major_px: (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+                semi_minor_px: 0.95 * (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+            });
+            stream2.push(DetectedBlob {
+                u: (k1.width - 1) as f64 - u1,
+                v: v1,
+                area_px: 220,
+                peak_intensity: 200,
+                circularity: 0.95,
+                semi_major_px: (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+                semi_minor_px: 0.95 * (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
+            });
+        }
+        let ir1_ids = [5u32, 6];
+        let ir2_ids = [9u32, 10];
+        let out = triangulate_stereo_markers_sized_indexed(
+            &stream1,
+            &ir1_ids,
+            &stream2,
+            &ir2_ids,
+            &[],
+            &cal,
+            0.5,
+            100.0,
+            600.0,
+        );
+        assert_eq!(out.len(), 2);
+        for m in &out {
+            // Indices must address the caller's logical slices, not the internal camera order.
+            assert!(m.left < stream1.len() && m.right < stream2.len());
+            let expected = pts[m.left];
+            for axis in 0..3 {
+                assert!(
+                    (m.marker.position_mm[axis] - expected[axis]).abs() < 1e-6,
+                    "match {} axis {axis} drifted from its logical blob",
+                    m.marker.position_mm[2]
+                );
+            }
+        }
+        // A valid history (stream-1 track 5 ↔ stream-2 track 9 for marker 0, in caller
+        // argument order) must not change the unambiguous result.
+        let with_prior = triangulate_stereo_markers_sized_indexed(
+            &stream1,
+            &ir1_ids,
+            &stream2,
+            &ir2_ids,
+            &[(5, 9)],
+            &cal,
+            0.5,
+            100.0,
+            600.0,
+        );
+        assert_eq!(with_prior.len(), out.len());
+        let mut pairs_out: Vec<(usize, usize)> = out.iter().map(|m| (m.left, m.right)).collect();
+        let mut pairs_prior: Vec<(usize, usize)> =
+            with_prior.iter().map(|m| (m.left, m.right)).collect();
+        pairs_out.sort();
+        pairs_prior.sort();
+        assert_eq!(pairs_prior, pairs_out);
+    }
+
+    #[test]
+    fn nir_rejects_calibration_board_5mm_and_10mm_dots() {
+        let k = crate::CameraIntrinsics {
+            width: 640,
+            height: 480,
+            fx: 1000.0,
+            fy: 1000.0,
+            cx: 320.0,
+            cy: 240.0,
+        };
+        let mut cal = crate::ScannerCalibration {
+            ir1_intrinsics: k,
+            ir2_intrinsics: k,
+            rgb_intrinsics: k,
+            ir1_distortion: Default::default(),
+            ir2_distortion: Default::default(),
+            rgb_distortion: Default::default(),
+            ir1_to_ir2: Default::default(),
+            ir1_to_rgb: Default::default(),
+            laser_planes: Vec::new(),
+            imu: Default::default(),
+            frame_mapping: Default::default(),
+        };
+        cal.ir2_intrinsics.cx += 250.0;
+        cal.ir1_to_ir2.translation[0] = -100.0;
+        // At z = 300 mm, fx = 1000: area(d) = pi * (d * 1000 / 600)^2
+        // 3 mm -> 79 px, 5 mm -> 218 px, 5.4 mm (bloomed) -> 254 px, 6 mm -> 314 px, 10 mm -> 873 px
+        let mk_pair = |area_px: u32| {
+            let l = DetectedBlob {
+                u: 200.0,
+                v: 200.0,
+                area_px,
+                peak_intensity: 200,
+                circularity: 1.0,
+                semi_major_px: (f64::from(area_px) / std::f64::consts::PI).sqrt(),
+                semi_minor_px: (f64::from(area_px) / std::f64::consts::PI).sqrt(),
+            };
+            let r = DetectedBlob {
+                u: 200.0 + 250.0 - 1000.0 / 3.0,
+                ..l
+            };
+            (l, r)
+        };
+        for (area_px, expected_d) in [(79, 3.0), (314, 6.0)] {
+            let (l, r) = mk_pair(area_px);
+            let out = triangulate_nir_markers_sized_tracked(&[l], &[], &[r], &[], &[], &cal)
+                .into_iter()
+                .map(|m| m.marker)
+                .collect::<Vec<_>>();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].diameter_mm, expected_d);
+        }
+        for calib_area in [218u32, 254, 873] {
+            let (l, r) = mk_pair(calib_area);
+            assert!(
+                triangulate_nir_markers_sized_tracked(&[l], &[], &[r], &[], &[], &cal).is_empty(),
+                "NIR calibration board dot (area={calib_area}) should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn nir_dark_ring_rejects_bright_glint_without_border_and_keeps_speckled_marker() {
+        let (w, h) = (320usize, 200usize);
+        let mut image = vec![20u8; w * h];
+        // 1. Valid marker at (80, 100): bright disk (r=9, 140 DN) surrounded by dark border (20 DN)
+        //    plus projected NIR speckles landing on the dark border.
+        // 2. Low-contrast glare patch at (220, 100): 46 DN core (r=9, above threshold=40) inside a
+        //    38 DN surrounding surface (r=24) with no dark border ring -> must be rejected.
+        for y in 0..h {
+            for x in 0..w {
+                let d1 = (x as i32 - 80).pow(2) + (y as i32 - 100).pow(2);
+                if d1 <= 9 * 9 {
+                    image[y * w + x] = 140;
+                } else if x % 9 < 2 && y % 9 < 2 {
+                    image[y * w + x] = 220;
+                }
+                let d2 = (x as i32 - 220).pow(2) + (y as i32 - 100).pow(2);
+                if d2 <= 9 * 9 {
+                    image[y * w + x] = 46;
+                } else if d2 <= 24 * 24 {
+                    image[y * w + x] = 38;
+                }
+            }
+        }
+        let markers = detect_nir_markers(&image, w as u32, h as u32, None, 100.0, 550.0);
+        assert_eq!(
+            markers.len(),
+            1,
+            "expected only bordered marker, got {markers:?}"
+        );
+        assert!((markers[0].u - 80.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn nir_detects_bright_marker_with_lit_dark_border_next_to_bright_surface() {
+        let (w, h) = (320usize, 200usize);
+        let mut image = vec![15u8; w * h];
+        // Bright foreground object (160 DN) with a marker whose black border is 55 DN (above the
+        // low global threshold 40) and reflective core is 240 DN.
+        for y in 30..170 {
+            for x in 100..220 {
+                image[y * w + x] = 160;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let d2 = (x as i32 - 160).pow(2) + (y as i32 - 100).pow(2);
+                if d2 <= 8 * 8 {
+                    image[y * w + x] = 240;
+                } else if d2 <= 18 * 18 {
+                    image[y * w + x] = 55;
+                }
+            }
+        }
+        let markers = detect_nir_markers(&image, w as u32, h as u32, None, 100.0, 550.0);
+        assert_eq!(markers.len(), 1, "expected 1 marker, got {markers:?}");
+        assert!((markers[0].u - 160.0).abs() < 0.5);
+        assert!((markers[0].v - 100.0).abs() < 0.5);
+    }
+
+    /// Synthetic calibration carrying the given IR1 focal length, for exercising the physical
+    /// size gate's per-unit fx path without a factory calibration file.
+    fn nir_gate_cal(fx: f64) -> crate::ScannerCalibration {
+        let k = crate::CameraIntrinsics {
+            width: 1280,
+            height: 800,
+            fx,
+            fy: fx,
+            cx: 640.0,
+            cy: 400.0,
+        };
+        crate::ScannerCalibration {
+            ir1_intrinsics: k,
+            ir2_intrinsics: k,
+            rgb_intrinsics: k,
+            ir1_distortion: Default::default(),
+            ir2_distortion: Default::default(),
+            rgb_distortion: Default::default(),
+            ir1_to_ir2: Default::default(),
+            ir1_to_rgb: Default::default(),
+            laser_planes: Vec::new(),
+            imu: Default::default(),
+            frame_mapping: Default::default(),
+        }
+    }
+
+    #[test]
+    fn nir_detects_six_near_markers_past_the_legacy_px_area_cap() {
+        // Reproduces the 3/6 probe: a 6 mm disk at 150 mm spans ~3600 px² at fx ≈ 1681, which the
+        // former fixed 2000 px² cap dropped. The physical gate must keep all six.
+        let (w, h) = (1280usize, 800usize);
+        let mut image = vec![15u8; w * h];
+        let cal = nir_gate_cal(1681.0);
+        let centers = [
+            (200i32, 200i32),
+            (500, 200),
+            (800, 200),
+            (1100, 200),
+            (350, 560),
+            (950, 560),
+        ];
+        for &(cx, cy) in &centers {
+            for y in 0..h {
+                for x in 0..w {
+                    if (x as i32 - cx).pow(2) + (y as i32 - cy).pow(2) <= 34 * 34 {
+                        image[y * w + x] = 200;
+                    }
+                }
+            }
+        }
+        let markers = detect_nir_markers(&image, w as u32, h as u32, Some(&cal), 100.0, 550.0);
+        assert_eq!(markers.len(), 6, "got {markers:?}");
+        for (m, (cx, cy)) in markers.iter().zip(centers) {
+            assert!((m.u - cx as f64).abs() < 1.5, "u {} vs {cx}", m.u);
+            assert!((m.v - cy as f64).abs() < 1.5, "v {} vs {cy}", m.v);
+        }
+    }
+
+    #[test]
+    fn nir_size_gate_keeps_far_small_marker_at_physical_floor() {
+        // A 3 mm disk at the far envelope edge (550 mm) is ~25 px² after the 5×5 opening at
+        // fx 1200 — below the former fixed 40 px² min area but above the physical floor. It must
+        // survive detection.
+        let (w, h) = (640usize, 480usize);
+        let mut image = vec![15u8; w * h];
+        let cal = nir_gate_cal(1200.0);
+        let r = NIR_MARKER_MIN_DIAMETER_MM * 1200.0 / (2.0 * 550.0); // 3.27 px radius
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 - 320.0;
+                let dy = y as f64 - 240.0;
+                if (dx * dx + dy * dy).sqrt() <= r {
+                    image[y * w + x] = 200;
+                }
+            }
+        }
+        let markers = detect_nir_markers(&image, w as u32, h as u32, Some(&cal), 100.0, 550.0);
+        assert_eq!(markers.len(), 1, "got {markers:?}");
+        assert!((markers[0].u - 320.0).abs() < 1.0);
+        assert!((markers[0].v - 240.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn nir_near_marker_on_bright_foreground_is_kept_and_background_suppressed() {
+        // A bright foreground (160 DN) must not become a blob once the area cap widens to the
+        // physical 6 mm size: its own level raises the local threshold above it. Two near 6 mm
+        // markers (dark border, 240 DN core) on top of it must still be detected.
+        let (w, h) = (640usize, 480usize);
+        let mut image = vec![15u8; w * h];
+        for y in 80..400 {
+            for x in 150..500 {
+                image[y * w + x] = 160;
+            }
+        }
+        let cal = nir_gate_cal(1681.0);
+        // 6 mm at ~194 mm, fx 1681 -> radius 26 px; dark border to r=44 keeps the ring dark.
+        for &(cx, cy) in &[(260i32, 180i32), (400, 300)] {
+            for y in 0..h {
+                for x in 0..w {
+                    let d = (x as i32 - cx).pow(2) + (y as i32 - cy).pow(2);
+                    if d <= 26 * 26 {
+                        image[y * w + x] = 240;
+                    } else if d <= 44 * 44 {
+                        image[y * w + x] = 55;
+                    }
+                }
+            }
+        }
+        let markers = detect_nir_markers(&image, w as u32, h as u32, Some(&cal), 100.0, 550.0);
+        assert_eq!(markers.len(), 2, "got {markers:?}");
+        assert!((markers[0].u - 260.0).abs() < 1.5);
+        assert!((markers[0].v - 180.0).abs() < 1.5);
+        assert!((markers[1].u - 400.0).abs() < 1.5);
+        assert!((markers[1].v - 300.0).abs() < 1.5);
     }
 }

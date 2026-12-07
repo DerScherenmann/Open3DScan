@@ -115,13 +115,9 @@ impl MeshPanel {
                 0.05..=2.0,
                 |v| format!("{v:.2} mm"),
             );
-            labeled_slider(
-                ui,
-                "Octree Depth",
-                &mut self.poisson_depth,
-                6..=11,
-                |v| format!("{v}"),
-            );
+            labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, 6..=11, |v| {
+                format!("{v}")
+            });
             ui.checkbox(&mut self.watertight, "Watertight Surface");
             ui.add_space(5.0);
             if primary_button(ui, "Fuse & Generate Mesh", active_cloud.is_some()).clicked()
@@ -195,20 +191,12 @@ impl MeshPanel {
                 }
             }
             if self.smooth_preset == SmoothPreset::Custom {
-                labeled_slider(
-                    ui,
-                    "Iterations",
-                    &mut self.smooth_iterations,
-                    1..=30,
-                    |v| format!("{v}"),
-                );
-                labeled_slider(
-                    ui,
-                    "Lambda",
-                    &mut self.smooth_lambda,
-                    0.1..=0.8,
-                    |v| format!("{v:.2}"),
-                );
+                labeled_slider(ui, "Iterations", &mut self.smooth_iterations, 1..=30, |v| {
+                    format!("{v}")
+                });
+                labeled_slider(ui, "Lambda", &mut self.smooth_lambda, 0.1..=0.8, |v| {
+                    format!("{v:.2}")
+                });
             }
             ui.add_space(4.0);
             if secondary_button(

@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use scan_api::{
-    DiscoveredScannerInfo, ScanMode, ScannerCapabilities, ScannerId, TrackingMode,
-};
+use scan_api::{DiscoveredScannerInfo, ScanMode, ScannerCapabilities, ScannerId, TrackingMode};
 use scan_cal::ScannerCalibration;
 use scan_cal::orbbec_flash::{nir_stereo_calibration, parse_laser_flash_blob};
 
@@ -36,40 +34,43 @@ use crate::transport::usb::UsbDeviceInfo;
 use crate::transport::v4l2::{FOURCC_GREY, FOURCC_MJPG, FOURCC_YUYV, V4l2Camera};
 use crate::transport::xu::XuHandle;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ModeSpec {
     pub scan_mode: ScanMode,
     pub work_mode: WorkMode,
+    pub work_mode_name: String,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub depth_min_mm: f32,
+    pub depth_max_mm: f32,
 }
 
 #[derive(Debug, Clone)]
 pub struct OrbbecScannerSpec {
-    pub driver_id: &'static str,
-    pub display_name: &'static str,
+    pub driver_id: String,
+    pub display_name: String,
     pub vid: u16,
     /// Matched USB Product IDs (empty slice disables USB matching for template-only specs).
-    pub pids: &'static [u16],
+    pub pids: Vec<u16>,
     /// Safety gate: only `true` for live-verified hardware protocols.
     pub verified: bool,
     pub xu_unit_id: u8,
-    pub ir1_ifaces: &'static [u8],
-    pub ir2_ifaces: &'static [u8],
-    pub rgb_ifaces: &'static [u8],
+    pub ir1_ifaces: Vec<u8>,
+    pub ir2_ifaces: Vec<u8>,
+    pub rgb_ifaces: Vec<u8>,
     pub hid_interface: Option<u8>,
     pub laser_flash_addr: u32,
     pub laser_flash_len: usize,
     pub mode_switch_settle_ms: u64,
-    pub modes: &'static [ModeSpec],
+    pub modes: Vec<ModeSpec>,
     pub capabilities: ScannerCapabilities,
     pub default_overrides: ScannerComputeOverrides,
 }
 
 impl OrbbecScannerSpec {
     pub fn mode_spec(&self, mode: ScanMode) -> Option<ModeSpec> {
-        self.modes.iter().copied().find(|m| m.scan_mode == mode)
+        self.modes.iter().find(|m| m.scan_mode == mode).cloned()
     }
 }
 
@@ -115,8 +116,8 @@ impl OrbbecFamilyDriver {
 }
 
 impl ScannerDriver for OrbbecFamilyDriver {
-    fn driver_id(&self) -> &'static str {
-        self.spec.driver_id
+    fn driver_id(&self) -> &str {
+        &self.spec.driver_id
     }
 
     fn matches(&self, usb: &UsbDeviceInfo) -> bool {
@@ -161,7 +162,7 @@ impl ScannerDriver for OrbbecFamilyDriver {
         Ok(DiscoveredScanner {
             info: DiscoveredScannerInfo {
                 id: ScannerId(usb.stable_id()),
-                driver_id: self.spec.driver_id.to_string(),
+                driver_id: self.spec.driver_id.clone(),
                 product_name,
                 usb_speed_mbps: usb.speed_mbps.clone(),
                 verified: self.spec.verified,
@@ -184,10 +185,12 @@ impl ScannerDriver for OrbbecFamilyDriver {
         let ir1 = dev
             .camera(CameraRole::Ir1)
             .ok_or_else(|| "IR1 camera missing".to_string())?;
-        let mode_spec = self
-            .spec
-            .mode_spec(mode)
-            .ok_or_else(|| format!("Scan mode {mode:?} unsupported by {}", self.spec.display_name))?;
+        let mode_spec = self.spec.mode_spec(mode).ok_or_else(|| {
+            format!(
+                "Scan mode {mode:?} unsupported by {}",
+                self.spec.display_name
+            )
+        })?;
         let xu = XuHandle::open(&ir1.dev_path).map_err(|e| e.to_string())?;
         let client = OrbbecXuClient::with_unit(&xu, self.spec.xu_unit_id);
 
@@ -245,6 +248,12 @@ impl ScannerDriver for OrbbecFamilyDriver {
 
     fn compute_overrides(&self, mode: ScanMode) -> ScannerComputeOverrides {
         let mut o = self.spec.default_overrides.clone();
+        if let Some(ms) = self.spec.mode_spec(mode)
+            && matches!(mode, ScanMode::NirStructuredLight | ScanMode::NirBinned)
+        {
+            o.nir_z_min_mm = ms.depth_min_mm;
+            o.nir_z_max_mm = ms.depth_max_mm;
+        }
         match mode {
             ScanMode::BlueLaser7Line => {
                 o.marker_use_nir_detector = false;
@@ -256,11 +265,15 @@ impl ScannerDriver for OrbbecFamilyDriver {
             }
             ScanMode::NirStructuredLight => {
                 o.marker_use_nir_detector = true;
-                o.nir_stride = 20;
+                o.nir_stride = 4;
+                o.nir_min_zncc = 0.72;
+                o.nir_min_separation = 0.05;
             }
             ScanMode::NirBinned => {
                 o.marker_use_nir_detector = true;
-                o.nir_stride = 12;
+                o.nir_stride = 3;
+                o.nir_min_zncc = 0.72;
+                o.nir_min_separation = 0.05;
             }
         }
         o
@@ -272,6 +285,7 @@ type SharedSink = Arc<Mutex<Option<RecordSink>>>;
 enum UsbCtrlCmd {
     ExposureUs(u32),
     Gain(u32),
+    LedLevel(u8),
     Stop,
 }
 
@@ -337,9 +351,8 @@ impl OrbbecSession {
 
         let enable_blue_markers = cfg.tracking_mode == TrackingMode::Marker;
         let enable_white_leds = cfg.enable_rgb || cfg.tracking_mode == TrackingMode::Texture;
-        let stream_rgb = enable_white_leds
-            && spec.capabilities.has_rgb
-            && dev.camera(CameraRole::Rgb).is_some();
+        let stream_rgb =
+            enable_white_leds && spec.capabilities.has_rgb && dev.camera(CameraRole::Rgb).is_some();
 
         let ir2_path = dev
             .camera(CameraRole::Ir2)
@@ -364,6 +377,8 @@ impl OrbbecSession {
             recorder: Arc::new(Mutex::new(None)),
         };
 
+        let laser_mode = mode_spec.work_mode == WorkMode::LaserLines;
+
         // Dedicated async USB control worker so exposure/gain XU/V4L2 ioctls never block tracking.
         // Keeps device handles open and stamps `ctrl_settle_until_us` AFTER each ioctl completes
         // so torn sensor/V4L2 ring transition frames are reliably skipped from preview and fusion.
@@ -382,10 +397,12 @@ impl OrbbecSession {
                         while let Ok(first) = ctrl_rx.recv() {
                             let mut latest_exp = None;
                             let mut latest_gain = None;
+                            let mut latest_led = None;
                             let mut stop_now = false;
                             let mut apply = |cmd: UsbCtrlCmd| match cmd {
                                 UsbCtrlCmd::ExposureUs(us) => latest_exp = Some(us),
                                 UsbCtrlCmd::Gain(g) => latest_gain = Some(g),
+                                UsbCtrlCmd::LedLevel(lvl) => latest_led = Some(lvl),
                                 UsbCtrlCmd::Stop => stop_now = true,
                             };
                             apply(first);
@@ -395,15 +412,31 @@ impl OrbbecSession {
                             if stop_now {
                                 break;
                             }
-                            let mut wrote = false;
+                            let mut exp_wrote = false;
                             if let Some(us) = latest_exp {
+                                if !laser_mode {
+                                    // NIR speckle modes expose sensor exposure via V4L2
+                                    // `exposure_time_absolute` (100..=3000 µs) on IR1; IR2 slaves.
+                                    if ir1_cam.is_none() {
+                                        ir1_cam = V4l2Camera::open(&ir1_ctrl).ok();
+                                    }
+                                    if let Some(ref c1) = ir1_cam {
+                                        if c1.set_exposure_absolute(us.clamp(100, 3000)).is_ok() {
+                                            exp_wrote = true;
+                                        } else {
+                                            ir1_cam = None;
+                                        }
+                                    }
+                                }
                                 if xu_handle.is_none() {
                                     xu_handle = XuHandle::open(&ir1_ctrl).ok();
                                 }
                                 if let Some(ref xu) = xu_handle {
                                     let c = OrbbecXuClient::with_unit(xu, unit_id);
                                     if c.set_int(PROP_LASER_EXPOSURE, us as i32).is_ok() {
-                                        wrote = true;
+                                        if laser_mode {
+                                            exp_wrote = true;
+                                        }
                                     } else {
                                         xu_handle = None;
                                     }
@@ -413,25 +446,32 @@ impl OrbbecSession {
                                 if ir1_cam.is_none() {
                                     ir1_cam = V4l2Camera::open(&ir1_ctrl).ok();
                                 }
-                                if let Some(ref c1) = ir1_cam {
-                                    if c1.set_gain(g).is_ok() {
-                                        wrote = true;
-                                    } else {
-                                        ir1_cam = None;
-                                    }
+                                if let Some(ref c1) = ir1_cam
+                                    && c1.set_gain(g).is_err()
+                                {
+                                    ir1_cam = None;
                                 }
                                 if ir2_cam.is_none() {
                                     ir2_cam = V4l2Camera::open(&ir2_ctrl).ok();
                                 }
-                                if let Some(ref c2) = ir2_cam {
-                                    if c2.set_gain(g).is_ok() {
-                                        wrote = true;
-                                    } else {
-                                        ir2_cam = None;
+                                if let Some(ref c2) = ir2_cam
+                                    && c2.set_gain(g).is_err()
+                                {
+                                    ir2_cam = None;
+                                }
+                            }
+                            if let Some(lvl) = latest_led {
+                                if xu_handle.is_none() {
+                                    xu_handle = XuHandle::open(&ir1_ctrl).ok();
+                                }
+                                if let Some(ref xu) = xu_handle {
+                                    let c = OrbbecXuClient::with_unit(xu, unit_id);
+                                    if c.set_int(PROP_LED_LEVEL, i32::from(lvl.min(6))).is_err() {
+                                        xu_handle = None;
                                     }
                                 }
                             }
-                            if wrote {
+                            if exp_wrote {
                                 ctrl_settle_until_us
                                     .fetch_max(monotonic_us() + settle_us, Ordering::Release);
                             }
@@ -441,7 +481,7 @@ impl OrbbecSession {
             );
         }
 
-        client.set_work_mode(mode_spec.work_mode)?;
+        client.set_work_mode_by_name(&mode_spec.work_mode_name, mode_spec.work_mode)?;
         thread::sleep(std::time::Duration::from_millis(spec.mode_switch_settle_ms));
 
         for (prop, value) in [
@@ -461,10 +501,12 @@ impl OrbbecSession {
 
         let paths = vec![(true, ir1_path), (false, ir2_path)];
         let (ready_tx, ready_rx) = mpsc::channel();
-        let laser_mode = mode_spec.work_mode == WorkMode::LaserLines;
 
         for (ir1, path) in paths {
             let cam = V4l2Camera::open(&path)?;
+            if !laser_mode && ir1 {
+                let _ = cam.set_exposure_absolute(cfg.exposure_us.clamp(100, 3000));
+            }
             if cfg.gain > 0 {
                 let _ = cam.set_gain(cfg.gain);
             }
@@ -589,19 +631,21 @@ impl OrbbecSession {
                         let _ = ready.send(());
                         first = false;
                     }
-                    record(
-                        &recorder,
-                        &health,
-                        CaptureRecord {
-                            kind: 3,
-                            width: 1280,
-                            height: 800,
-                            fourcc: FOURCC_YUYV,
-                            sequence: frame.sequence,
-                            timestamp_us: frame.timestamp_us,
-                            payload: frame.data.clone(),
-                        },
-                    );
+                    if recorder.lock().unwrap().is_some() {
+                        record(
+                            &recorder,
+                            &health,
+                            CaptureRecord {
+                                kind: 3,
+                                width: 1280,
+                                height: 800,
+                                fourcc: FOURCC_YUYV,
+                                sequence: frame.sequence,
+                                timestamp_us: frame.timestamp_us,
+                                payload: frame.data.clone(),
+                            },
+                        );
+                    }
                     if frame.data.len() != 1280 * 800 * 2 {
                         health.lock().unwrap().rejected_frames += 1;
                         return;
@@ -631,9 +675,9 @@ impl OrbbecSession {
             {
                 let fatal = session.health.lock().unwrap().fatal_error.clone();
                 let detail = match fatal {
-                    Some(err) => format!(
-                        "Camera startup timed out ({got}/{expected_cams} ready): {err}"
-                    ),
+                    Some(err) => {
+                        format!("Camera startup timed out ({got}/{expected_cams} ready): {err}")
+                    }
                     None => format!(
                         "Camera startup timed out before first frame ({got}/{expected_cams} ready)"
                     ),
@@ -783,7 +827,8 @@ impl ScannerSession for OrbbecSession {
     }
 
     fn set_led_level(&self, level: u8) -> io::Result<()> {
-        self.with_xu(|c| c.set_int(PROP_LED_LEVEL, level.min(6) as i32))
+        let _ = self.ctrl_tx.try_send(UsbCtrlCmd::LedLevel(level.min(6)));
+        Ok(())
     }
 
     fn set_record_sink(&self, sink: Option<RecordSink>) {
@@ -825,140 +870,14 @@ fn cstr(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).trim().to_string()
 }
 
-/// Template specs for sibling Creality/Orbbec scanners (`verified: false` until live recon).
-///
-/// PIDs are left empty until verified via `lsusb -v` / `usbmon` captures so unverified hardware
-/// is never sent unsafe control transfers.
+/// Sibling Creality/Orbbec scanner specs loaded from the static device profiles file
+/// (`profiles/orbbec_scanners.toml`). All sibling models are gated with `verified: false`
+/// (read-only USB discovery & probing only) until verified on live hardware.
 pub fn creality_sibling_specs() -> Vec<OrbbecScannerSpec> {
-    static CROSS_AND_NIR_MODES: &[ModeSpec] = &[
-        ModeSpec {
-            scan_mode: ScanMode::BlueLaser7Line,
-            work_mode: WorkMode::LaserLines,
-            width: 1920,
-            height: 1200,
-            fps: 50,
-        },
-        ModeSpec {
-            scan_mode: ScanMode::BlueLaserCrossLines,
-            work_mode: WorkMode::LaserLines,
-            width: 1920,
-            height: 1200,
-            fps: 50,
-        },
-        ModeSpec {
-            scan_mode: ScanMode::NirStructuredLight,
-            work_mode: WorkMode::ChipScaleSpeckle,
-            width: 1280,
-            height: 800,
-            fps: 30,
-        },
-    ];
-    static NIR_ONLY_MODES: &[ModeSpec] = &[
-        ModeSpec {
-            scan_mode: ScanMode::NirStructuredLight,
-            work_mode: WorkMode::ChipScaleSpeckle,
-            width: 1280,
-            height: 800,
-            fps: 30,
-        },
-        ModeSpec {
-            scan_mode: ScanMode::NirBinned,
-            work_mode: WorkMode::SensorBinnedSpeckle,
-            width: 960,
-            height: 600,
-            fps: 50,
-        },
-    ];
-
-    vec![
-        OrbbecScannerSpec {
-            driver_id: "creality-raptor-pro",
-            display_name: "CR-Scan Raptor Pro",
-            vid: 0x2bc5,
-            pids: &[],
-            verified: false,
-            xu_unit_id: 4,
-            ir1_ifaces: &[0, 1],
-            ir2_ifaces: &[2, 3],
-            rgb_ifaces: &[4, 5],
-            hid_interface: Some(6),
-            laser_flash_addr: 0x0020_0000,
-            laser_flash_len: 16_384,
-            mode_switch_settle_ms: 360,
-            modes: CROSS_AND_NIR_MODES,
-            capabilities: ScannerCapabilities {
-                supported_modes: vec![
-                    ScanMode::BlueLaser7Line,
-                    ScanMode::BlueLaserCrossLines,
-                    ScanMode::NirStructuredLight,
-                ],
-                working_distance_mm: [150.0, 400.0],
-                distance_bar_range_mm: [100.0, 500.0],
-                ..ScannerCapabilities::default()
-            },
-            default_overrides: ScannerComputeOverrides::default(),
-        },
-        OrbbecScannerSpec {
-            driver_id: "creality-otter",
-            display_name: "CR-Scan Otter",
-            vid: 0x2bc5,
-            pids: &[],
-            verified: false,
-            xu_unit_id: 4,
-            ir1_ifaces: &[0, 1],
-            ir2_ifaces: &[2, 3],
-            rgb_ifaces: &[4, 5],
-            hid_interface: Some(6),
-            laser_flash_addr: 0x0020_0000,
-            laser_flash_len: 16_384,
-            mode_switch_settle_ms: 360,
-            modes: NIR_ONLY_MODES,
-            capabilities: ScannerCapabilities {
-                supported_modes: vec![ScanMode::NirStructuredLight, ScanMode::NirBinned],
-                supported_tracking: vec![TrackingMode::Geometry, TrackingMode::Texture, TrackingMode::Marker],
-                working_distance_mm: [110.0, 1000.0],
-                distance_bar_range_mm: [100.0, 1100.0],
-                ..ScannerCapabilities::default()
-            },
-            default_overrides: ScannerComputeOverrides {
-                nir_z_min_mm: 110.0,
-                nir_z_max_mm: 1000.0,
-                marker_use_nir_detector: true,
-                ..ScannerComputeOverrides::default()
-            },
-        },
-        OrbbecScannerSpec {
-            driver_id: "creality-ferret",
-            display_name: "CR-Scan Ferret",
-            vid: 0x2bc5,
-            pids: &[],
-            verified: false,
-            xu_unit_id: 4,
-            ir1_ifaces: &[0, 1],
-            ir2_ifaces: &[2, 3],
-            rgb_ifaces: &[4, 5],
-            hid_interface: None,
-            laser_flash_addr: 0x0020_0000,
-            laser_flash_len: 16_384,
-            mode_switch_settle_ms: 360,
-            modes: NIR_ONLY_MODES,
-            capabilities: ScannerCapabilities {
-                supported_modes: vec![ScanMode::NirStructuredLight, ScanMode::NirBinned],
-                supported_tracking: vec![TrackingMode::Geometry, TrackingMode::Texture],
-                has_imu: false,
-                has_physical_buttons: false,
-                working_distance_mm: [150.0, 700.0],
-                distance_bar_range_mm: [100.0, 800.0],
-                ..ScannerCapabilities::default()
-            },
-            default_overrides: ScannerComputeOverrides {
-                nir_z_min_mm: 150.0,
-                nir_z_max_mm: 700.0,
-                marker_use_nir_detector: true,
-                ..ScannerComputeOverrides::default()
-            },
-        },
-    ]
+    crate::profiles::load_builtin_orbbec_specs()
+        .into_iter()
+        .filter(|spec| spec.driver_id != "creality-raptor")
+        .collect()
 }
 
 #[cfg(test)]

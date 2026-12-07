@@ -1,8 +1,10 @@
 //! Multi-scanner driver registry & USB discovery coordinator.
 
 use std::io;
+use std::path::Path;
 
 use crate::drivers;
+use crate::profiles::{load_builtin_orbbec_specs, load_orbbec_profiles_from_path};
 use crate::traits::{DiscoveredScanner, ScannerDriver};
 use crate::transport::usb::{UsbDeviceInfo, enumerate_usb_devices};
 
@@ -25,13 +27,23 @@ impl ScannerRegistry {
 
     pub fn with_builtin_drivers() -> Self {
         let mut reg = Self::empty();
-        reg.register(Box::new(drivers::creality_raptor::raptor_driver()));
-        for spec in drivers::orbbec_family::creality_sibling_specs() {
+        for spec in load_builtin_orbbec_specs() {
             reg.register(Box::new(drivers::orbbec_family::OrbbecFamilyDriver::new(
                 spec,
             )));
         }
         reg
+    }
+
+    /// Build a scanner registry from an external Orbbec profiles TOML file.
+    pub fn from_orbbec_profiles_path(path: &Path) -> Result<Self, String> {
+        let mut reg = Self::empty();
+        for spec in load_orbbec_profiles_from_path(path)? {
+            reg.register(Box::new(drivers::orbbec_family::OrbbecFamilyDriver::new(
+                spec,
+            )));
+        }
+        Ok(reg)
     }
 
     pub fn register(&mut self, driver: Box<dyn ScannerDriver>) {
@@ -104,5 +116,29 @@ mod tests {
         assert!(found[0].info.verified);
         assert_eq!(found[0].info.id.0, "usb:2bc5:06a8:bus003:dev004");
         assert!(reg.driver_for("creality-raptor").is_some());
+    }
+
+    #[test]
+    fn registry_discovers_unverified_sibling_scanners_from_static_profiles() {
+        let reg = ScannerRegistry::with_builtin_drivers();
+        let usb = vec![
+            fake_usb(RAPTOR_VID, 0x0c03, 1, 2, "CR-Scan Raptor Pro"),
+            fake_usb(RAPTOR_VID, 0x06da, 1, 3, "CR-Scan Otter"),
+            fake_usb(RAPTOR_VID, 0x069c, 1, 4, "CR-Scan Ferret"),
+            fake_usb(RAPTOR_VID, 0x0c06, 1, 5, "Sermoon S1"),
+        ];
+        let found = reg.discover_from_usb(&usb);
+        assert_eq!(found.len(), 4);
+        let ids: Vec<&str> = found.iter().map(|s| s.info.driver_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "creality-raptor-pro",
+                "creality-otter",
+                "creality-ferret",
+                "creality-sermoon-s1",
+            ]
+        );
+        assert!(found.iter().all(|s| !s.info.verified));
     }
 }

@@ -32,12 +32,14 @@ pub const STATUS_YELLOW: Color32 = Color32::from_rgb(245, 158, 11);
 pub const STATUS_RED: Color32 = Color32::from_rgb(239, 68, 68);
 pub const STATUS_BLUE: Color32 = Color32::from_rgb(59, 130, 246);
 
-/// Map working distance (mm) to CrealityScan HUD color:
-/// `< 150 mm` Red (too near), `150..=400 mm` Green (optimal), `> 400 mm` Blue (too far).
-pub fn distance_color(distance_mm: f32) -> Color32 {
-    if distance_mm < 150.0 {
+/// Map working distance (mm) to CrealityScan HUD color: Red (too near), Green (optimal),
+/// Blue (too far). `optimal_mm` is the device's `[min, max]` optimal range — the same
+/// `ScannerCapabilities::working_distance_mm` bounds the backend telemetry and the distance
+/// HUD derive from (defaults mirror the canonical `scan_slam::distance` constants).
+pub fn distance_color(distance_mm: f32, optimal_mm: [f32; 2]) -> Color32 {
+    if distance_mm < optimal_mm[0] {
         STATUS_RED
-    } else if distance_mm <= 400.0 {
+    } else if distance_mm <= optimal_mm[1] {
         STATUS_GREEN
     } else {
         STATUS_BLUE
@@ -108,10 +110,9 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
         TextStyle::Heading,
         FontId::new(14.5, FontFamily::Proportional),
     );
-    style.text_styles.insert(
-        TextStyle::Body,
-        FontId::new(12.5, FontFamily::Proportional),
-    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(12.5, FontFamily::Proportional));
     style.text_styles.insert(
         TextStyle::Button,
         FontId::new(12.0, FontFamily::Proportional),

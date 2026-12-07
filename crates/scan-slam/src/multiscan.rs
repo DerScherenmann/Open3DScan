@@ -4,7 +4,7 @@
 //! - Global markerless coarse-to-fine alignment (RANSAC + Point-to-Plane ICP)
 //! - Multi-scan merge (voxel-averaged point cloud or unified TSDF fusion)
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::math::{Pose3, add, cross, dot, norm, normalize, scale, solve_linear, sub};
 use crate::tracker::{IcpConfig, align_correspondences, icp_point_to_plane};
@@ -17,63 +17,82 @@ pub fn estimate_normals(points: &[[f64; 3]], radius_mm: f64) -> Vec<[f64; 3]> {
         return vec![[0.0, 0.0, 1.0]; points.len()];
     }
 
-    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    let inv_r = 1.0 / radius_mm;
+    let mut grid: HashMap<[i32; 3], Vec<usize>> =
+        HashMap::with_capacity_and_hasher(points.len(), Default::default());
     for (i, p) in points.iter().enumerate() {
         let k = [
-            (p[0] / radius_mm).floor() as i32,
-            (p[1] / radius_mm).floor() as i32,
-            (p[2] / radius_mm).floor() as i32,
+            (p[0] * inv_r).floor() as i32,
+            (p[1] * inv_r).floor() as i32,
+            (p[2] * inv_r).floor() as i32,
         ];
         grid.entry(k).or_default().push(i);
     }
 
     let r2 = radius_mm * radius_mm;
     let mut normals = vec![[0.0, 0.0, 1.0]; points.len()];
-    let mut nbs = Vec::with_capacity(64);
 
-    for (i, p) in points.iter().enumerate() {
-        nbs.clear();
-        let cx = (p[0] / radius_mm).floor() as i32;
-        let cy = (p[1] / radius_mm).floor() as i32;
-        let cz = (p[2] / radius_mm).floor() as i32;
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(bucket) = grid.get(&[cx + dx, cy + dy, cz + dz]) {
-                        for &j in bucket {
-                            let d = sub(points[j], *p);
-                            if dot(d, d) <= r2 {
-                                nbs.push(points[j]);
+    let compute_chunk = |start: usize, out: &mut [[f64; 3]]| {
+        let mut nbs = Vec::with_capacity(64);
+        for (offset, dst) in out.iter_mut().enumerate() {
+            let p = points[start + offset];
+            nbs.clear();
+            let cx = (p[0] * inv_r).floor() as i32;
+            let cy = (p[1] * inv_r).floor() as i32;
+            let cz = (p[2] * inv_r).floor() as i32;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid.get(&[cx + dx, cy + dy, cz + dz]) {
+                            for &j in bucket {
+                                let d = sub(points[j], p);
+                                if dot(d, d) <= r2 {
+                                    nbs.push(points[j]);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        if nbs.len() < 3 {
-            continue;
-        }
-        let mut mean = [0.0; 3];
-        for q in &nbs {
-            mean = add(mean, *q);
-        }
-        mean = scale(mean, 1.0 / nbs.len() as f64);
+            if nbs.len() < 3 {
+                continue;
+            }
+            let mut mean = [0.0; 3];
+            for q in &nbs {
+                mean = add(mean, *q);
+            }
+            mean = scale(mean, 1.0 / nbs.len() as f64);
 
-        let mut cov = [[0.0f64; 3]; 3];
-        for q in &nbs {
-            let d = sub(*q, mean);
-            for a in 0..3 {
-                for b in 0..3 {
-                    cov[a][b] += d[a] * d[b];
+            let mut cov = [[0.0f64; 3]; 3];
+            for q in &nbs {
+                let d = sub(*q, mean);
+                for a in 0..3 {
+                    for b in 0..3 {
+                        cov[a][b] += d[a] * d[b];
+                    }
                 }
             }
+            let fallback = if norm(p) > 1e-6 {
+                normalize([-p[0], -p[1], -p[2]])
+            } else {
+                [0.0, 0.0, -1.0]
+            };
+            *dst = smallest_eigenvector_sym3(cov).unwrap_or(fallback);
         }
-        let fallback = if norm(*p) > 1e-6 {
-            normalize([-p[0], -p[1], -p[2]])
-        } else {
-            [0.0, 0.0, -1.0]
-        };
-        normals[i] = smallest_eigenvector_sym3(cov).unwrap_or(fallback);
+    };
+
+    let workers = crate::tsdf::parallel_worker_count();
+    if workers <= 1 || points.len() < 1024 {
+        compute_chunk(0, &mut normals);
+    } else {
+        let chunk_len = points.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            for (wi, slice) in normals.chunks_mut(chunk_len).enumerate() {
+                let start = wi * chunk_len;
+                let work = &compute_chunk;
+                s.spawn(move || work(start, slice));
+            }
+        });
     }
     normals
 }
@@ -331,15 +350,14 @@ pub fn fit_marker_surface(
 
     // 1. Estimate initial surface normal: prefer trimmed planar patch, fall back to
     // inverse-distance-weighted trimmed mean of vertex normals on curved or partial patches.
-    let mut n0 = fit_planar_patch(points, 0.30)
-        .and_then(|(c0, n_init)| {
-            let inliers: Vec<[f64; 3]> = points
-                .iter()
-                .copied()
-                .filter(|p| dot(sub(*p, c0), n_init).abs() <= 2.0)
-                .collect();
-            fit_planar_patch(&inliers, 0.16).map(|(_, n)| n)
-        });
+    let mut n0 = fit_planar_patch(points, 0.30).and_then(|(c0, n_init)| {
+        let inliers: Vec<[f64; 3]> = points
+            .iter()
+            .copied()
+            .filter(|p| dot(sub(*p, c0), n_init).abs() <= 2.0)
+            .collect();
+        fit_planar_patch(&inliers, 0.16).map(|(_, n)| n)
+    });
 
     if n0.is_none() && normals.len() == points.len() {
         let mut sum = [0.0; 3];
@@ -752,6 +770,7 @@ pub fn auto_align_by_markers_constrained(
     const MAX_HYPOTHESES: usize = 1500;
     const MAX_HYPOTHESES_PER_TRI: usize = 48;
     let mut scored_hypotheses = 0usize;
+    let mut truncated = false;
     let search_start = std::time::Instant::now();
 
     'outer: for st in &src_tris {
@@ -803,11 +822,9 @@ pub fn auto_align_by_markers_constrained(
                 }
                 let mut cam_back = [-cand.r[0][2], -cand.r[1][2], -cand.r[2][2]];
                 if let Some(normals) = dst_normals {
-                    let front_ok = [di0, di1, di2].into_iter().all(|idx| {
-                        normals
-                            .get(idx)
-                            .is_none_or(|&n| dot(cam_back, n) > 0.10)
-                    });
+                    let front_ok = [di0, di1, di2]
+                        .into_iter()
+                        .all(|idx| normals.get(idx).is_none_or(|&n| dot(cam_back, n) > 0.10));
                     if !front_ok {
                         continue;
                     }
@@ -819,6 +836,7 @@ pub fn auto_align_by_markers_constrained(
                         && scored_hypotheses.is_multiple_of(64)
                         && search_start.elapsed() >= std::time::Duration::from_millis(8))
                 {
+                    truncated = true;
                     break 'outer;
                 }
                 if src_tris.len() > 1 && tri_scored > MAX_HYPOTHESES_PER_TRI {
@@ -938,6 +956,15 @@ pub fn auto_align_by_markers_constrained(
     }
 
     let mut pose = best_pose?;
+    // If an ambiguous-rejecting search truncated early on a symmetric grid with an equal-inlier
+    // competing hypothesis, refuse to gamble on a shifted partial match.
+    if reject_ambiguous
+        && truncated
+        && best_pairs.len() < src_markers.len()
+        && second_inliers >= best_pairs.len()
+    {
+        return None;
+    }
     if reject_ambiguous && second_inliers > 0 {
         let ambiguous_triple =
             best_pairs.len() <= 3 && second_inliers >= 3 && second_rms <= best_rms * 2.5 + 0.50;
@@ -947,7 +974,11 @@ pub fn auto_align_by_markers_constrained(
             && second_inliers + 1 == best_pairs.len()
             && best_rms > 0.15
             && second_rms < best_rms * 0.70;
-        if ambiguous_triple || ambiguous_tie || ambiguous_near_tie {
+        let ambiguous_grid_shift = best_pairs.len() >= 5
+            && best_pairs.len() < src_markers.len()
+            && second_inliers + 1 >= best_pairs.len()
+            && second_rms <= best_rms;
+        if ambiguous_triple || ambiguous_tie || ambiguous_near_tie || ambiguous_grid_shift {
             return None;
         }
     }
@@ -1013,7 +1044,7 @@ pub fn merge_point_clouds(
     voxel_mm: f64,
 ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
     let vs = voxel_mm.max(0.02);
-    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], usize)> = HashMap::new();
+    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], usize)> = HashMap::default();
 
     for scan in scans {
         for (p, n) in scan.points.iter().zip(scan.normals.iter()) {
@@ -1038,6 +1069,55 @@ pub fn merge_point_clouds(
         out_nrms.push(normalize(sn));
     }
     (out_pts, out_nrms)
+}
+
+/// Merge N aligned scans into a single voxel-deduplicated point cloud with averaged RGB colors.
+#[allow(clippy::type_complexity)]
+pub fn merge_point_clouds_with_colors(
+    scans: &[AlignedScanRef<'_>],
+    voxel_mm: f64,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>) {
+    let vs = voxel_mm.max(0.02);
+    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], [f64; 3], usize)> = HashMap::default();
+
+    for scan in scans {
+        let default_col = [200u8, 214, 232];
+        for (i, (p, n)) in scan.points.iter().zip(scan.normals.iter()).enumerate() {
+            let pw = scan.pose.transform_point(*p);
+            let nw = scan.pose.transform_normal(*n);
+            let c = scan
+                .colors
+                .and_then(|cols| cols.get(i).copied())
+                .unwrap_or(default_col);
+            let key = [
+                (pw[0] / vs).floor() as i32,
+                (pw[1] / vs).floor() as i32,
+                (pw[2] / vs).floor() as i32,
+            ];
+            let e = grid.entry(key).or_insert(([0.0; 3], [0.0; 3], [0.0; 3], 0));
+            e.0 = add(e.0, pw);
+            e.1 = add(e.1, nw);
+            e.2[0] += c[0] as f64;
+            e.2[1] += c[1] as f64;
+            e.2[2] += c[2] as f64;
+            e.3 += 1;
+        }
+    }
+
+    let mut out_pts = Vec::with_capacity(grid.len());
+    let mut out_nrms = Vec::with_capacity(grid.len());
+    let mut out_cols = Vec::with_capacity(grid.len());
+    for (sp, sn, sc, count) in grid.into_values() {
+        let inv = 1.0 / count as f64;
+        out_pts.push(scale(sp, inv));
+        out_nrms.push(normalize(sn));
+        out_cols.push([
+            (sc[0] * inv).round().clamp(0.0, 255.0) as u8,
+            (sc[1] * inv).round().clamp(0.0, 255.0) as u8,
+            (sc[2] * inv).round().clamp(0.0, 255.0) as u8,
+        ]);
+    }
+    (out_pts, out_nrms, out_cols)
 }
 
 /// Fuse N aligned scans directly into a single unified TSDF volume and extract a seamless mesh.

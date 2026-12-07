@@ -56,8 +56,7 @@ impl OrbitCamera {
         let sensitivity = 0.0065;
         let dq_yaw = quat_from_axis_angle([0.0, 1.0, 0.0], -delta_x * sensitivity);
         let dq_pitch = quat_from_axis_angle([1.0, 0.0, 0.0], -delta_y * sensitivity);
-        self.orientation =
-            quat_normalize(quat_mul(self.orientation, quat_mul(dq_yaw, dq_pitch)));
+        self.orientation = quat_normalize(quat_mul(self.orientation, quat_mul(dq_yaw, dq_pitch)));
     }
 
     pub fn pan(&mut self, delta_x: f32, delta_y: f32) {
@@ -99,7 +98,11 @@ impl OrbitCamera {
         let cur_proj = proj(self.up());
         let cur_len = dot(cur_proj, cur_proj).sqrt();
         let cur_up = if cur_len > 1e-4 {
-            [cur_proj[0] / cur_len, cur_proj[1] / cur_len, cur_proj[2] / cur_len]
+            [
+                cur_proj[0] / cur_len,
+                cur_proj[1] / cur_len,
+                cur_proj[2] / cur_len,
+            ]
         } else {
             let fallback = if back[1].abs() < 0.9 {
                 [0.0, 1.0, 0.0]
@@ -110,10 +113,18 @@ impl OrbitCamera {
         };
 
         let true_up = if pref_len > 0.35 {
-            [pref_proj[0] / pref_len, pref_proj[1] / pref_len, pref_proj[2] / pref_len]
+            [
+                pref_proj[0] / pref_len,
+                pref_proj[1] / pref_len,
+                pref_proj[2] / pref_len,
+            ]
         } else if pref_len > 0.05 {
             let w = (pref_len - 0.05) / 0.30;
-            let pref_u = [pref_proj[0] / pref_len, pref_proj[1] / pref_len, pref_proj[2] / pref_len];
+            let pref_u = [
+                pref_proj[0] / pref_len,
+                pref_proj[1] / pref_len,
+                pref_proj[2] / pref_len,
+            ];
             // Never blend against an inverted up vector across a pole
             let aligned_pref = if dot(pref_u, cur_up) < 0.0 {
                 [-pref_u[0], -pref_u[1], -pref_u[2]]
@@ -343,10 +354,8 @@ pub fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut out = [[0.0f32; 4]; 4];
     for c in 0..4 {
         for r in 0..4 {
-            out[c][r] = a[0][r] * b[c][0]
-                + a[1][r] * b[c][1]
-                + a[2][r] * b[c][2]
-                + a[3][r] * b[c][3];
+            out[c][r] =
+                a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
         }
     }
     out

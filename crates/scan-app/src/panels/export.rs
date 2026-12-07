@@ -7,9 +7,7 @@ use scan_api::{ExportFormat, ProjectCmd, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
 use crate::theme::TEXT_MUTED;
-use crate::ui_kit::{
-    card, primary_button, secondary_button, section_title, target_badge,
-};
+use crate::ui_kit::{card, primary_button, secondary_button, section_title, target_badge};
 
 pub struct ExportPanel {
     project_path: String,
@@ -59,7 +57,10 @@ impl ExportPanel {
                 ] {
                     let resp = ui.add_enabled(
                         enabled,
-                        egui::Button::selectable(self.format == fmt, RichText::new(label).monospace().size(11.5)),
+                        egui::Button::selectable(
+                            self.format == fmt,
+                            RichText::new(label).monospace().size(11.5),
+                        ),
                     );
                     if resp.clicked() {
                         self.format = fmt;
@@ -113,7 +114,7 @@ impl ExportPanel {
             );
             ui.add_space(5.0);
             ui.columns(3, |cols| {
-                if secondary_button(&mut cols[0], "Save", true).clicked() {
+                if secondary_button(&mut cols[0], "Save", !ctx.snap.scene.is_empty()).clicked() {
                     ctx.commands
                         .push(UiCommand::Project(ProjectCmd::SaveProject(PathBuf::from(
                             &self.project_path,

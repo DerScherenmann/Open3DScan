@@ -5,6 +5,8 @@
 //! - Full-bleed center Vulkan 3D viewport with unobscured tracking banner & bottom glass toolbar
 //! - Always-visible slim bottom Status Bar + collapsible Console drawer with log filtering
 
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -12,11 +14,12 @@ use egui::{
     StrokeKind, Vec2,
 };
 use scan_api::{
-    BackendEvent, CaptureCmd, EditCmd, LogLevel, ScannerBackend, ScanSessionState, SceneCmd,
-    SceneNodeKind, SelectionTool, ShadingMode, UiCommand,
+    BackendEvent, CaptureCmd, EditCmd, LogLevel, ProjectCmd, ScanSessionState, ScannerBackend,
+    SceneCmd, SceneNodeKind, SelectionTool, ShadingMode, UiCommand,
 };
 
 use crate::icons::{Icon, paint_icon};
+use crate::interaction::{SinglePickMode, ViewportInteraction};
 use crate::panels::align::AlignPanel;
 use crate::panels::camera_pip::CameraPipPanel;
 use crate::panels::edit::EditPanel;
@@ -33,7 +36,9 @@ use crate::theme::{
     STATUS_RED, STATUS_YELLOW, SURFACE_HOVER, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, WELL_BG, apply_studio_theme,
 };
-use crate::ui_kit::{format_count, icon_toggle_button, status_pill};
+use crate::ui_kit::{
+    format_count, icon_toggle_button, primary_button, secondary_button, status_pill,
+};
 use crate::viewport::ViewportWidget;
 use crate::window_state::WindowState;
 
@@ -43,13 +48,26 @@ struct Toast {
     created: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectDialogMode {
+    Save,
+    Open,
+}
+
+struct ProjectDialog {
+    mode: ProjectDialogMode,
+    path: String,
+}
+
 pub struct RaptorStudioApp {
     backend: Box<dyn ScannerBackend>,
     render_state: Option<egui_wgpu::RenderState>,
     stage: WorkflowStage,
     show_camera_hud: bool,
     show_console: bool,
+    project_dialog: Option<ProjectDialog>,
     viewport: ViewportWidget,
+    interaction: ViewportInteraction,
     scene_tree: SceneTreePanel,
     scan_panel: ScanPanel,
     edit_panel: EditPanel,
@@ -86,7 +104,9 @@ impl RaptorStudioApp {
             stage: WorkflowStage::Scan,
             show_camera_hud: true,
             show_console: false,
+            project_dialog: None,
             viewport,
+            interaction: ViewportInteraction::default(),
             scene_tree: SceneTreePanel::default(),
             scan_panel: ScanPanel::default(),
             edit_panel: EditPanel::default(),
@@ -133,7 +153,8 @@ impl RaptorStudioApp {
                 | BackendEvent::CameraFrameUpdated => {}
             }
         }
-        self.toasts.retain(|t| t.created.elapsed().as_secs_f32() < 4.5);
+        self.toasts
+            .retain(|t| t.created.elapsed().as_secs_f32() < 4.5);
         if self.toasts.len() > 5 {
             let drain = self.toasts.len() - 5;
             self.toasts.drain(..drain);
@@ -143,7 +164,8 @@ impl RaptorStudioApp {
     fn stage_enabled(stage: WorkflowStage, has_cloud: bool, has_mesh: bool, has_any: bool) -> bool {
         match stage {
             WorkflowStage::Scan => true,
-            WorkflowStage::Edit | WorkflowStage::Align | WorkflowStage::Mesh => has_cloud,
+            WorkflowStage::Edit | WorkflowStage::Mesh => has_cloud,
+            WorkflowStage::Align => has_cloud || has_mesh,
             WorkflowStage::Texture => has_mesh,
             WorkflowStage::Metrology | WorkflowStage::Export => has_any,
         }
@@ -170,10 +192,17 @@ impl RaptorStudioApp {
             return;
         }
         self.stage = next;
+        self.interaction.single_pick_mode = SinglePickMode::None;
+        self.interaction.preview_transform = None;
+        self.interaction.force_grid = false;
+        self.interaction.split_align.active = false;
         if next != WorkflowStage::Scan && snap.shading_mode == ShadingMode::ScanQuality {
-            commands.push(UiCommand::Scene(SceneCmd::SetShadingMode(
-                ShadingMode::Solid,
-            )));
+            let default_mode = if snap.device.color_mapping {
+                ShadingMode::VertexColor
+            } else {
+                ShadingMode::Solid
+            };
+            commands.push(UiCommand::Scene(SceneCmd::SetShadingMode(default_mode)));
         }
     }
 
@@ -198,6 +227,8 @@ impl RaptorStudioApp {
             .any(|n| n.kind == SceneNodeKind::Mesh && n.triangle_count > 0);
         let has_any = !snap.scene.is_empty();
         let mut next_stage = None;
+        let mut open_project_dialog = None;
+        let mut quick_save = false;
         ctx.input(|i| {
             let stage_keys = [
                 (Key::Num1, WorkflowStage::Scan),
@@ -212,6 +243,16 @@ impl RaptorStudioApp {
                 if i.key_pressed(k) && Self::stage_enabled(st, has_cloud, has_mesh, has_any) {
                     next_stage = Some(st);
                 }
+            }
+            if i.modifiers.command && i.key_pressed(Key::S) && has_any {
+                if i.modifiers.shift || snap.project_path.is_none() {
+                    open_project_dialog = Some(ProjectDialogMode::Save);
+                } else {
+                    quick_save = true;
+                }
+            }
+            if i.modifiers.command && i.key_pressed(Key::O) {
+                open_project_dialog = Some(ProjectDialogMode::Open);
             }
             if i.key_pressed(Key::F) {
                 *fit_node = snap.active_node;
@@ -231,10 +272,15 @@ impl RaptorStudioApp {
             if i.key_pressed(Key::Backtick) {
                 self.show_console = !self.show_console;
             }
-            if i.key_pressed(Key::Escape) && snap.selection_tool != SelectionTool::None {
-                commands.push(UiCommand::Scene(SceneCmd::SetSelectionTool(
-                    SelectionTool::None,
-                )));
+            if i.key_pressed(Key::Escape) {
+                if self.interaction.single_pick_mode != SinglePickMode::None {
+                    self.interaction.cancel_single_pick();
+                }
+                if snap.selection_tool != SelectionTool::None {
+                    commands.push(UiCommand::Scene(SceneCmd::SetSelectionTool(
+                        SelectionTool::None,
+                    )));
+                }
             }
             if (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
                 && self.stage != WorkflowStage::Scan
@@ -242,9 +288,119 @@ impl RaptorStudioApp {
             {
                 commands.push(UiCommand::Edit(EditCmd::DeleteSelectedPoints));
             }
+            if i.modifiers.command && i.key_pressed(Key::Z) {
+                if i.modifiers.shift {
+                    if snap.can_redo {
+                        commands.push(UiCommand::Scene(SceneCmd::Redo));
+                    }
+                } else if snap.can_undo {
+                    commands.push(UiCommand::Scene(SceneCmd::Undo));
+                }
+            }
+            if i.modifiers.command && i.key_pressed(Key::Y) && snap.can_redo {
+                commands.push(UiCommand::Scene(SceneCmd::Redo));
+            }
         });
+        if quick_save && let Some(path) = &snap.project_path {
+            commands.push(UiCommand::Project(ProjectCmd::SaveProject(path.clone())));
+        } else if let Some(mode) = open_project_dialog {
+            self.open_project_dialog(mode, snap);
+        }
         if let Some(st) = next_stage {
             self.set_stage(st, snap, commands);
+        }
+    }
+
+    fn open_project_dialog(&mut self, mode: ProjectDialogMode, snap: &scan_api::AppStateSnapshot) {
+        let default_path = snap
+            .project_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "scan_session.raptor-proj".to_string());
+        self.project_dialog = Some(ProjectDialog {
+            mode,
+            path: default_path,
+        });
+    }
+
+    fn ui_project_dialog(&mut self, ctx: &egui::Context, commands: &mut Vec<UiCommand>) {
+        let Some(dlg) = &mut self.project_dialog else {
+            return;
+        };
+        let is_save = dlg.mode == ProjectDialogMode::Save;
+        let title = if is_save {
+            "Save Project"
+        } else {
+            "Open Project"
+        };
+        let mut close = false;
+        let mut submit = false;
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(440.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(if is_save {
+                        "Saves all scans, meshes, alignments, transforms, and markers into a shareable .raptor-proj file."
+                    } else {
+                        "Open a saved .raptor-proj session to continue editing or aligning."
+                    })
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut dlg.path)
+                            .desired_width(ui.available_width() - 82.0)
+                            .hint_text("scan_session.raptor-proj"),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        submit = true;
+                    }
+                    if ui.button("Browse…").clicked()
+                        && let Some(chosen) = native_project_file_dialog(is_save, &dlg.path)
+                    {
+                        dlg.path = chosen;
+                    }
+                });
+                ui.add_space(10.0);
+                ui.columns(2, |cols| {
+                    if secondary_button(&mut cols[0], "Cancel", true).clicked() {
+                        close = true;
+                    }
+                    let ok_label = if is_save {
+                        "Save Project"
+                    } else {
+                        "Open Project"
+                    };
+                    if primary_button(&mut cols[1], ok_label, !dlg.path.trim().is_empty()).clicked()
+                    {
+                        submit = true;
+                    }
+                });
+            });
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if submit {
+            let trimmed = dlg.path.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if is_save {
+                    commands.push(UiCommand::Project(ProjectCmd::SaveProject(path)));
+                } else {
+                    commands.push(UiCommand::Project(ProjectCmd::OpenProject(path)));
+                }
+                close = true;
+            }
+        }
+        if close {
+            self.project_dialog = None;
         }
     }
 }
@@ -303,8 +459,7 @@ impl eframe::App for RaptorStudioApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     // Brand mark
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                     paint_icon(ui.painter(), logo_rect, Icon::RaptorLogo, ACCENT_CYAN);
                     ui.label(
                         RichText::new("RAPTOR")
@@ -343,6 +498,37 @@ impl eframe::App for RaptorStudioApp {
                                 }
                             });
                         });
+
+                    ui.add_space(6.0);
+                    if icon_toggle_button(ui, Icon::FolderOpen, "Open", false, ACCENT_CYAN)
+                        .on_hover_text("Open Project (.raptor-proj) (Ctrl+O)")
+                        .clicked()
+                    {
+                        self.open_project_dialog(ProjectDialogMode::Open, &snap);
+                    }
+                    let save_tip = match &snap.project_path {
+                        Some(p) => format!(
+                            "Save Project to {} (Ctrl+S · Shift+Click for Save As)",
+                            p.display()
+                        ),
+                        None => "Save Project (.raptor-proj) — saves all scans, meshes, alignments & markers (Ctrl+S)".into(),
+                    };
+                    ui.add_enabled_ui(has_any, |ui| {
+                        let resp = icon_toggle_button(ui, Icon::Save, "Save", false, ACCENT_CYAN)
+                            .on_hover_text(save_tip);
+                        if resp.clicked() {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            if let Some(path) = &snap.project_path
+                                && !shift
+                            {
+                                commands.push(UiCommand::Project(ProjectCmd::SaveProject(
+                                    path.clone(),
+                                )));
+                            } else {
+                                self.open_project_dialog(ProjectDialogMode::Save, &snap);
+                            }
+                        }
+                    });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -391,7 +577,10 @@ impl eframe::App for RaptorStudioApp {
                         let (col, txt) = if snap.device.connected {
                             (
                                 STATUS_GREEN,
-                                format!("{} · {:.0} fps", snap.device.product_name, snap.device.fps),
+                                format!(
+                                    "{} · {:.0} fps",
+                                    snap.device.product_name, snap.device.fps
+                                ),
                             )
                         } else {
                             (STATUS_RED, "Scanner Offline".into())
@@ -461,9 +650,11 @@ impl eframe::App for RaptorStudioApp {
                     // Right: active node metrics + camera navigation hint
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("MMB Orbit · RMB Pan · Scroll Zoom · F Fit · C Detach Cam")
-                                .size(10.5)
-                                .color(TEXT_DISABLED),
+                            RichText::new(
+                                "MMB Orbit · RMB Pan · Scroll Zoom · F Fit · C Detach Cam",
+                            )
+                            .size(10.5)
+                            .color(TEXT_DISABLED),
                         );
                         if let Some(active) = snap
                             .active_node
@@ -523,6 +714,7 @@ impl eframe::App for RaptorStudioApp {
                     commands: &mut commands,
                     fit_node: &mut fit_node,
                     selected_points,
+                    interaction: &mut self.interaction,
                 };
 
                 // Anchored Scene Outliner at top
@@ -609,8 +801,11 @@ impl eframe::App for RaptorStudioApp {
                     &mut commands,
                     time_secs,
                     show_selection_tools,
+                    &mut self.interaction,
                 )
             });
+
+        self.ui_project_dialog(ui.ctx(), &mut commands);
 
         if let Some(id) = fit_node {
             self.viewport.fit_node(&snap, id);
@@ -659,6 +854,54 @@ impl eframe::App for RaptorStudioApp {
     }
 }
 
+fn native_project_file_dialog(save: bool, current: &str) -> Option<String> {
+    let mut zenity = Command::new("zenity");
+    zenity.arg("--file-selection");
+    if save {
+        zenity
+            .arg("--save")
+            .arg("--confirm-overwrite")
+            .arg("--title=Save Raptor Project");
+    } else {
+        zenity.arg("--title=Open Raptor Project");
+    }
+    if !current.trim().is_empty() {
+        zenity.arg(format!("--filename={}", current.trim()));
+    }
+    zenity.arg("--file-filter=Raptor Project (*.raptor-proj) | *.raptor-proj");
+    zenity.arg("--file-filter=All files | *");
+    if let Ok(out) = zenity.output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+
+    let mut kdialog = Command::new("kdialog");
+    if save {
+        kdialog.arg("--getsavefilename");
+    } else {
+        kdialog.arg("--getopenfilename");
+    }
+    kdialog.arg(if current.trim().is_empty() {
+        "scan_session.raptor-proj"
+    } else {
+        current.trim()
+    });
+    kdialog.arg("*.raptor-proj|Raptor Project");
+    if let Ok(out) = kdialog.output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
 fn paint_stage_tab(
     ui: &mut egui::Ui,
     stage: WorkflowStage,
@@ -673,9 +916,11 @@ fn paint_stage_tab(
     } else {
         TEXT_DISABLED
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.8), text_col);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(11.8),
+        text_col,
+    );
     let width = 8.0 + 13.0 + 5.0 + galley.size().x + 9.0;
     let sense = if enabled {
         Sense::click()
@@ -760,12 +1005,14 @@ fn paint_toasts(ctx: &egui::Context, toasts: &[Toast]) {
         );
 
         painter.rect_filled(rect, 7.0, CARD_BG);
-        painter.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER_CRISP), StrokeKind::Inside);
-        // Left accent bar
-        let bar = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.left() + 3.5, rect.bottom()),
+        painter.rect_stroke(
+            rect,
+            7.0,
+            Stroke::new(1.0, BORDER_CRISP),
+            StrokeKind::Inside,
         );
+        // Left accent bar
+        let bar = Rect::from_min_max(rect.min, Pos2::new(rect.left() + 3.5, rect.bottom()));
         painter.rect_filled(bar, 2.0, accent);
 
         painter.text(

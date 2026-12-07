@@ -33,6 +33,10 @@ pub trait ScannerBackend: Send {
     /// Latest RGBA8 preview texture for the IR1 / IR2 / RGB picture-in-picture panel.
     fn camera_preview(&self, cam: PreviewCamera) -> Option<&CameraPreviewFrame>;
 
+    /// Hint which preview camera is currently displayed so the backend can skip downsampling
+    /// hidden camera feeds.
+    fn set_preview_camera(&self, _cam: PreviewCamera) {}
+
     /// Flat point-cloud buffers for zero-copy upload to the `wgpu` 3D viewport.
     fn point_cloud_buffer(&self, id: SceneNodeId) -> Option<&PointCloudBuffer>;
 

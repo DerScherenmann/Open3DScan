@@ -66,16 +66,20 @@ impl ScanPanel {
                 }
             }
         };
-        let tracking_mode = if self.color_mapping {
-            TrackingMode::Texture
-        } else if self.use_markers {
+        let color_mapping = self.primary_mode == PrimaryScanMode::Nir && self.color_mapping;
+        let tracking_mode = if self.use_markers {
             TrackingMode::Marker
+        } else if color_mapping {
+            TrackingMode::Texture
         } else {
             TrackingMode::Geometry
         };
         commands.push(UiCommand::Capture(CaptureCmd::SetScanMode(scan_mode)));
         commands.push(UiCommand::Capture(CaptureCmd::SetTrackingMode(
             tracking_mode,
+        )));
+        commands.push(UiCommand::Capture(CaptureCmd::SetColorMapping(
+            color_mapping,
         )));
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
@@ -116,9 +120,10 @@ impl ScanPanel {
                                 format!("{} ({}, unverified)", sc.product_name, sc.driver_id)
                             };
                             if ui.selectable_label(is_active, label).clicked() && !is_active {
-                                ctx.commands.push(UiCommand::Capture(CaptureCmd::SelectScanner(
-                                    sc.id.clone(),
-                                )));
+                                ctx.commands
+                                    .push(UiCommand::Capture(CaptureCmd::SelectScanner(
+                                        sc.id.clone(),
+                                    )));
                             }
                         }
                     });
@@ -135,6 +140,7 @@ impl ScanPanel {
             let scanning = dev.session_state == ScanSessionState::Scanning;
             let armed = dev.session_state == ScanSessionState::Paused;
             let ready = dev.session_state == ScanSessionState::Ready;
+            let has_scans = !ctx.snap.scene.is_empty();
 
             if armed {
                 status_pill(ui, "ARMED — Press Start on Scanner", STATUS_YELLOW);
@@ -144,11 +150,20 @@ impl ScanPanel {
                 ui.add_space(5.0);
             }
 
-            if ready {
-                if primary_button(ui, "Arm Scanner", dev.connected)
-                    .on_hover_text(
+            if !scanning && !armed {
+                let (label, hover) = if has_scans {
+                    (
+                        "Create New Scan",
+                        "Creates a new scan, resets the fusion volume, and arms the scanner; press physical Start on scanner to begin",
+                    )
+                } else {
+                    (
+                        "Arm Scanner",
                         "Starts camera preview & hardware buttons with laser OFF; press physical Start on Raptor to scan",
                     )
+                };
+                if primary_button(ui, label, ready && dev.connected)
+                    .on_hover_text(hover)
                     .clicked()
                 {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
@@ -157,8 +172,7 @@ impl ScanPanel {
                 ui.columns(if scanning { 2 } else { 1 }, |cols| {
                     if scanning {
                         if secondary_button(&mut cols[0], "Pause", true).clicked() {
-                            ctx.commands
-                                .push(UiCommand::Capture(CaptureCmd::PauseScan));
+                            ctx.commands.push(UiCommand::Capture(CaptureCmd::PauseScan));
                         }
                         if danger_button(&mut cols[1], "Stop / Disarm", true).clicked() {
                             ctx.commands.push(UiCommand::Capture(CaptureCmd::StopScan));
@@ -184,7 +198,9 @@ impl ScanPanel {
 
             let mut mode_opts: Vec<(PrimaryScanMode, &str)> = Vec::new();
             let supports_blue = caps.supported_modes.contains(&ScanMode::BlueLaser7Line)
-                || caps.supported_modes.contains(&ScanMode::BlueLaserCrossLines);
+                || caps
+                    .supported_modes
+                    .contains(&ScanMode::BlueLaserCrossLines);
             let supports_nir = caps.supported_modes.contains(&ScanMode::NirStructuredLight)
                 || caps.supported_modes.contains(&ScanMode::NirBinned);
             if supports_blue {
@@ -216,15 +232,9 @@ impl ScanPanel {
                         {
                             changed = true;
                         }
-                        if caps.has_rgb
-                            && ui
-                                .checkbox(&mut self.color_mapping, "Color Mapping")
-                                .on_hover_text("Capture synchronized RGB texture color")
-                                .changed()
-                        {
-                            changed = true;
-                        }
-                        if caps.supported_modes.contains(&ScanMode::BlueLaserCrossLines)
+                        if caps
+                            .supported_modes
+                            .contains(&ScanMode::BlueLaserCrossLines)
                             && ui
                                 .checkbox(&mut self.cross_lines, "Cross-Line Laser")
                                 .changed()
@@ -348,7 +358,34 @@ impl ScanPanel {
                     }
                 });
             });
+            if dev.auto_exposure {
+                ui.label(
+                    RichText::new("Auto-exposure active — sliders mirror live exposure & gain")
+                        .size(10.5)
+                        .italics()
+                        .color(TEXT_MUTED),
+                );
+            }
             ui.add_space(2.0);
+            if !dev.auto_exposure && dev.connected {
+                match dev.exposure_hint {
+                    scan_api::ExposureHint::TooDark => {
+                        ui.label(
+                            RichText::new("Too dark — increase exposure or gain")
+                                .size(10.5)
+                                .color(STATUS_YELLOW),
+                        );
+                    }
+                    scan_api::ExposureHint::TooBright => {
+                        ui.label(
+                            RichText::new("Overexposed — decrease exposure or gain")
+                                .size(10.5)
+                                .color(STATUS_RED),
+                        );
+                    }
+                    scan_api::ExposureHint::Optimal => {}
+                }
+            }
             ui.label(
                 RichText::new("Laser power control not yet verified on hardware")
                     .size(10.5)
@@ -396,63 +433,75 @@ impl ScanPanel {
         ui.add_space(8.0);
 
         // Card 5: Collapsible Raw Stream Recording
-        collapsible_card(ui, "scan_raw_recording", "Raw Stream Recording", false, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.raw_path)
-                        .desired_width(ui.available_width() - 68.0),
-                );
-                let rec_col = if ctx.snap.recording_raw {
-                    STATUS_RED
-                } else {
-                    STATUS_YELLOW
-                };
-                if ui
-                    .button(
-                        RichText::new(if ctx.snap.recording_raw {
-                            "Stop"
-                        } else {
-                            "Rec"
-                        })
-                        .color(rec_col)
-                        .strong(),
-                    )
-                    .clicked()
-                {
-                    let target = if ctx.snap.recording_raw {
-                        None
+        collapsible_card(
+            ui,
+            "scan_raw_recording",
+            "Raw Stream Recording",
+            false,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.raw_path)
+                            .desired_width(ui.available_width() - 68.0),
+                    );
+                    let rec_col = if ctx.snap.recording_raw {
+                        STATUS_RED
                     } else {
-                        Some(PathBuf::from(&self.raw_path))
+                        STATUS_YELLOW
                     };
-                    ctx.commands
-                        .push(UiCommand::Capture(CaptureCmd::ToggleRawRecording(target)));
-                }
-            });
-        });
+                    if ui
+                        .button(
+                            RichText::new(if ctx.snap.recording_raw {
+                                "Stop"
+                            } else {
+                                "Rec"
+                            })
+                            .color(rec_col)
+                            .strong(),
+                        )
+                        .clicked()
+                    {
+                        let target = if ctx.snap.recording_raw {
+                            None
+                        } else {
+                            Some(PathBuf::from(&self.raw_path))
+                        };
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::ToggleRawRecording(target)));
+                    }
+                });
+            },
+        );
 
         ui.add_space(8.0);
 
         // Card 5: Collapsible Global Marker Map
-        collapsible_card(ui, "scan_global_markers", "Global Marker Map", false, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.markers_path)
-                    .desired_width(ui.available_width()),
-            );
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                if secondary_button(&mut cols[0], "Save Map", true).clicked() {
-                    ctx.commands
-                        .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
-                            PathBuf::from(&self.markers_path),
-                        )));
-                }
-                if secondary_button(&mut cols[1], "Load Map", true).clicked() {
-                    ctx.commands
-                        .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
-                            PathBuf::from(&self.markers_path),
-                        )));
-                }
-            });
-        });
+        collapsible_card(
+            ui,
+            "scan_global_markers",
+            "Global Marker Map",
+            false,
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.markers_path)
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                ui.columns(2, |cols| {
+                    if secondary_button(&mut cols[0], "Save Map", true).clicked() {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
+                                PathBuf::from(&self.markers_path),
+                            )));
+                    }
+                    if secondary_button(&mut cols[1], "Load Map", true).clicked() {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
+                                PathBuf::from(&self.markers_path),
+                            )));
+                    }
+                });
+            },
+        );
     }
 }

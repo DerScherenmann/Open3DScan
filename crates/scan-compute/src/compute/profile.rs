@@ -1,14 +1,9 @@
 //! Per-scanner & per-mode compute profiles and quirk configurations.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StripeOrientation {
-    /// Standard vertical laser stripes scanned along horizontal rows (e.g. Raptor 7-line).
-    Vertical,
-    /// Horizontal laser stripes scanned along vertical columns.
-    Horizontal,
-    /// Cross-line laser grid (e.g. Raptor Pro / Raptor X): runs both passes.
-    CrossGrid,
-}
+use scan_cal::board::RetroDetectorTuning;
+
+// Laser stripe geometry lives in scan-cal so the marker mask cleanup shares the same type.
+pub use scan_cal::model::StripeOrientation;
 
 #[derive(Debug, Clone)]
 pub struct StripeConfig {
@@ -40,6 +35,9 @@ impl Default for StripeConfig {
 #[derive(Debug, Clone)]
 pub struct NirStereoConfig {
     pub stride: u32,
+    /// Depth-search envelope of the NIR matcher, in mm. Wider than the 150–400 mm optimal
+    /// working range (canonical: `scan_api::capabilities.working_distance_mm`, mirrored by
+    /// `scan_slam::distance`): the matcher must keep searching while the HUD reports TOO FAR.
     pub z_min_mm: f32,
     pub z_max_mm: f32,
     pub min_zncc: f32,
@@ -65,20 +63,26 @@ impl Default for NirStereoConfig {
 #[derive(Debug, Clone)]
 pub struct MarkerConfig {
     pub use_nir_detector: bool,
-    pub epipolar_tol_px: f64,
+    /// Stereo-triangulation validity envelope, in mm. Wider than the 150–400 mm optimal
+    /// working range (canonical: `scan_api::capabilities.working_distance_mm`, mirrored by
+    /// `scan_slam::distance`): markers outside the optimal zone are still valid observations,
+    /// they only change the HUD zone classification.
     pub z_min_mm: f64,
     pub z_max_mm: f64,
     pub map_tol_mm: f64,
+    /// Retro-path segmentation knobs (threshold offset + clamp); defaults are the validated
+    /// Raptor values. The NIR detector derives its gates physically and needs no tuning.
+    pub retro: RetroDetectorTuning,
 }
 
 impl Default for MarkerConfig {
     fn default() -> Self {
         Self {
             use_nir_detector: false,
-            epipolar_tol_px: 2.0,
             z_min_mm: 100.0,
             z_max_mm: 550.0,
             map_tol_mm: 2.5,
+            retro: RetroDetectorTuning::default(),
         }
     }
 }
@@ -129,7 +133,7 @@ impl Default for ScannerQuirks {
             world_origin_mm: [66.8, 0.0, 275.0],
             stereo_pair_tolerance_us: 5_000,
             marker_pose_max_age_us: 40_000,
-            rgb_max_age_us: 20_000,
+            rgb_max_age_us: 100_000,
             imu_invert_y: true,
         }
     }

@@ -139,8 +139,7 @@ impl SceneTreePanel {
                                         && *rid == node.id
                                     {
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(buf)
-                                                .desired_width(110.0),
+                                            egui::TextEdit::singleline(buf).desired_width(110.0),
                                         );
                                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                             self.renaming = None;

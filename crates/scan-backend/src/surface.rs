@@ -15,12 +15,20 @@ struct ChunkEntry {
 #[derive(Default)]
 pub(super) struct LiveSurfaceCache {
     chunks: HashMap<[i32; 3], ChunkEntry>,
+    /// Stable insertion order of active non-empty chunks so unchanged prefixes stay aligned.
+    chunk_order: Vec<[i32; 3]>,
+    chunk_index: HashMap<[i32; 3], usize>,
+    /// Lowest index in `chunk_order` modified since the previous `write_to_buffer`.
+    dirty_from_chunk: usize,
     total_vertices: usize,
 }
 
 impl LiveSurfaceCache {
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.chunk_order.clear();
+        self.chunk_index.clear();
+        self.dirty_from_chunk = 0;
         self.total_vertices = 0;
     }
 
@@ -47,6 +55,13 @@ impl LiveSurfaceCache {
                 self.total_vertices -= prev.positions.len();
             }
             if surface.vertices.is_empty() {
+                if let Some(idx) = self.chunk_index.remove(&chunk) {
+                    self.chunk_order.swap_remove(idx);
+                    if let Some(&moved) = self.chunk_order.get(idx) {
+                        self.chunk_index.insert(moved, idx);
+                    }
+                    self.dirty_from_chunk = self.dirty_from_chunk.min(idx);
+                }
                 continue;
             }
             let mut bmin = [f32::INFINITY; 3];
@@ -63,6 +78,15 @@ impl LiveSurfaceCache {
                 .map(|c| [c[0], c[1], c[2], 255])
                 .collect();
             self.total_vertices += surface.vertices.len();
+            let idx = if let Some(&existing_idx) = self.chunk_index.get(&chunk) {
+                existing_idx
+            } else {
+                let new_idx = self.chunk_order.len();
+                self.chunk_order.push(chunk);
+                self.chunk_index.insert(chunk, new_idx);
+                new_idx
+            };
+            self.dirty_from_chunk = self.dirty_from_chunk.min(idx);
             self.chunks.insert(
                 chunk,
                 ChunkEntry {
@@ -77,8 +101,13 @@ impl LiveSurfaceCache {
         Some(start.elapsed())
     }
 
-    /// Flatten all cached chunks into `buf`, reusing existing vector allocations.
-    pub fn write_to_buffer(&self, buf: &mut PointCloudBuffer) -> (usize, [[f32; 3]; 2]) {
+    /// Flatten all cached chunks into `buf` in stable chunk order, reusing existing allocations
+    /// and recording `unchanged_prefix_len` so the GPU renderer skips unchanged leading points.
+    pub fn write_to_buffer(
+        &mut self,
+        buf: &mut PointCloudBuffer,
+        voxel_size_mm: f32,
+    ) -> (usize, [[f32; 3]; 2]) {
         buf.positions.clear();
         buf.normals.clear();
         buf.colors_rgba.clear();
@@ -90,9 +119,17 @@ impl LiveSurfaceCache {
         buf.colors_rgba.reserve(self.total_vertices);
         quality.reserve(self.total_vertices);
 
+        let dirty_start = self.dirty_from_chunk.min(self.chunk_order.len());
+        let mut unchanged_prefix_len = 0usize;
         let mut bmin = [f32::INFINITY; 3];
         let mut bmax = [f32::NEG_INFINITY; 3];
-        for entry in self.chunks.values() {
+        for (i, chunk_key) in self.chunk_order.iter().enumerate() {
+            let Some(entry) = self.chunks.get(chunk_key) else {
+                continue;
+            };
+            if i < dirty_start {
+                unchanged_prefix_len += entry.positions.len();
+            }
             buf.positions.extend_from_slice(&entry.positions);
             buf.normals.extend_from_slice(&entry.normals);
             buf.colors_rgba.extend_from_slice(&entry.colors_rgba);
@@ -102,7 +139,11 @@ impl LiveSurfaceCache {
                 bmax[k] = bmax[k].max(entry.bounds_mm[1][k]);
             }
         }
+        self.dirty_from_chunk = self.chunk_order.len();
+
         buf.quality = Some(quality);
+        buf.point_spacing_mm = voxel_size_mm;
+        buf.unchanged_prefix_len = unchanged_prefix_len;
         buf.revision += 1;
 
         let bounds = if self.total_vertices == 0 {
@@ -202,30 +243,37 @@ mod tests {
             deviation_mm: None,
             quality: None,
             selected: Vec::new(),
+            markers: Vec::new(),
+            point_spacing_mm: 0.0,
+            unchanged_prefix_len: 0,
             revision: 0,
         };
 
         vol.integrate_samples(&patch_samples(0));
         assert!(cache.update_dirty(&mut vol, 1.0, 1).is_some());
-        let (n1, _) = cache.write_to_buffer(&mut buf);
+        let (n1, _) = cache.write_to_buffer(&mut buf, 1.0);
         assert!(n1 > 0);
         assert_eq!(buf.revision, 1);
+        assert_eq!(buf.point_spacing_mm, 1.0);
+        assert_eq!(buf.unchanged_prefix_len, 0);
 
         // No new dirty chunks -> no work
         assert!(cache.update_dirty(&mut vol, 1.0, 1).is_none());
 
-        // Integrate second disjoint patch in another chunk
+        // Integrate second disjoint patch in another chunk -> leading chunk stays unchanged
         vol.integrate_samples(&patch_samples(32));
         assert!(cache.update_dirty(&mut vol, 1.0, 1).is_some());
-        let (n2, _) = cache.write_to_buffer(&mut buf);
+        let (n2, _) = cache.write_to_buffer(&mut buf, 1.0);
         assert_eq!(n2, n1 * 2);
         assert_eq!(buf.revision, 2);
+        assert_eq!(buf.unchanged_prefix_len, n1);
 
         // Clearing resets cache
         cache.clear();
         assert!(cache.is_empty());
-        let (n3, bounds) = cache.write_to_buffer(&mut buf);
+        let (n3, bounds) = cache.write_to_buffer(&mut buf, 1.0);
         assert_eq!(n3, 0);
+        assert_eq!(buf.unchanged_prefix_len, 0);
         assert_eq!(bounds, [[0.0; 3], [0.0; 3]]);
     }
 }

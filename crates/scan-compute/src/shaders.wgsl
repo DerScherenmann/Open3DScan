@@ -100,14 +100,24 @@ fn fs_line(in: LineVertexOut) -> @location(0) vec4<f32> {
     return in.color;
 }
 
-// ---------- 2. Point Cloud (Instanced Circular Splats) ----------
+// ---------- 2. Point Cloud (Tangent-Oriented 3D Circular Surfels) ----------
+
+fn decode_oct_normal(packed: u32) -> vec3<f32> {
+    let e = unpack2x16snorm(packed);
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if n.z < 0.0 {
+        let sx = select(-1.0, 1.0, n.x >= 0.0);
+        let sy = select(-1.0, 1.0, n.y >= 0.0);
+        n = vec3<f32>((1.0 - abs(e.y)) * sx, (1.0 - abs(e.x)) * sy, n.z);
+    }
+    return normalize(n);
+}
 
 struct PointInstanceIn {
     @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) deviation: f32,
-    @location(4) quality: f32,
+    @location(1) normal_oct: u32,
+    @location(2) color_rgba8: u32,
+    @location(3) dev_quality: u32,
 };
 
 struct PointVertexOut {
@@ -135,26 +145,44 @@ fn vs_point(
     );
     let uv = corners[vid];
     let wp = (u_cam.model * vec4<f32>(inst.position, 1.0)).xyz;
-    let wn = normalize((u_cam.model * vec4<f32>(inst.normal, 0.0)).xyz);
-    var clip = u_cam.view_proj * vec4<f32>(wp, 1.0);
+    let local_n = decode_oct_normal(inst.normal_oct);
+    let raw_wn = (u_cam.model * vec4<f32>(local_n, 0.0)).xyz;
+    let v_dir = normalize(u_cam.eye_pos.xyz - wp);
+    let wn = normalize(select(v_dir, raw_wn, dot(raw_wn, raw_wn) > 1e-8));
 
-    // Perspective world-space surfel radius so zoom-in stays dense and zoom-out stays crisp
-    let vp_w = max(u_cam.viewport.x, 1.0);
+    // Orient surfel in the surface tangent plane; smoothly tilt toward camera only at extreme
+    // grazing angles so silhouettes stay watertight while flat/curved faces merge cleanly.
+    let ndotv = dot(wn, v_dir);
+    let facing_n = select(-wn, wn, ndotv >= 0.0);
+    let disc_n = normalize(mix(v_dir, facing_n, smoothstep(0.0, 0.45, abs(ndotv))));
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(disc_n.y) > 0.9);
+    let tangent = normalize(cross(up_ref, disc_n));
+    let bitangent = cross(disc_n, tangent);
+
+    // World-space surfel radius coupled to voxel spacing, with screen-space floor/ceiling
+    // so zoomed-out scans stay solid and zoomed-in views bound overdraw.
     let vp_h = max(u_cam.viewport.y, 1.0);
     let proj_y = max(u_cam.viewport.z, 1.0);
-    let world_r = max(u_cam.params.w, 0.20);
-    let px_r = clamp((world_r * proj_y * vp_h * 0.5) / max(clip.w, 1.0), 1.0, 26.0);
-    clip.x += uv.x * (px_r * 2.0 / vp_w) * clip.w;
-    clip.y += uv.y * (px_r * 2.0 / vp_h) * clip.w;
+    let center_w = u_cam.view_proj[0].w * wp.x
+        + u_cam.view_proj[1].w * wp.y
+        + u_cam.view_proj[2].w * wp.z
+        + u_cam.view_proj[3].w;
+    let world_r = max(u_cam.params.w, 0.05);
+    let px_r_world = (world_r * proj_y * vp_h * 0.5) / max(center_w, 1.0);
+    let clamped_px_r = clamp(px_r_world, 0.9, 24.0);
+    let eff_world_r = world_r * (clamped_px_r / max(px_r_world, 1e-4));
+
+    let corner_wp = wp + (tangent * uv.x + bitangent * uv.y) * eff_world_r;
+    let clip = u_cam.view_proj * vec4<f32>(corner_wp, 1.0);
 
     var out: PointVertexOut;
     out.clip_pos = clip;
     out.quad_uv = uv;
-    out.world_pos = wp;
+    out.world_pos = corner_wp;
     out.world_normal = wn;
-    out.color = inst.color;
-    out.deviation = inst.deviation;
-    out.quality = inst.quality;
+    out.color = unpack4x8unorm(inst.color_rgba8);
+    out.deviation = unpack2x16snorm(inst.dev_quality).x * 100.0;
+    out.quality = unpack2x16unorm(inst.dev_quality).y;
     return out;
 }
 
@@ -164,18 +192,55 @@ fn fs_point(in: PointVertexOut) -> @location(0) vec4<f32> {
     if r2 > 1.0 {
         discard;
     }
+    // Selected points encode alpha < 0.75 so red selection stays visible in every shading mode.
+    if in.color.a < 0.75 {
+        let sel = srgb_to_linear(in.color.rgb);
+        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, sel), 1.0);
+    }
     let mode = u32(u_cam.params.x + 0.5);
-    let edge_shade = 1.0 - 0.14 * r2;
     if mode == 6u {
         let qc = srgb_to_linear(scan_quality_color(in.quality));
-        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, qc) * edge_shade, 1.0);
+        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, qc), 1.0);
     }
     if mode == 5u {
         let hm = srgb_to_linear(heatmap_color(in.deviation, u_cam.params.z));
-        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, hm) * edge_shade, 1.0);
+        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, hm), 1.0);
     }
-    let albedo = srgb_to_linear(in.color.rgb);
-    let lit = studio_lighting(in.world_pos, in.world_normal, albedo) * edge_shade;
+    if mode == 4u {
+        // Analytical studio matcap (ceramic blue-silver)
+        let n = normalize(in.world_normal);
+        let v = normalize(u_cam.eye_pos.xyz - in.world_pos);
+        let nn = select(-n, n, dot(n, v) >= 0.0);
+        let r = reflect(-v, nn);
+        let up = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
+        let horizon = pow(1.0 - abs(r.y), 3.0);
+        let fresnel = pow(1.0 - max(dot(nn, v), 0.0), 2.2);
+        let base = mix(vec3<f32>(0.10, 0.14, 0.22), vec3<f32>(0.78, 0.86, 0.96), up);
+        let col = base + vec3<f32>(0.30, 0.45, 0.65) * horizon * 0.45 + vec3<f32>(0.22, 0.35, 0.50) * fresnel;
+        return vec4<f32>(col, 1.0);
+    }
+    if mode == 3u {
+        // 3D world-space UV/scale checkerboard preview (10 mm cells)
+        let c = (i32(floor(in.world_pos.x * 0.1))
+            + i32(floor(in.world_pos.y * 0.1))
+            + i32(floor(in.world_pos.z * 0.1))) & 1;
+        let albedo = select(vec3<f32>(0.24, 0.30, 0.38), vec3<f32>(0.72, 0.80, 0.90), c == 0);
+        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, albedo), 1.0);
+    }
+    if mode == 2u {
+        // Captured per-point RGB vertex color
+        let albedo = srgb_to_linear(in.color.rgb);
+        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, albedo), 1.0);
+    }
+    if mode == 1u {
+        // Wireframe / hollow surfel ring view
+        if r2 < 0.42 {
+            discard;
+        }
+        return vec4<f32>(0.36, 0.80, 1.0, 1.0);
+    }
+    // Mode 0: Solid CAD clay
+    let lit = studio_lighting(in.world_pos, in.world_normal, vec3<f32>(0.62, 0.72, 0.84));
     return vec4<f32>(lit, 1.0);
 }
 
@@ -186,6 +251,7 @@ struct MeshVertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) deviation: f32,
+    @location(4) color: vec4<f32>,
 };
 
 struct MeshVertexOut {
@@ -194,6 +260,7 @@ struct MeshVertexOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) deviation: f32,
+    @location(4) color: vec4<f32>,
 };
 
 @vertex
@@ -206,6 +273,7 @@ fn vs_mesh(in: MeshVertexIn) -> MeshVertexOut {
     out.world_normal = wn;
     out.uv = in.uv;
     out.deviation = in.deviation;
+    out.color = in.color;
     return out;
 }
 
@@ -240,9 +308,9 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, albedo), 1.0);
     }
     if mode == 2u {
-        // VertexColor / normal-tinted studio look
-        let n_col = normalize(in.world_normal) * 0.25 + vec3<f32>(0.65);
-        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, n_col), 1.0);
+        // Captured per-vertex RGB color
+        let albedo = srgb_to_linear(in.color.rgb);
+        return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, albedo), 1.0);
     }
     // Mode 0: Solid CAD clay
     return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, vec3<f32>(0.62, 0.72, 0.84)), 1.0);

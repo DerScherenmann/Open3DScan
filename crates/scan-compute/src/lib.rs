@@ -7,7 +7,7 @@ pub mod camera;
 pub mod compute;
 pub mod renderer;
 
-pub use camera::{OrbitCamera, identity_mat4};
+pub use camera::{OrbitCamera, identity_mat4, mat4_mul};
 pub use compute::{ComputeContext, ComputeProfile, DepthPipeline};
 pub use renderer::{LaserLineRenderItem, MarkerRenderItem, RenderItem, ViewportRenderer};
 pub use scan_api::{MeshBuffer, PointCloudBuffer, ShadingMode};

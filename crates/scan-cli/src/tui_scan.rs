@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use scan_api::{ScanMode, TrackingMode};
 use scan_cal::board::{
-    CalibrationBoard, DetectedBlob, detect_bright_blobs, detect_retro_markers,
+    CalibrationBoard, DetectedBlob, RetroDetectorTuning, detect_bright_blobs, detect_retro_markers,
     triangulate_stereo_markers,
 };
 use scan_cal::orbbec_flash;
@@ -468,9 +468,22 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                 } = pair.ir2
                 {
                     last_ir2_blobs = if cfg.mode == WorkMode::LaserLines {
-                        detect_retro_markers(&gray8, width, height)
+                        detect_retro_markers(
+                            &gray8,
+                            width,
+                            height,
+                            &RetroDetectorTuning::default(),
+                            scan_cal::StripeOrientation::Vertical,
+                        )
                     } else {
-                        scan_cal::board::detect_nir_markers(&gray8, width, height)
+                        scan_cal::board::detect_nir_markers(
+                            &gray8,
+                            width,
+                            height,
+                            Some(cal),
+                            150.0,
+                            650.0,
+                        )
                     };
                     last_ir2_gray = Some((width, height, gray8));
                 }
@@ -528,9 +541,22 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                         let previous_pose = current_pose.take();
                         last_matched_known = 0;
                         let blobs = if cfg.mode == WorkMode::LaserLines {
-                            detect_retro_markers(&gray8, width, height)
+                            detect_retro_markers(
+                                &gray8,
+                                width,
+                                height,
+                                &RetroDetectorTuning::default(),
+                                scan_cal::StripeOrientation::Vertical,
+                            )
                         } else {
-                            scan_cal::board::detect_nir_markers(&gray8, width, height)
+                            scan_cal::board::detect_nir_markers(
+                                &gray8,
+                                width,
+                                height,
+                                Some(cal),
+                                150.0,
+                                650.0,
+                            )
                         };
                         if !blobs.is_empty() {
                             last_markers = blobs.len();
@@ -608,7 +634,9 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                         let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
                         let zs: Vec<f64> = pts64
                             .iter()
-                            .map(|&p| (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0))
+                            .map(|&p| {
+                                (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
+                            })
                             .collect();
                         last_dist = if zs.len() < 15 {
                             DistanceTelemetry::default()
@@ -875,7 +903,11 @@ fn post_scan_workflow(
 
     let ply_path = out_prefix.with_extension("ply");
     if raw_points.is_empty() {
-        println!("Scan finished with 0 points (try aiming 150-400 mm at target).");
+        println!(
+            "Scan finished with 0 points (try aiming {}-{} mm at target).",
+            scan_slam::distance::OPTIMAL_MIN_MM,
+            scan_slam::distance::OPTIMAL_MAX_MM
+        );
         return Ok(());
     }
 
@@ -1059,9 +1091,7 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
         start_armed: false,
         ..Default::default()
     };
-    let mut session = driver
-        .start_session(&dev, cfg)
-        .map_err(|e| e.to_string())?;
+    let mut session = driver.start_session(&dev, cfg).map_err(|e| e.to_string())?;
     let term = RawTermGuard::enter();
 
     let mut dots_seen = 0usize;
@@ -1111,7 +1141,9 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
                         let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
                         let zs: Vec<f64> = pts
                             .iter()
-                            .map(|&p| (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0))
+                            .map(|&p| {
+                                (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
+                            })
                             .collect();
                         last_dist = evaluate_distance_z(&zs);
                     }

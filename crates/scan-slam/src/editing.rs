@@ -1,7 +1,7 @@
 //! Point cloud editing operations: voxel downsampling, RANSAC floor removal,
 //! statistical outlier filtering, and isolated component removal.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::math::{cross, dot, norm, normalize, sub};
 
@@ -10,7 +10,7 @@ pub fn voxel_downsample(points: &[[f64; 3]], voxel_mm: f64) -> Vec<[f64; 3]> {
     if voxel_mm <= 1e-6 {
         return points.to_vec();
     }
-    let mut grid: HashMap<[i32; 3], ([f64; 3], usize)> = HashMap::new();
+    let mut grid: HashMap<[i32; 3], ([f64; 3], usize)> = HashMap::default();
     for &p in points {
         let key = [
             (p[0] / voxel_mm).floor() as i32,
@@ -42,7 +42,9 @@ pub fn remove_dominant_plane(
     let mut best_inliers = 0usize;
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_idx = || -> usize {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((seed >> 33) as usize) % n
     };
 
@@ -85,6 +87,54 @@ pub fn remove_dominant_plane(
     Some((plane, keep))
 }
 
+/// Compute a unit plane `(normal, d)` passing through three non-collinear 3D points (`dot(n, p) + d = 0`).
+pub fn plane_from_three_points(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+) -> Option<([f64; 3], f64)> {
+    let normal = cross(sub(p1, p0), sub(p2, p0));
+    let nl = norm(normal);
+    if nl < 1e-6 {
+        return None;
+    }
+    let u = [normal[0] / nl, normal[1] / nl, normal[2] / nl];
+    let d = -dot(u, p0);
+    Some((u, d))
+}
+
+/// Remove points on a specified plane `dot(normal, p) + d = 0`.
+///
+/// - When `remove_below` is `false`, removes points within `±distance_threshold_mm` of the plane.
+/// - When `remove_below` is `true`, removes the plane band AND all points on the negative-normal side
+///   (`dot(u, p) + d <= distance_threshold_mm`).
+pub fn remove_plane(
+    points: &[[f64; 3]],
+    normal: [f64; 3],
+    d: f64,
+    distance_threshold_mm: f64,
+    remove_below: bool,
+) -> Vec<usize> {
+    let u = normalize(normal);
+    if norm(u) < 0.5 {
+        return (0..points.len()).collect();
+    }
+    let tol = distance_threshold_mm.max(0.0);
+    points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            let signed = dot(u, **p) + d;
+            if remove_below {
+                signed > tol
+            } else {
+                signed.abs() > tol
+            }
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Remove sparse floating noise points using a spatial-hash neighborhood density filter.
 pub fn remove_sparse_outliers(
     points: &[[f64; 3]],
@@ -94,7 +144,7 @@ pub fn remove_sparse_outliers(
     if radius_mm <= 1e-6 || points.is_empty() {
         return (0..points.len()).collect();
     }
-    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::default();
     for (idx, p) in points.iter().enumerate() {
         let key = [
             (p[0] / radius_mm).floor() as i32,
@@ -147,7 +197,7 @@ pub fn remove_isolated_components(
     if points.is_empty() || voxel_mm <= 1e-6 {
         return (0..points.len()).collect();
     }
-    let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::default();
     for (i, p) in points.iter().enumerate() {
         let k = [
             (p[0] / voxel_mm).floor() as i32,
@@ -157,7 +207,7 @@ pub fn remove_isolated_components(
         cells.entry(k).or_default().push(i);
     }
 
-    let mut visited: HashSet<[i32; 3]> = HashSet::new();
+    let mut visited: HashSet<[i32; 3]> = HashSet::default();
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     for &start in cells.keys() {
         if visited.contains(&start) {
@@ -220,5 +270,35 @@ mod tests {
         }
         let (_plane, keep) = remove_dominant_plane(&pts, 0.5, 60).unwrap();
         assert_eq!(keep.len(), 15);
+    }
+
+    #[test]
+    fn three_point_plane_removes_floor_and_below() {
+        let mut pts = Vec::new();
+        // Floor at y = 10
+        for x in 0..5 {
+            for z in 0..5 {
+                pts.push([x as f64 * 10.0, 10.0, z as f64 * 10.0]);
+            }
+        }
+        // Noise below floor at y = 2
+        pts.push([10.0, 2.0, 10.0]);
+        // Object above floor at y = 25
+        pts.push([10.0, 25.0, 10.0]);
+        pts.push([20.0, 30.0, 20.0]);
+
+        let (n, d) =
+            plane_from_three_points([0.0, 10.0, 0.0], [0.0, 10.0, 40.0], [40.0, 10.0, 0.0])
+                .unwrap();
+        // Orient normal upward (+Y)
+        let (n, d) = if n[1] < 0.0 {
+            ([-n[0], -n[1], -n[2]], -d)
+        } else {
+            (n, d)
+        };
+        let keep_band = remove_plane(&pts, n, d, 1.0, false);
+        assert_eq!(keep_band.len(), 3); // noise below + 2 object pts
+        let keep_above = remove_plane(&pts, n, d, 1.0, true);
+        assert_eq!(keep_above.len(), 2); // only 2 object pts
     }
 }

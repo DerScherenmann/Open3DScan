@@ -78,6 +78,51 @@ pub const PROP_RAW_IMU_CFG: u32 = 4024;
 pub const PROP_RAW_BASELINE: u32 = 4026;
 pub const PROP_RAW_CALIB_TABLE: u32 = 4027;
 pub const PROP_RAW_MODE_PARAMS: u32 = 4034;
+/// Raw data list of firmware-supported 52-byte work-mode entries (`checksum[16] + name[32] + flags[4]`).
+pub const PROP_WORK_MODE_LIST: u32 = 4037;
+
+/// Single firmware work-mode descriptor returned by `PROP_WORK_MODE_LIST` (`4037`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkModeEntry {
+    pub checksum: [u8; 16],
+    pub name: String,
+    pub flags: u32,
+    pub raw_52: [u8; 52],
+}
+
+impl WorkModeEntry {
+    /// Build the 54-byte `SET_STRUCT_EXT` payload for `PROP_WORK_MODE` (`1043`).
+    pub fn to_set_payload(&self) -> [u8; 54] {
+        let mut out = [0u8; 54];
+        out[2..54].copy_from_slice(&self.raw_52);
+        out
+    }
+}
+
+/// Parse packed 52-byte firmware work-mode entries from `PROP_WORK_MODE_LIST` (`4037`).
+pub fn parse_work_mode_list(raw: &[u8]) -> Vec<WorkModeEntry> {
+    let mut entries = Vec::new();
+    for chunk in raw.as_chunks::<52>().0 {
+        let raw_52 = *chunk;
+        let mut checksum = [0u8; 16];
+        checksum.copy_from_slice(&chunk[0..16]);
+        let name_end = chunk[16..48].iter().position(|&b| b == 0).unwrap_or(32);
+        let name = String::from_utf8_lossy(&chunk[16..16 + name_end])
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let flags = u32::from_le_bytes([chunk[48], chunk[49], chunk[50], chunk[51]]);
+        entries.push(WorkModeEntry {
+            checksum,
+            name,
+            flags,
+            raw_52,
+        });
+    }
+    entries
+}
 
 /// Verified CR-Scan Raptor firmware work modes (`op = 0x001c`, `prop = 1043`, 54-byte payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,11 +329,30 @@ impl<'a> OrbbecXuClient<'a> {
         Ok(())
     }
 
-    /// Switch the CR-Scan Raptor firmware work mode (`LaserLines`, `ChipScaleSpeckle`, `SensorBinnedSpeckle`).
-    pub fn set_work_mode(&self, mode: WorkMode) -> io::Result<()> {
+    /// Query the firmware's supported work-mode table (`PROP_WORK_MODE_LIST = 4037`).
+    pub fn get_work_mode_list(&self) -> io::Result<Vec<WorkModeEntry>> {
+        let raw = self.read_raw_data(PROP_WORK_MODE_LIST)?;
+        Ok(parse_work_mode_list(&raw))
+    }
+
+    /// Switch firmware work mode by name via dynamic `PROP_WORK_MODE_LIST` (`4037`) lookup,
+    /// falling back to the verified hardcoded payload for `fallback` if `4037` is unavailable.
+    pub fn set_work_mode_by_name(&self, name: &str, fallback: WorkMode) -> io::Result<()> {
         let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
         let _ = self.set_int(2019, 0);
-        self.set_struct_ext(PROP_WORK_MODE, &mode.payload_bytes())
+        if let Ok(entries) = self.get_work_mode_list()
+            && let Some(entry) = entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name.trim()))
+        {
+            return self.set_struct_ext(PROP_WORK_MODE, &entry.to_set_payload());
+        }
+        self.set_struct_ext(PROP_WORK_MODE, &fallback.payload_bytes())
+    }
+
+    /// Switch the CR-Scan Raptor firmware work mode (`LaserLines`, `ChipScaleSpeckle`, `SensorBinnedSpeckle`).
+    pub fn set_work_mode(&self, mode: WorkMode) -> io::Result<()> {
+        self.set_work_mode_by_name(mode.as_str(), mode)
     }
 
     /// Safely turn off all laser, LED, and button ring emitters.
@@ -409,5 +473,25 @@ mod transaction_tests {
         assert!(validate_response_header(1, 2, 1, 2).is_ok());
         assert!(validate_response_header(1, 2, 1, 1).is_err());
         assert!(validate_response_header(1, 2, 2, 2).is_err());
+    }
+
+    #[test]
+    fn parses_prop_4037_work_mode_list_and_reconstructs_set_payload() {
+        let laser = WorkMode::LaserLines.payload_bytes();
+        let speckle = WorkMode::ChipScaleSpeckle.payload_bytes();
+        // prop 4037 packs 52-byte records (payload[2..54]) plus optional 2-byte trailing pad.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&laser[2..54]);
+        raw.extend_from_slice(&speckle[2..54]);
+        raw.extend_from_slice(&[0u8, 0u8]);
+
+        let entries = parse_work_mode_list(&raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Laser Lines Scan");
+        assert_eq!(entries[0].flags, 0x2e);
+        assert_eq!(entries[0].to_set_payload(), laser);
+        assert_eq!(entries[1].name, "Chip Scale Speckle Scan");
+        assert_eq!(entries[1].flags, 0x0a);
+        assert_eq!(entries[1].to_set_payload(), speckle);
     }
 }

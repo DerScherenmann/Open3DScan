@@ -4,6 +4,7 @@ use super::performance::Stage;
 use scan_api::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,7 +17,8 @@ enum Request {
 struct Snapshot {
     state: AppStateSnapshot,
     events: Vec<BackendEvent>,
-    previews: [Option<CameraPreviewFrame>; 3],
+    /// Per-camera delta: `None` means unchanged since previous snapshot; `Some(v)` replaces slot.
+    preview_updates: [Option<Option<CameraPreviewFrame>>; 3],
     clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
 }
@@ -24,18 +26,27 @@ pub struct WorkerBackend {
     tx: SyncSender<Request>,
     rx: Receiver<Snapshot>,
     worker: Option<JoinHandle<()>>,
-    data: Snapshot,
+    preview_cam: Arc<AtomicU8>,
+    state: AppStateSnapshot,
+    events: Vec<BackendEvent>,
+    previews: [Option<CameraPreviewFrame>; 3],
+    clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
+    meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     pending: bool,
 }
 impl WorkerBackend {
     pub fn new() -> Self {
         let (tx, requests) = mpsc::sync_channel(128);
         let (snapshots, rx) = mpsc::sync_channel(1);
+        let preview_cam = Arc::new(AtomicU8::new(0));
+        let worker_preview_cam = Arc::clone(&preview_cam);
         let worker = std::thread::spawn(move || {
             let mut backend = LiveScannerBackend::new();
+            backend.set_preview_camera_handle(worker_preview_cam);
             let mut last = Instant::now();
             let mut revisions = HashMap::new();
             let mut mesh_revisions = HashMap::new();
+            let mut preview_ts: [Option<i64>; 3] = [None, None, None];
             loop {
                 // After a bounded capture slice, check commands immediately before
                 // continuing the backlog. Only an idle capture queue needs a wait.
@@ -83,14 +94,23 @@ impl WorkerBackend {
                             meshes.insert(n.id, b);
                         }
                     }
-                    let previews = [PreviewCamera::Ir1, PreviewCamera::Ir2, PreviewCamera::Rgb]
-                        .map(|c| backend.camera_preview(c).cloned());
+                    let cams = [PreviewCamera::Ir1, PreviewCamera::Ir2, PreviewCamera::Rgb];
+                    let mut preview_updates: [Option<Option<CameraPreviewFrame>>; 3] =
+                        [None, None, None];
+                    for (idx, cam) in cams.into_iter().enumerate() {
+                        let cur = backend.camera_preview(cam);
+                        let cur_ts = cur.map(|f| f.timestamp_us);
+                        if cur_ts != preview_ts[idx] {
+                            preview_ts[idx] = cur_ts;
+                            preview_updates[idx] = Some(cur.cloned());
+                        }
+                    }
                     backend.record_timing(Stage::SnapshotCopy, start.elapsed());
                     if snapshots
                         .send(Snapshot {
                             state,
                             events: backend.poll_events(),
-                            previews,
+                            preview_updates,
                             clouds,
                             meshes,
                         })
@@ -109,31 +129,32 @@ impl WorkerBackend {
             tx,
             rx,
             worker: Some(worker),
+            preview_cam,
+            state: AppStateSnapshot::default(),
+            events: Vec::new(),
+            previews: [None, None, None],
+            clouds: HashMap::new(),
+            meshes: HashMap::new(),
             pending: false,
-            data: Snapshot {
-                state: AppStateSnapshot::default(),
-                events: Vec::new(),
-                previews: [None, None, None],
-                clouds: HashMap::new(),
-                meshes: HashMap::new(),
-            },
         }
     }
 }
 impl ScannerBackend for WorkerBackend {
     fn tick(&mut self, _: f32) {
         if let Ok(mut next) = self.rx.try_recv() {
-            self.data.clouds.extend(next.clouds);
-            self.data.meshes.extend(next.meshes);
-            self.data
-                .clouds
+            self.clouds.extend(next.clouds);
+            self.meshes.extend(next.meshes);
+            self.clouds
                 .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
-            self.data
-                .meshes
+            self.meshes
                 .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
-            self.data.state = next.state;
-            self.data.events.append(&mut next.events);
-            self.data.previews = next.previews;
+            self.state = next.state;
+            self.events.append(&mut next.events);
+            for (slot, upd) in self.previews.iter_mut().zip(next.preview_updates) {
+                if let Some(frame) = upd {
+                    *slot = frame;
+                }
+            }
             self.pending = false;
         }
         if !self.pending && self.tx.try_send(Request::Snapshot).is_ok() {
@@ -141,7 +162,7 @@ impl ScannerBackend for WorkerBackend {
         }
     }
     fn snapshot(&self) -> AppStateSnapshot {
-        self.data.state.clone()
+        self.state.clone()
     }
     fn send(&mut self, c: UiCommand) -> Result<(), String> {
         self.tx
@@ -149,21 +170,29 @@ impl ScannerBackend for WorkerBackend {
             .map_err(|e| format!("Backend busy/disconnected: {e}"))
     }
     fn poll_events(&mut self) -> Vec<BackendEvent> {
-        std::mem::take(&mut self.data.events)
+        std::mem::take(&mut self.events)
     }
     fn camera_preview(&self, c: PreviewCamera) -> Option<&CameraPreviewFrame> {
-        self.data.previews[match c {
+        self.previews[match c {
             PreviewCamera::Ir1 => 0,
             PreviewCamera::Ir2 => 1,
             PreviewCamera::Rgb => 2,
         }]
         .as_ref()
     }
+    fn set_preview_camera(&self, c: PreviewCamera) {
+        let code = match c {
+            PreviewCamera::Ir1 => 0,
+            PreviewCamera::Ir2 => 1,
+            PreviewCamera::Rgb => 2,
+        };
+        self.preview_cam.store(code, Ordering::Relaxed);
+    }
     fn point_cloud_buffer(&self, id: SceneNodeId) -> Option<&PointCloudBuffer> {
-        self.data.clouds.get(&id).map(Arc::as_ref)
+        self.clouds.get(&id).map(Arc::as_ref)
     }
     fn mesh_buffer(&self, id: SceneNodeId) -> Option<&MeshBuffer> {
-        self.data.meshes.get(&id).map(Arc::as_ref)
+        self.meshes.get(&id).map(Arc::as_ref)
     }
 }
 impl Drop for WorkerBackend {
