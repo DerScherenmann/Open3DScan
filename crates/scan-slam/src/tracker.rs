@@ -1593,7 +1593,7 @@ impl GlobalMarkerMap {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !used[*i])
-                    .filter(|(_, pm)| norm(sub(p, pm.mean_pos())) <= 1.0)
+                    .filter(|(_, pm)| norm(sub(p, pm.mean_pos())) <= 2.5)
                     .min_by(|(_, a), (_, b)| {
                         norm(sub(p, a.mean_pos())).total_cmp(&norm(sub(p, b.mean_pos())))
                     });

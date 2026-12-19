@@ -2342,7 +2342,12 @@ impl LiveScannerBackend {
             self.state.device.tracking_health = if self.consecutive_reg_failures >= lost_threshold {
                 self.current_marker_pose = None;
                 self.registration.clear_pose();
-                self.marker_map.clear_pending();
+                // Do NOT clear pending markers while acquiring the initial seed map — otherwise
+                // once `consecutive_reg_failures >= lost_threshold` every subsequent frame wipes
+                // `pending` after count=1 and the scan can never seed until restarted!
+                if !acquiring_markers {
+                    self.marker_map.clear_pending();
+                }
                 self.visible_marker_indices.clear();
                 self.sync_persistent_markers_to_state();
                 self.state.laser_lines.clear();
