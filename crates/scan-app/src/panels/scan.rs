@@ -47,6 +47,28 @@ pub struct ScanPanel {
     tuning_tab: TuningTab,
     button_config: ButtonMappingConfig,
     button_config_synced: bool,
+    photo_units: bool,
+}
+
+fn format_exposure(us: u32, photo_units: bool) -> String {
+    if !photo_units {
+        return format!("{us} µs");
+    }
+    if us >= 1_000_000 {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    } else {
+        let denom = (1_000_000.0 / us.max(1) as f64).round().max(1.0) as u32;
+        format!("1/{denom} s ({:.1} ms)", us as f64 / 1000.0)
+    }
+}
+
+fn format_gain(gain: u32, gain_min: u32, photo_units: bool) -> String {
+    let factor = gain as f32 / gain_min.max(1) as f32;
+    if !photo_units {
+        return format!("{factor:.1}×");
+    }
+    let iso = (factor * 100.0).round() as u32;
+    format!("ISO {iso} ({factor:.1}×)")
 }
 
 impl Default for ScanPanel {
@@ -68,6 +90,7 @@ impl Default for ScanPanel {
             tuning_tab: TuningTab::PresetsAndLive,
             button_config: load_button_config(),
             button_config_synced: false,
+            photo_units: true,
         }
     }
 }
@@ -311,17 +334,26 @@ impl ScanPanel {
                 ui.separator();
 
                 // 2. Optics
-                section_title(ui, "Optics (Live)");
+                ui.horizontal(|ui| {
+                    section_title(ui, "Optics (Live)");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(&mut self.photo_units, "1/s · ISO")
+                            .on_hover_text(
+                                "Display shutter speed as fraction (1/x s) and gain as ISO equivalent (base ISO 100)",
+                            );
+                    });
+                });
                 let mut auto_exp = dev.auto_exposure;
                 if ui.checkbox(&mut auto_exp, "Auto Exposure").changed() {
                     ctx.commands
                         .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
                 }
+                let photo_units = self.photo_units;
                 ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                     let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                     let mut exposure = dev.exposure_us;
                     if labeled_slider(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
-                        format!("{v} µs")
+                        format_exposure(v, photo_units)
                     }) {
                         ctx.commands
                             .push(UiCommand::Capture(CaptureCmd::SetExposureUs(exposure)));
@@ -330,7 +362,7 @@ impl ScanPanel {
                     if gain_max > gain_min {
                         let mut gain = dev.gain;
                         if labeled_slider(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
-                            format!("{:.1}×", v as f32 / 1000.0)
+                            format_gain(v, gain_min, photo_units)
                         }) {
                             ctx.commands
                                 .push(UiCommand::Capture(CaptureCmd::SetGain(gain)));
@@ -677,14 +709,19 @@ impl ScanPanel {
                         ctx.commands
                             .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
                     }
+                    ui.checkbox(&mut self.photo_units, "1/s·ISO")
+                        .on_hover_text(
+                            "Toggle between photo units (1/x s, ISO) and raw sensor units (µs, ×)",
+                        );
                 });
             });
             ui.add_space(2.0);
+            let photo_units = self.photo_units;
             ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                 let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                 let mut exposure = dev.exposure_us;
                 if labeled_slider(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
-                    format!("{v} µs")
+                    format_exposure(v, photo_units)
                 }) {
                     let now = std::time::Instant::now();
                     let due = self.last_exposure_sent.is_none_or(|(prev, t)| {
@@ -701,7 +738,7 @@ impl ScanPanel {
                     ui.add_space(3.0);
                     let mut gain = dev.gain;
                     if labeled_slider(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
-                        format!("{:.1}×", v as f32 / 1000.0)
+                        format_gain(v, gain_min, photo_units)
                     }) {
                         let now = std::time::Instant::now();
                         let due = self.last_gain_sent.is_none_or(|(prev, t)| {
@@ -717,11 +754,20 @@ impl ScanPanel {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Quick").size(10.5).color(TEXT_MUTED));
-                    for (label, us, g) in [
-                        ("1.5 ms", 1500u32, 1000u32),
-                        ("3.0 ms", 3000, 1000),
-                        ("Dark", 6000, 6000),
-                    ] {
+                    let quick = if photo_units {
+                        [
+                            ("1/667 s", 1500u32, 1000u32),
+                            ("1/333 s", 3000, 1000),
+                            ("ISO 600", 6000, 6000),
+                        ]
+                    } else {
+                        [
+                            ("1.5 ms", 1500u32, 1000u32),
+                            ("3.0 ms", 3000, 1000),
+                            ("Dark", 6000, 6000),
+                        ]
+                    };
+                    for (label, us, g) in quick {
                         if ui
                             .small_button(RichText::new(label).monospace().size(10.5))
                             .clicked()
