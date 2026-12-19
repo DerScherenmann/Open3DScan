@@ -24,6 +24,10 @@ pub struct CameraPipPanel {
     texture: Option<TextureHandle>,
     last_ts: i64,
     last_cam: PreviewCamera,
+    last_transform: (u8, bool, bool),
+    rot_quarters: u8,
+    flip_h: bool,
+    flip_v: bool,
     show_marker_overlay: bool,
 }
 
@@ -34,6 +38,10 @@ impl Default for CameraPipPanel {
             texture: None,
             last_ts: i64::MIN,
             last_cam: PreviewCamera::Ir1,
+            last_transform: (0, false, false),
+            rot_quarters: 0,
+            flip_h: false,
+            flip_v: false,
             show_marker_overlay: true,
         }
     }
@@ -65,15 +73,18 @@ impl CameraPipPanel {
             backend.set_preview_camera(self.active_cam);
 
             if let Some(frame) = backend.camera_preview(self.active_cam) {
+                let xform = (self.rot_quarters, self.flip_h, self.flip_v);
                 let needs_upload = self.texture.is_none()
                     || self.last_ts != frame.timestamp_us
-                    || self.last_cam != self.active_cam;
+                    || self.last_cam != self.active_cam
+                    || self.last_transform != xform;
                 if needs_upload
                     && frame.width > 0
                     && frame.height > 0
                     && frame.rgba8.len() == (frame.width * frame.height * 4) as usize
                 {
-                    let img = rotated_preview_image(frame, self.active_cam);
+                    let base_img = rotated_preview_image(frame, self.active_cam);
+                    let img = apply_preview_transform(base_img, self.rot_quarters, self.flip_h, self.flip_v);
                     match &mut self.texture {
                         Some(tex) => tex.set(img, TextureOptions::LINEAR),
                         None => {
@@ -86,6 +97,7 @@ impl CameraPipPanel {
                     }
                     self.last_ts = frame.timestamp_us;
                     self.last_cam = self.active_cam;
+                    self.last_transform = xform;
                 }
             }
 
@@ -154,12 +166,17 @@ impl CameraPipPanel {
                         continue;
                     }
                     let col = distance_color(m.distance_mm, dev.capabilities.working_distance_mm);
-                    // IR1 preview is rotated 90° clockwise: (u, v) -> (1 - v, u)
-                    let ru = (1.0 - m.image_uv[1]).clamp(0.0, 1.0);
-                    let rv = m.image_uv[0].clamp(0.0, 1.0);
+                    // IR1 preview is rotated 90° clockwise: (u, v) -> (1 - v, u), then user transform.
+                    let (ru, rv) = transform_uv(
+                        1.0 - m.image_uv[1],
+                        m.image_uv[0],
+                        self.rot_quarters,
+                        self.flip_h,
+                        self.flip_v,
+                    );
                     let pos = Pos2::new(
-                        img_rect.left() + ru * img_rect.width(),
-                        img_rect.top() + rv * img_rect.height(),
+                        img_rect.left() + ru.clamp(0.0, 1.0) * img_rect.width(),
+                        img_rect.top() + rv.clamp(0.0, 1.0) * img_rect.height(),
                     );
                     let glow = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 65);
                     p.circle_filled(pos, 8.0, glow);
@@ -168,15 +185,31 @@ impl CameraPipPanel {
                 }
             }
 
-            // Subtle camera info footer
+            // Subtle camera info footer + view orientation controls
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let cam_name = match self.active_cam {
-                    PreviewCamera::Ir1 => "IR Left (IR1)",
-                    PreviewCamera::Ir2 => "IR Right (IR2)",
-                    PreviewCamera::Rgb => "RGB Color",
+                    PreviewCamera::Ir1 => "IR1",
+                    PreviewCamera::Ir2 => "IR2",
+                    PreviewCamera::Rgb => "RGB",
                 };
                 ui.label(RichText::new(cam_name).size(10.5).color(TEXT_MUTED));
+                let rot_lbl = if self.rot_quarters == 0 {
+                    "↻".to_string()
+                } else {
+                    format!("↻{}°", u16::from(self.rot_quarters) * 90)
+                };
+                if ui
+                    .small_button(RichText::new(rot_lbl).size(10.5))
+                    .on_hover_text("Rotate live camera preview 90° clockwise")
+                    .clicked()
+                {
+                    self.rot_quarters = (self.rot_quarters + 1) % 4;
+                }
+                ui.toggle_value(&mut self.flip_h, RichText::new("⇄").size(10.5))
+                    .on_hover_text("Mirror live camera preview horizontally");
+                ui.toggle_value(&mut self.flip_v, RichText::new("⇅").size(10.5))
+                    .on_hover_text("Flip live camera preview vertically");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.active_cam == PreviewCamera::Ir1 {
                         ui.toggle_value(&mut self.show_marker_overlay, "Highlight")
@@ -184,7 +217,7 @@ impl CameraPipPanel {
                     }
                     if dev.tracking_mode == scan_api::TrackingMode::Marker {
                         ui.label(
-                            RichText::new(format!("{} markers", markers.len()))
+                            RichText::new(format!("{} mkr", markers.len()))
                                 .monospace()
                                 .size(10.5)
                                 .color(if markers.is_empty() {
@@ -195,8 +228,8 @@ impl CameraPipPanel {
                         );
                     } else {
                         let mode_lbl = match dev.tracking_mode {
-                            scan_api::TrackingMode::Geometry => "Geometry tracking",
-                            scan_api::TrackingMode::Texture => "Texture tracking",
+                            scan_api::TrackingMode::Geometry => "Geometry",
+                            scan_api::TrackingMode::Texture => "Texture",
                             scan_api::TrackingMode::Marker => unreachable!(),
                         };
                         ui.label(RichText::new(mode_lbl).size(10.5).color(TEXT_MUTED));
@@ -463,6 +496,56 @@ fn rotated_preview_image(frame: &scan_api::CameraPreviewFrame, cam: PreviewCamer
         }
     }
     ColorImage::from_rgba_unmultiplied([out_w, out_h], &out)
+}
+
+fn transform_uv(u: f32, v: f32, rot_quarters: u8, flip_h: bool, flip_v: bool) -> (f32, f32) {
+    let (mut ru, mut rv) = match rot_quarters % 4 {
+        1 => (1.0 - v, u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (v, 1.0 - u),
+        _ => (u, v),
+    };
+    if flip_h {
+        ru = 1.0 - ru;
+    }
+    if flip_v {
+        rv = 1.0 - rv;
+    }
+    (ru, rv)
+}
+
+fn apply_preview_transform(
+    img: ColorImage,
+    rot_quarters: u8,
+    flip_h: bool,
+    flip_v: bool,
+) -> ColorImage {
+    let rot = rot_quarters % 4;
+    if rot == 0 && !flip_h && !flip_v {
+        return img;
+    }
+    let [w, h] = img.size();
+    let src_pixels = img.pixels();
+    let (out_w, out_h) = if rot % 2 == 1 { (h, w) } else { (w, h) };
+    let mut out = vec![Color32::TRANSPARENT; out_w * out_h];
+    for y in 0..h {
+        for x in 0..w {
+            let (mut dx, mut dy) = match rot {
+                1 => (h - 1 - y, x),
+                2 => (w - 1 - x, h - 1 - y),
+                3 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            if flip_h {
+                dx = out_w - 1 - dx;
+            }
+            if flip_v {
+                dy = out_h - 1 - dy;
+            }
+            out[dy * out_w + dx] = src_pixels[y * w + x];
+        }
+    }
+    ColorImage::new([out_w, out_h], out)
 }
 
 #[cfg(test)]

@@ -89,9 +89,15 @@ impl ViewportWidget {
             && let Some(sp) = snap.scanner_pose
             && sp.attach_viewport
         {
+            let rolled_up = roll_up_vector(
+                sp.eye_mm,
+                sp.target_mm,
+                sp.up_mm,
+                self.scanner_cam_roll_quarters,
+            );
             self.main_pane
                 .camera
-                .set_look_at(sp.eye_mm, sp.target_mm, sp.up_mm, 0.25);
+                .set_look_at(sp.eye_mm, sp.target_mm, rolled_up, 0.25);
         } else if self.follow_scan
             && snap.scanner_pose.is_none()
             && !user_dragging
@@ -470,6 +476,38 @@ impl ViewportWidget {
         };
         if !banner_msg.is_empty() {
             paint_info_banner(painter, rect, &banner_msg, ACCENT_CYAN);
+        }
+    }
+}
+
+/// Roll a camera's `up` vector in 90° clockwise steps around the `(target - eye)` viewing axis.
+fn roll_up_vector(eye: [f32; 3], target: [f32; 3], up: [f32; 3], quarters: u8) -> [f32; 3] {
+    match quarters % 4 {
+        0 => up,
+        2 => [-up[0], -up[1], -up[2]],
+        q => {
+            let fx = target[0] - eye[0];
+            let fy = target[1] - eye[1];
+            let fz = target[2] - eye[2];
+            let fl = (fx * fx + fy * fy + fz * fz).sqrt();
+            if fl < 1e-6 {
+                return up;
+            }
+            let (fx, fy, fz) = (fx / fl, fy / fl, fz / fl);
+            // right = forward × up
+            let rx = fy * up[2] - fz * up[1];
+            let ry = fz * up[0] - fx * up[2];
+            let rz = fx * up[1] - fy * up[0];
+            let rl = (rx * rx + ry * ry + rz * rz).sqrt();
+            if rl < 1e-6 {
+                return up;
+            }
+            let (rx, ry, rz) = (rx / rl, ry / rl, rz / rl);
+            if q == 1 {
+                [-rx, -ry, -rz]
+            } else {
+                [rx, ry, rz]
+            }
         }
     }
 }

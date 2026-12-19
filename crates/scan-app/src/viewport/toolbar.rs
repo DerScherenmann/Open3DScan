@@ -281,6 +281,24 @@ impl ViewportWidget {
                             {
                                 self.follow_scan = !self.follow_scan;
                             }
+                            if self.follow_scan {
+                                let roll_lbl = if self.scanner_cam_roll_quarters == 0 {
+                                    "↻".to_string()
+                                } else {
+                                    format!("↻{}°", u16::from(self.scanner_cam_roll_quarters) * 90)
+                                };
+                                if ui
+                                    .selectable_label(
+                                        self.scanner_cam_roll_quarters != 0,
+                                        RichText::new(roll_lbl).size(11.0),
+                                    )
+                                    .on_hover_text("Roll Scanner Cam view 90° clockwise (0°/90°/180°/270°)")
+                                    .clicked()
+                                {
+                                    self.scanner_cam_roll_quarters =
+                                        (self.scanner_cam_roll_quarters + 1) % 4;
+                                }
+                            }
                             ui.separator();
                             if icon_toggle_button(ui, Icon::Focus, "Fit", false, ACCENT_CYAN)
                                 .on_hover_text("Frame Active Node (F)")
