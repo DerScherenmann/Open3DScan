@@ -146,6 +146,7 @@ pub struct LiveScannerBackend {
     last_marker_timestamp: Option<i64>,
     capture_after_us: i64,
     last_health_counts: (u64, u64),
+    last_reloc_diag_us: i64,
     is_armed_preview: bool,
     imu: ImuIntegrator,
     last_imu_ts_us: Option<u64>,
@@ -246,6 +247,7 @@ impl LiveScannerBackend {
             last_marker_timestamp: None,
             capture_after_us: i64::MAX,
             last_health_counts: (0, 0),
+            last_reloc_diag_us: i64::MIN / 2,
             is_armed_preview: false,
             imu: ImuIntegrator::default(),
             last_imu_ts_us: None,
@@ -1929,6 +1931,19 @@ impl LiveScannerBackend {
                         )
                     };
                     if let Some(m) = accepted {
+                        if relocalizing {
+                            push_log(
+                                &mut self.state,
+                                &mut self.events,
+                                LogLevel::Info,
+                                format!(
+                                    "Tracking relocalized ({} / {} visible markers matched, RMS {:.2} mm)",
+                                    m.matched_known,
+                                    markers_3d.len(),
+                                    m.rms_mm
+                                ),
+                            );
+                        }
                         if was_empty && !self.marker_map_preloaded {
                             // Lock world +Y to the exact gravity vector at frame-0 when the scan
                             // seeds (not an earlier desk/arming pose) with identity scan_start_rot
@@ -1957,6 +1972,24 @@ impl LiveScannerBackend {
                                 ),
                             );
                         }
+                    } else if relocalizing
+                        && timestamp_us.saturating_sub(self.last_reloc_diag_us) >= 2_000_000
+                    {
+                        self.last_reloc_diag_us = timestamp_us;
+                        let n3 = diameters_mm.iter().filter(|&&d| d < 4.5).count();
+                        let n6 = diameters_mm.len() - n3;
+                        push_log(
+                            &mut self.state,
+                            &mut self.events,
+                            LogLevel::Info,
+                            format!(
+                                "Reloc searching: visible={} (3mm={n3}, 6mm={n6}), map={}, pending={}, gravity_prior={}",
+                                markers_3d.len(),
+                                self.marker_map.len(),
+                                self.reloc.pending(),
+                                gravity_prior.is_some(),
+                            ),
+                        );
                     }
                 } else if self.state.device.session_state == ScanSessionState::Paused
                     && self.is_armed_preview
@@ -2337,7 +2370,7 @@ impl LiveScannerBackend {
             self.consecutive_reg_failures = self.consecutive_reg_failures.saturating_add(1);
             let acquiring_markers = self.state.device.tracking_mode == TrackingMode::Marker
                 && self.marker_map.is_empty();
-            let lost_threshold = if acquiring_markers { 10 } else { 8 };
+            let lost_threshold = if acquiring_markers { 10 } else { 15 };
             let prev_health = self.state.device.tracking_health;
             self.state.device.tracking_health = if self.consecutive_reg_failures >= lost_threshold {
                 self.current_marker_pose = None;

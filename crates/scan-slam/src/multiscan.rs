@@ -767,8 +767,10 @@ pub fn auto_align_by_markers_constrained(
 
     // Bound per-triangle and total hypothesis scoring on highly symmetric grids while
     // ensuring every well-conditioned source triangle gets tested without stalling 50 fps.
-    const MAX_HYPOTHESES: usize = 1500;
-    const MAX_HYPOTHESES_PER_TRI: usize = 48;
+    // Lower per-triangle cap spreads the budget across many source triangles so 1–2 noisy or
+    // partially-occluded outer-rim markers cannot starve clean interior triangles.
+    const MAX_HYPOTHESES: usize = 4000;
+    const MAX_HYPOTHESES_PER_TRI: usize = 16;
     let mut scored_hypotheses = 0usize;
     let mut tested_candidates = 0usize;
     let mut truncated = false;
@@ -957,6 +959,15 @@ pub fn auto_align_by_markers_constrained(
                         best_pairs = pairs;
                         best_pose = Some(cand);
                         best_rms = rms;
+                        // Early exit once we have an unambiguous 6+ marker lock with tight RMS
+                        // and clear margin over any runner-up hypothesis.
+                        if best_pairs.len() >= 6
+                            && best_rms <= 0.60
+                            && best_pairs.len() >= second_inliers + 2
+                            && (!reject_ambiguous || best_pairs.len() >= src_markers.len().min(8))
+                        {
+                            break 'outer;
+                        }
                     } else if let Some(cur_best) = best_pose
                         && poses_distinct(&cand, &cur_best)
                         && (pairs.len() > second_inliers
