@@ -923,6 +923,9 @@ impl LiveScannerBackend {
                 let next = !self.state.device.auto_exposure;
                 let _ = self.send(UiCommand::Capture(CaptureCmd::SetAutoExposure(next)));
             }
+            ScannerButtonAction::AutoExposeOnce => {
+                let _ = self.send(UiCommand::Capture(CaptureCmd::AutoExposeOnce));
+            }
             ScannerButtonAction::ZoomIn => {
                 self.events.push(BackendEvent::ViewportZoom(140.0));
             }

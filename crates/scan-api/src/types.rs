@@ -167,12 +167,13 @@ pub enum ScannerButtonAction {
     LaserSensitivityUp,
     LaserSensitivityDown,
     ToggleAutoExposure,
+    AutoExposeOnce,
     ZoomIn,
     ZoomOut,
 }
 
 impl ScannerButtonAction {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::None,
         Self::StartPauseScan,
         Self::StopScan,
@@ -185,6 +186,7 @@ impl ScannerButtonAction {
         Self::LaserSensitivityUp,
         Self::LaserSensitivityDown,
         Self::ToggleAutoExposure,
+        Self::AutoExposeOnce,
         Self::ZoomIn,
         Self::ZoomOut,
     ];
@@ -203,6 +205,7 @@ impl ScannerButtonAction {
             Self::LaserSensitivityUp => "Laser Threshold +5",
             Self::LaserSensitivityDown => "Laser Threshold −5",
             Self::ToggleAutoExposure => "Toggle Auto-Exposure",
+            Self::AutoExposeOnce => "One-Shot Auto-Exposure (1×)",
             Self::ZoomIn => "Viewport Zoom In",
             Self::ZoomOut => "Viewport Zoom Out",
         }
@@ -222,6 +225,7 @@ impl ScannerButtonAction {
             Self::LaserSensitivityUp => "laser_up",
             Self::LaserSensitivityDown => "laser_down",
             Self::ToggleAutoExposure => "toggle_ae",
+            Self::AutoExposeOnce => "ae_once",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
         }

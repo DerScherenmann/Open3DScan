@@ -524,7 +524,7 @@ fn apply_preview_transform(
     if rot == 0 && !flip_h && !flip_v {
         return img;
     }
-    let [w, h] = img.size();
+    let [w, h] = img.resolution();
     let src_pixels = img.pixels();
     let (out_w, out_h) = if rot % 2 == 1 { (h, w) } else { (w, h) };
     let mut out = vec![Color32::TRANSPARENT; out_w * out_h];
