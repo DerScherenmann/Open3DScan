@@ -30,6 +30,8 @@ pub enum CaptureCmd {
     SetLaserEnabled(bool),
     SetLaserPower(u8),
     SetLedLevel(u8),
+    /// 12 white texture/illumination LEDs (`0` = off, `1..=4` = brightness).
+    SetWhiteLedLevel(u8),
     SetAutoExposure(bool),
     SetExposureUs(u32),
     SetGain(u32),

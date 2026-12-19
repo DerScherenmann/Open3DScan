@@ -260,6 +260,9 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetLedLevel(l) => {
                     self.state.device.led_level = l.min(6);
                 }
+                CaptureCmd::SetWhiteLedLevel(l) => {
+                    self.state.device.white_led_level = l.min(4);
+                }
                 CaptureCmd::SetAutoExposure(en) => {
                     self.state.device.auto_exposure = en;
                     if en {

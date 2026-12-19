@@ -489,6 +489,24 @@ impl ScanPanel {
                     }
                 });
 
+                if self.primary_mode == PrimaryScanMode::Nir
+                    || dev.color_mapping
+                    || dev.tracking_mode == TrackingMode::Texture
+                {
+                    let mut led_idx = usize::from(dev.white_led_level.min(4));
+                    let led_label = if led_idx == 0 {
+                        "Off".to_string()
+                    } else {
+                        format!("Level {led_idx} / 4")
+                    };
+                    if labeled_stepped_slider(ui, "White LEDs", &mut led_idx, 4, led_label) {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::SetWhiteLedLevel(
+                                led_idx as u8,
+                            )));
+                    }
+                }
+
                 ui.separator();
 
                 // 3. Marker Sensitivity
@@ -895,6 +913,24 @@ impl ScanPanel {
                     }
                 });
             });
+            if self.primary_mode == PrimaryScanMode::Nir
+                || dev.color_mapping
+                || dev.tracking_mode == TrackingMode::Texture
+            {
+                ui.add_space(4.0);
+                let mut led_idx = usize::from(dev.white_led_level.min(4));
+                let led_label = if led_idx == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("Level {led_idx} / 4")
+                };
+                if labeled_stepped_slider(ui, "White LEDs", &mut led_idx, 4, led_label) {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SetWhiteLedLevel(
+                            led_idx as u8,
+                        )));
+                }
+            }
             if dev.auto_exposure {
                 ui.label(
                     RichText::new("Auto-exposure active — sliders mirror live exposure & gain")

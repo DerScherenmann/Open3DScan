@@ -234,6 +234,9 @@ pub trait ScannerSession: Send {
     }
     fn set_laser_enabled(&self, enabled: bool) -> io::Result<()>;
     fn set_led_level(&self, level: u8) -> io::Result<()>;
+    fn set_white_led_level(&self, _level: u8) -> io::Result<()> {
+        Ok(())
+    }
     fn set_record_sink(&self, sink: Option<RecordSink>);
     fn health(&self) -> SessionHealth;
     fn stop(&mut self);

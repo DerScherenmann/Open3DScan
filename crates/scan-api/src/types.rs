@@ -315,6 +315,8 @@ pub struct DeviceStatus {
     pub laser_power: u8,
     /// `0..=6`
     pub led_level: u8,
+    /// 12 white illumination/texture LEDs (`0` = off, `1..=4` = brightness)
+    pub white_led_level: u8,
     /// Automatic closed-loop exposure & gain control (enabled by default).
     pub auto_exposure: bool,
     /// Live exposure metering hint (surfaced to the operator when manual exposure is active).
@@ -361,6 +363,7 @@ impl Default for DeviceStatus {
             laser_enabled: false,
             laser_power: 4,
             led_level: 0,
+            white_led_level: 0,
             auto_exposure: true,
             exposure_hint: ExposureHint::Optimal,
             exposure_us: 2403,

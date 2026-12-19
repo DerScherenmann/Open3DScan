@@ -756,6 +756,11 @@ impl LiveScannerBackend {
         self.calibration = Some(calibration);
         self.calibration_records = cal_records;
         self.session = Some(sess);
+        if self.state.device.white_led_level > 0 {
+            if let Some(sess) = &self.session {
+                let _ = sess.set_white_led_level(self.state.device.white_led_level);
+            }
+        }
         self.auto_exposure.reset();
         if !self.marker_map_preloaded {
             self.marker_map.reset();
@@ -3172,6 +3177,14 @@ impl ScannerBackend for LiveScannerBackend {
                         sess.set_led_level(clamped).map_err(|e| e.to_string())?;
                     }
                     self.state.device.led_level = clamped;
+                }
+                CaptureCmd::SetWhiteLedLevel(l) => {
+                    let clamped = l.min(4);
+                    if let Some(sess) = &self.session {
+                        sess.set_white_led_level(clamped)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    self.state.device.white_led_level = clamped;
                 }
                 CaptureCmd::SetAutoExposure(en) => {
                     self.state.device.auto_exposure = en;
