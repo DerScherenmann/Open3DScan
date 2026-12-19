@@ -222,7 +222,7 @@ impl LiveScannerBackend {
             observed_marker_holes: Vec::new(),
             current_marker_pose: None,
             reloc: RelocTracker::new(RelocTuning {
-                confirm_hits: 3,
+                confirm_hits: 2,
                 max_dt_mm: 25.0,
                 max_ang_deg: 12.0,
                 global_interval_us: 80_000,

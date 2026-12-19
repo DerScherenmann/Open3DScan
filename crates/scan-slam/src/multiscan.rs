@@ -776,7 +776,7 @@ pub fn auto_align_by_markers_constrained(
 
     'outer: for st in &src_tris {
         if cfg!(not(debug_assertions))
-            && search_start.elapsed() >= std::time::Duration::from_millis(8)
+            && search_start.elapsed() >= std::time::Duration::from_millis(15)
         {
             truncated = true;
             break 'outer;
@@ -821,7 +821,7 @@ pub fn auto_align_by_markers_constrained(
                 tested_candidates += 1;
                 if cfg!(not(debug_assertions))
                     && tested_candidates.is_multiple_of(32)
-                    && search_start.elapsed() >= std::time::Duration::from_millis(8)
+                    && search_start.elapsed() >= std::time::Duration::from_millis(15)
                 {
                     truncated = true;
                     break 'outer;
@@ -849,7 +849,7 @@ pub fn auto_align_by_markers_constrained(
                 if scored_hypotheses > MAX_HYPOTHESES
                     || (cfg!(not(debug_assertions))
                         && scored_hypotheses.is_multiple_of(64)
-                        && search_start.elapsed() >= std::time::Duration::from_millis(8))
+                        && search_start.elapsed() >= std::time::Duration::from_millis(15))
                 {
                     truncated = true;
                     break 'outer;

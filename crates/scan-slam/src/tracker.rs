@@ -1259,9 +1259,10 @@ impl GlobalMarkerMap {
             / pairs.len() as f64)
             .sqrt();
         let rms_limit = match pairs.len() {
-            0..=3 => reloc_tol.min(0.35),
-            4 => reloc_tol.min(0.45),
-            _ => reloc_tol.min(0.55),
+            0..=3 => reloc_tol.min(0.40),
+            4 => reloc_tol.min(0.60),
+            5..=6 => reloc_tol.min(0.85),
+            _ => reloc_tol.min(1.05),
         };
         if rms_mm > rms_limit {
             return None;
@@ -1355,7 +1356,7 @@ impl GlobalMarkerMap {
                 tracked_locally = pose.is_some();
             }
         }
-        let reloc_inlier_tol = inlier_tol_mm.min(1.0);
+        let reloc_inlier_tol = inlier_tol_mm.min(1.6);
         if pose.is_none() && allow_global {
             // Use immutable viewing directions (not display surface normals) for
             // front-hemisphere filtering, full diameter typing, gravity prior, and ambiguity rejection.
@@ -1377,7 +1378,7 @@ impl GlobalMarkerMap {
                 dst_diameters,
                 Some(&view_dirs),
                 gravity_prior,
-                edge_tol_mm.min(0.85),
+                edge_tol_mm.min(1.4),
                 reloc_inlier_tol,
                 true,
             )
@@ -1464,9 +1465,10 @@ impl GlobalMarkerMap {
             .sqrt();
         // Reject loose global relocalization fits that can teleport/rotate the camera on symmetric patterns.
         let global_rms_limit = match pairs.len() {
-            0..=3 => reloc_inlier_tol.min(0.35),
-            4 => reloc_inlier_tol.min(0.45),
-            _ => reloc_inlier_tol.min(0.55),
+            0..=3 => reloc_inlier_tol.min(0.40),
+            4 => reloc_inlier_tol.min(0.60),
+            5..=6 => reloc_inlier_tol.min(0.85),
+            _ => reloc_inlier_tol.min(1.05),
         };
         if !tracked_locally && rms_mm > global_rms_limit {
             return None;
