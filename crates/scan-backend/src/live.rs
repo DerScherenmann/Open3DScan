@@ -221,9 +221,9 @@ impl LiveScannerBackend {
             observed_marker_holes: Vec::new(),
             current_marker_pose: None,
             reloc: RelocTracker::new(RelocTuning {
-                confirm_hits: 2,
-                max_dt_mm: 45.0,
-                max_ang_deg: 22.0,
+                confirm_hits: 3,
+                max_dt_mm: 25.0,
+                max_ang_deg: 12.0,
                 global_interval_us: 80_000,
             }),
             last_ir2_blobs: Vec::new(),
@@ -1032,15 +1032,25 @@ impl LiveScannerBackend {
             }
             self.is_armed_preview = false;
             self.consecutive_reg_failures = 0;
-            self.capture_after_us = monotonic_us();
+            let now_us = monotonic_us();
+            self.capture_after_us = now_us;
             self.synchronizer = StereoSynchronizer::with_tolerance_us(
                 self.pipeline.profile.quirks.stereo_pair_tolerance_us,
             );
-            self.current_marker_pose = None;
-            self.visible_marker_indices.clear();
+            // If Armed preview was already freshly locked onto the existing marker map (<250 ms),
+            // preserve that pose so Pause -> Resume continues seamlessly without a forced reloc gap.
+            let armed_pose_fresh = !self.marker_map.is_empty()
+                && self.current_marker_pose.is_some()
+                && self
+                    .last_marker_timestamp
+                    .is_some_and(|t| now_us >= t && now_us - t <= 250_000);
+            if !armed_pose_fresh {
+                self.current_marker_pose = None;
+                self.visible_marker_indices.clear();
+                self.last_marker_timestamp = None;
+            }
             self.reloc.abort();
             self.registration.clear_pose();
-            self.last_marker_timestamp = None;
             self.state.device.session_state = ScanSessionState::Scanning;
             self.auto_exposure.reset();
             self.state.device.tracking_health = TrackingHealth::Idle;
