@@ -102,6 +102,12 @@ pub enum EditCmd {
         /// Minimum scan quality in `0.0..=1.0` required to keep a point.
         min_quality: f32,
     },
+    PreviewCleanup {
+        target: SceneNodeId,
+        std_ratio: Option<f32>,
+        min_island_ratio: Option<f32>,
+        min_quality: Option<f32>,
+    },
     AlignToCoordSystem {
         target: SceneNodeId,
         action: CoordAlignAction,

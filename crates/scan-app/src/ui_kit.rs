@@ -121,67 +121,103 @@ pub fn section_title_with_icon(ui: &mut Ui, icon: Icon, title: &str) {
     });
 }
 
-/// High-contrast electric-cyan primary CTA button.
+/// High-contrast electric-cyan primary CTA button with hover & press visual feedback.
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = if enabled {
-        ACCENT_SOLID
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            if enabled {
+                w.inactive.weak_bg_fill = ACCENT_SOLID;
+                w.inactive.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+                w.hovered.weak_bg_fill = Color32::from_rgb(20, 152, 212);
+                w.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(125, 211, 252));
+                w.active.weak_bg_fill = Color32::from_rgb(10, 108, 158);
+                w.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
+            } else {
+                w.inactive.weak_bg_fill = Color32::from_rgb(27, 33, 44);
+                w.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            }
+            let text_col = if enabled {
+                Color32::WHITE
+            } else {
+                TEXT_DISABLED
+            };
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).strong().size(12.2).color(text_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(ui.available_width(), 29.0)),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        Color32::from_rgb(27, 33, 44)
-    };
-    let text_col = if enabled {
-        Color32::WHITE
-    } else {
-        TEXT_DISABLED
-    };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).strong().size(12.2).color(text_col))
-            .fill(fill)
-            .stroke(Stroke::new(
-                1.0,
-                if enabled { ACCENT_CYAN } else { BORDER_SUBTLE },
-            ))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(ui.available_width(), 29.0)),
-    )
+        resp
+    }
 }
 
-/// Full-width secondary action button with crisp border.
+/// Full-width secondary action button with crisp hover & press visual feedback.
 pub fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let text_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).size(12.0).color(text_col))
-            .fill(SURFACE_BG)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(ui.available_width(), 27.0)),
-    )
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = SURFACE_BG;
+            w.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            w.hovered.weak_bg_fill = Color32::from_rgb(38, 46, 61);
+            w.hovered.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+            w.active.weak_bg_fill = Color32::from_rgb(22, 30, 42);
+            w.active.bg_stroke = Stroke::new(1.2, ACCENT_CYAN);
+            let text_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).size(12.0).color(text_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(ui.available_width(), 27.0)),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-/// Destructive / Stop action button with muted crimson tint.
+/// Destructive / Stop action button with muted crimson tint and hover/press feedback.
 pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = if enabled {
-        Color32::from_rgba_unmultiplied(239, 68, 68, 38)
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            if enabled {
+                w.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(239, 68, 68, 38);
+                w.inactive.bg_stroke = Stroke::new(1.0, STATUS_RED);
+                w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(239, 68, 68, 72);
+                w.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(252, 165, 165));
+                w.active.weak_bg_fill = Color32::from_rgba_unmultiplied(185, 28, 28, 120);
+                w.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
+            } else {
+                w.inactive.weak_bg_fill = SURFACE_BG;
+                w.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            }
+            let text_col = if enabled {
+                Color32::from_rgb(252, 165, 165)
+            } else {
+                TEXT_DISABLED
+            };
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).strong().size(12.0).color(text_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(0.0, 28.0)),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        SURFACE_BG
-    };
-    let text_col = if enabled {
-        Color32::from_rgb(252, 165, 165)
-    } else {
-        TEXT_DISABLED
-    };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).strong().size(12.0).color(text_col))
-            .fill(fill)
-            .stroke(Stroke::new(
-                1.0,
-                if enabled { STATUS_RED } else { BORDER_SUBTLE },
-            ))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(0.0, 28.0)),
-    )
+        resp
+    }
 }
 
 /// Compact square vector icon button with subtle hover fill.

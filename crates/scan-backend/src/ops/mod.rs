@@ -26,7 +26,8 @@ fn edit_undo_label(cmd: &EditCmd) -> Option<&'static str> {
     match cmd {
         EditCmd::SelectPoints { .. }
         | EditCmd::InvertSelection { .. }
-        | EditCmd::ClearSelection { .. } => None,
+        | EditCmd::ClearSelection { .. }
+        | EditCmd::PreviewCleanup { .. } => None,
         EditCmd::DeleteSelectedPoints => Some("Delete Selected Points"),
         EditCmd::AutoRemoveFloor { .. } => Some("Auto Remove Floor"),
         EditCmd::RemoveFloorPlane { .. } => Some("Remove Floor Plane"),
