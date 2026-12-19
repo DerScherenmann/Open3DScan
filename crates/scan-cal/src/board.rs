@@ -509,10 +509,9 @@ pub fn retro_marker_threshold(gray: &[u8], tuning: &RetroDetectorTuning) -> u8 {
     let bg_mean = (bg_sum / sample_count as u64) as u32;
     // Grazing-angle 3 mm markers on dark surfaces often sit at 35-75 DN on a 15-20 DN ring.
     // Lower the segmentation floor and rely on elliptical solidity + black-ring + stereo checks.
-    (bg_mean + u32::from(tuning.threshold_offset_dn)).clamp(
-        u32::from(tuning.threshold_min_dn),
-        u32::from(tuning.threshold_max_dn),
-    ) as u8
+    let min_dn = u32::from(tuning.threshold_min_dn);
+    let max_dn = u32::from(tuning.threshold_max_dn).max(min_dn);
+    (bg_mean + u32::from(tuning.threshold_offset_dn)).clamp(min_dn, max_dn) as u8
 }
 
 /// Coarse (2×2-pooled) bounding box of one connected marker-mask component in half-resolution

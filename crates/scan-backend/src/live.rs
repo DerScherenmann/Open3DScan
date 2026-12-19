@@ -717,8 +717,17 @@ impl LiveScannerBackend {
         let tuning = self.state.device.tuning;
         let mut profile = profile;
         profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
+        profile.markers.retro.threshold_max_dn = profile
+            .markers
+            .retro
+            .threshold_max_dn
+            .max(tuning.marker_threshold_min);
         profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
         profile.stripes.threshold_min = tuning.laser_threshold_min;
+        profile.stripes.threshold_max = profile
+            .stripes
+            .threshold_max
+            .max(tuning.laser_threshold_min);
         profile.stripes.threshold_offset = tuning.laser_threshold_offset;
         profile.tsdf.voxel_size_mm = tuning.live_voxel_mm;
         self.pipeline = DepthPipeline::vulkan(ctx, profile.clone());
@@ -918,8 +927,21 @@ impl LiveScannerBackend {
 
     fn apply_detection_tuning(&mut self, tuning: scan_api::DetectionTuning) {
         self.pipeline.profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
+        self.pipeline.profile.markers.retro.threshold_max_dn = self
+            .pipeline
+            .profile
+            .markers
+            .retro
+            .threshold_max_dn
+            .max(tuning.marker_threshold_min);
         self.pipeline.profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
         self.pipeline.profile.stripes.threshold_min = tuning.laser_threshold_min;
+        self.pipeline.profile.stripes.threshold_max = self
+            .pipeline
+            .profile
+            .stripes
+            .threshold_max
+            .max(tuning.laser_threshold_min);
         self.pipeline.profile.stripes.threshold_offset = tuning.laser_threshold_offset;
         let voxel_changed =
             (self.pipeline.profile.tsdf.voxel_size_mm - tuning.live_voxel_mm).abs() > 1e-4;
