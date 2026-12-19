@@ -111,6 +111,28 @@ impl ViewportWidget {
                                 }
 
                                 ui.separator();
+                                let mode_lbl = if self.selection_additive {
+                                    "+ Add"
+                                } else {
+                                    "New"
+                                };
+                                let mode_tip = if self.selection_additive {
+                                    "Additive selection: each stroke adds to existing selection (hold Ctrl to deselect)"
+                                } else {
+                                    "Replace selection: each stroke starts a new selection (hold Shift to add, Ctrl to deselect)"
+                                };
+                                if ui
+                                    .selectable_label(
+                                        self.selection_additive,
+                                        RichText::new(mode_lbl).size(11.5),
+                                    )
+                                    .on_hover_text(mode_tip)
+                                    .clicked()
+                                {
+                                    self.selection_additive = !self.selection_additive;
+                                }
+
+                                ui.separator();
                                 if ui
                                     .add_enabled(
                                         active_cloud_id.is_some(),

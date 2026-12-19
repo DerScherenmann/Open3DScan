@@ -19,6 +19,7 @@ pub(super) fn handle_point_edit_cmd(
             target,
             indices,
             additive,
+            deselect,
         } => {
             let Some(buf_arc) = store.clouds.get_mut(&target) else {
                 return Err("Target node is not a point cloud".into());
@@ -28,12 +29,20 @@ pub(super) fn handle_point_edit_cmd(
             if buf.selected.len() != n {
                 buf.selected.resize(n, false);
             }
-            if !additive {
-                buf.selected.fill(false);
-            }
-            for idx in indices {
-                if let Some(slot) = buf.selected.get_mut(idx as usize) {
-                    *slot = true;
+            if deselect {
+                for idx in indices {
+                    if let Some(slot) = buf.selected.get_mut(idx as usize) {
+                        *slot = false;
+                    }
+                }
+            } else {
+                if !additive {
+                    buf.selected.fill(false);
+                }
+                for idx in indices {
+                    if let Some(slot) = buf.selected.get_mut(idx as usize) {
+                        *slot = true;
+                    }
                 }
             }
             buf.revision += 1;

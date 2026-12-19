@@ -633,6 +633,7 @@ mod tests {
                 target: id,
                 indices: vec![1, 2],
                 additive: false,
+                deselect: false,
             },
         )
         .expect("select succeeds");

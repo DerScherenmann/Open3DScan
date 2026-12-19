@@ -223,30 +223,37 @@ pub fn paint_selection_stroke(
     drag_end: Option<Pos2>,
     lasso_points: &[Pos2],
     hover_pos: Option<Pos2>,
+    deselect: bool,
 ) {
+    let (stroke_col, fill_col) = if deselect {
+        (ACCENT_CYAN, Color32::from_rgba_unmultiplied(34, 211, 238, 36))
+    } else {
+        (STATUS_RED, Color32::from_rgba_unmultiplied(239, 68, 68, 36))
+    };
     match tool {
         SelectionTool::Box => {
             if let (Some(a), Some(b)) = (drag_start, drag_end) {
                 let sel = Rect::from_two_pos(a, b);
-                painter.rect_filled(sel, 2.0, Color32::from_rgba_unmultiplied(239, 68, 68, 36));
-                painter.rect_stroke(sel, 2.0, Stroke::new(1.5, STATUS_RED), StrokeKind::Middle);
+                painter.rect_filled(sel, 2.0, fill_col);
+                painter.rect_stroke(sel, 2.0, Stroke::new(1.5, stroke_col), StrokeKind::Middle);
             }
         }
         SelectionTool::Lasso => {
             if lasso_points.len() >= 2 {
                 let mut closed = lasso_points.to_vec();
                 closed.push(lasso_points[0]);
-                painter.add(egui::Shape::line(closed, Stroke::new(1.8, STATUS_RED)));
+                painter.add(egui::Shape::line(closed, Stroke::new(1.8, stroke_col)));
             }
         }
         SelectionTool::Brush { radius_px } => {
             if let Some(hover) = hover_pos {
-                painter.circle_filled(
-                    hover,
-                    radius_px,
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 24),
-                );
-                painter.circle_stroke(hover, radius_px, Stroke::new(1.5, STATUS_RED));
+                let brush_fill = if deselect {
+                    Color32::from_rgba_unmultiplied(34, 211, 238, 24)
+                } else {
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 24)
+                };
+                painter.circle_filled(hover, radius_px, brush_fill);
+                painter.circle_stroke(hover, radius_px, Stroke::new(1.5, stroke_col));
             }
         }
         SelectionTool::None => {}

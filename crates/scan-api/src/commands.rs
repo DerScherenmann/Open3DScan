@@ -71,6 +71,7 @@ pub enum EditCmd {
         target: SceneNodeId,
         indices: Vec<u32>,
         additive: bool,
+        deselect: bool,
     },
     InvertSelection {
         target: SceneNodeId,
