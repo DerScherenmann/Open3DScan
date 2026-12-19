@@ -14,8 +14,8 @@ use super::presets::{PresetStore, ScanPreset, load_button_config, save_button_co
 use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
-    card, collapsible_card, danger_button, icon_button, labeled_slider, primary_button,
-    secondary_button, section_title, segmented_pills, status_pill,
+    card, collapsible_card, danger_button, icon_button, labeled_slider, labeled_slider_log,
+    primary_button, secondary_button, section_title, segmented_pills, status_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +352,7 @@ impl ScanPanel {
                 ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                     let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                     let mut exposure = dev.exposure_us;
-                    if labeled_slider(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
+                    if labeled_slider_log(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
                         format_exposure(v, photo_units)
                     }) {
                         ctx.commands
@@ -361,7 +361,7 @@ impl ScanPanel {
                     let (gain_min, gain_max) = dev.capabilities.gain_range;
                     if gain_max > gain_min {
                         let mut gain = dev.gain;
-                        if labeled_slider(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
+                        if labeled_slider_log(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
                             format_gain(v, gain_min, photo_units)
                         }) {
                             ctx.commands
@@ -720,7 +720,7 @@ impl ScanPanel {
             ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                 let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                 let mut exposure = dev.exposure_us;
-                if labeled_slider(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
+                if labeled_slider_log(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
                     format_exposure(v, photo_units)
                 }) {
                     let now = std::time::Instant::now();
@@ -737,7 +737,7 @@ impl ScanPanel {
                 if gain_max > gain_min {
                     ui.add_space(3.0);
                     let mut gain = dev.gain;
-                    if labeled_slider(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
+                    if labeled_slider_log(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
                         format_gain(v, gain_min, photo_units)
                     }) {
                         let now = std::time::Instant::now();

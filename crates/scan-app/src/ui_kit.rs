@@ -452,3 +452,33 @@ pub fn labeled_slider<Num: egui::emath::Numeric>(
     ui.add(egui::Slider::new(value, range).show_value(false))
         .changed()
 }
+
+pub fn labeled_slider_log<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    format_val: impl FnOnce(Num) -> String,
+) -> bool {
+    let value_text = format_val(*value);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.8).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value_text)
+                    .monospace()
+                    .size(11.5)
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+        });
+    });
+    let w = ui.available_width();
+    ui.spacing_mut().slider_width = w;
+    ui.add(
+        egui::Slider::new(value, range)
+            .logarithmic(true)
+            .show_value(false),
+    )
+    .changed()
+}
