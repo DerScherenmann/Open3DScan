@@ -15,7 +15,8 @@ use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
     card, collapsible_card, danger_button, icon_button, labeled_slider, labeled_slider_log,
-    primary_button, secondary_button, section_title, segmented_pills, status_pill,
+    labeled_stepped_slider, primary_button, secondary_button, section_title, segmented_pills,
+    status_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,128 @@ pub struct ScanPanel {
     button_config: ButtonMappingConfig,
     button_config_synced: bool,
     photo_units: bool,
+}
+
+/// Standard 1/3-EV camera shutter speed denominators (1/10000 s .. 1/83 s).
+const SHUTTER_STOPS_DENOM: &[u32] = &[
+    10000, 8000, 6400, 5000, 4000, 3200, 2500, 2000, 1600, 1250, 1000, 800, 640, 500, 400, 320,
+    250, 200, 160, 125, 100, 83,
+];
+
+/// Standard 1/3-EV camera ISO stops (ISO 100 .. 1500, base ISO 100 = 1.0×).
+const ISO_STOPS: &[u32] = &[
+    100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1500,
+];
+
+fn shutter_stops_for_range(exp_min: u32, exp_max: u32) -> Vec<(u32, u32)> {
+    let mut stops: Vec<(u32, u32)> = SHUTTER_STOPS_DENOM
+        .iter()
+        .filter_map(|&denom| {
+            let us = (1_000_000.0 / denom as f64).round() as u32;
+            let clamped = us.clamp(exp_min, exp_max);
+            if us >= exp_min.saturating_sub(15) && us <= exp_max.saturating_add(100) {
+                Some((denom, clamped))
+            } else {
+                None
+            }
+        })
+        .collect();
+    stops.dedup_by_key(|s| s.1);
+    stops
+}
+
+fn iso_stops_for_range(gain_min: u32, gain_max: u32) -> Vec<(u32, u32)> {
+    let base = gain_min.max(1) as f64;
+    let mut stops: Vec<(u32, u32)> = ISO_STOPS
+        .iter()
+        .filter_map(|&iso| {
+            let g = ((iso as f64 / 100.0) * base).round() as u32;
+            if g >= gain_min && g <= gain_max {
+                Some((iso, g))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if stops.last().is_none_or(|&(_, g)| g < gain_max) {
+        let max_iso = ((gain_max as f64 / base) * 100.0).round() as u32;
+        stops.push((max_iso, gain_max));
+    }
+    stops.dedup_by_key(|s| s.1);
+    stops
+}
+
+fn nearest_log_index(val: u32, values: &[(u32, u32)]) -> usize {
+    let lv = (val.max(1) as f64).ln();
+    values
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = ((a.1.max(1) as f64).ln() - lv).abs();
+            let db = ((b.1.max(1) as f64).ln() - lv).abs();
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn exposure_slider(
+    ui: &mut egui::Ui,
+    exposure: &mut u32,
+    exp_min: u32,
+    exp_max: u32,
+    photo_units: bool,
+) -> bool {
+    if !photo_units {
+        return labeled_slider_log(ui, "Exposure", exposure, exp_min..=exp_max, |v| {
+            format_exposure(v, false)
+        });
+    }
+    let stops = shutter_stops_for_range(exp_min, exp_max);
+    if stops.len() < 2 {
+        return labeled_slider_log(ui, "Exposure", exposure, exp_min..=exp_max, |v| {
+            format_exposure(v, true)
+        });
+    }
+    let mut idx = nearest_log_index(*exposure, &stops);
+    let (denom, us) = stops[idx];
+    let label = format!("1/{denom} s ({:.1} ms)", us as f64 / 1000.0);
+    if labeled_stepped_slider(ui, "Exposure", &mut idx, stops.len() - 1, label) {
+        *exposure = stops[idx].1;
+        true
+    } else {
+        false
+    }
+}
+
+fn gain_slider(
+    ui: &mut egui::Ui,
+    gain: &mut u32,
+    gain_min: u32,
+    gain_max: u32,
+    photo_units: bool,
+) -> bool {
+    if !photo_units {
+        return labeled_slider_log(ui, "Gain", gain, gain_min..=gain_max, |v| {
+            format_gain(v, gain_min, false)
+        });
+    }
+    let stops = iso_stops_for_range(gain_min, gain_max);
+    if stops.len() < 2 {
+        return labeled_slider_log(ui, "Gain", gain, gain_min..=gain_max, |v| {
+            format_gain(v, gain_min, true)
+        });
+    }
+    let mut idx = nearest_log_index(*gain, &stops);
+    let (iso, g) = stops[idx];
+    let factor = g as f32 / gain_min.max(1) as f32;
+    let label = format!("ISO {iso} ({factor:.1}×)");
+    if labeled_stepped_slider(ui, "Gain", &mut idx, stops.len() - 1, label) {
+        *gain = stops[idx].1;
+        true
+    } else {
+        false
+    }
 }
 
 fn format_exposure(us: u32, photo_units: bool) -> String {
@@ -352,18 +475,14 @@ impl ScanPanel {
                 ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                     let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                     let mut exposure = dev.exposure_us;
-                    if labeled_slider_log(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
-                        format_exposure(v, photo_units)
-                    }) {
+                    if exposure_slider(ui, &mut exposure, exp_min, exp_max, photo_units) {
                         ctx.commands
                             .push(UiCommand::Capture(CaptureCmd::SetExposureUs(exposure)));
                     }
                     let (gain_min, gain_max) = dev.capabilities.gain_range;
                     if gain_max > gain_min {
                         let mut gain = dev.gain;
-                        if labeled_slider_log(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
-                            format_gain(v, gain_min, photo_units)
-                        }) {
+                        if gain_slider(ui, &mut gain, gain_min, gain_max, photo_units) {
                             ctx.commands
                                 .push(UiCommand::Capture(CaptureCmd::SetGain(gain)));
                         }
@@ -720,9 +839,7 @@ impl ScanPanel {
             ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                 let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                 let mut exposure = dev.exposure_us;
-                if labeled_slider_log(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
-                    format_exposure(v, photo_units)
-                }) {
+                if exposure_slider(ui, &mut exposure, exp_min, exp_max, photo_units) {
                     let now = std::time::Instant::now();
                     let due = self.last_exposure_sent.is_none_or(|(prev, t)| {
                         prev != exposure && now.duration_since(t).as_millis() >= 60
@@ -737,9 +854,7 @@ impl ScanPanel {
                 if gain_max > gain_min {
                     ui.add_space(3.0);
                     let mut gain = dev.gain;
-                    if labeled_slider_log(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
-                        format_gain(v, gain_min, photo_units)
-                    }) {
+                    if gain_slider(ui, &mut gain, gain_min, gain_max, photo_units) {
                         let now = std::time::Instant::now();
                         let due = self.last_gain_sent.is_none_or(|(prev, t)| {
                             prev != gain && now.duration_since(t).as_millis() >= 60

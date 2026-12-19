@@ -482,3 +482,60 @@ pub fn labeled_slider_log<Num: egui::emath::Numeric>(
     )
     .changed()
 }
+
+/// Discrete stepped slider with visible stop notches (e.g. 1/3-EV camera shutter / ISO stops).
+pub fn labeled_stepped_slider(
+    ui: &mut Ui,
+    label: &str,
+    index: &mut usize,
+    max_index: usize,
+    value_text: String,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.8).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value_text)
+                    .monospace()
+                    .size(11.5)
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+        });
+    });
+    let w = ui.available_width();
+    ui.spacing_mut().slider_width = w;
+    let resp = ui.add(
+        egui::Slider::new(index, 0..=max_index)
+            .step_by(1.0)
+            .show_value(false),
+    );
+    // Draw subtle tick notches for each discrete stop directly beneath the slider track.
+    if max_index > 0 {
+        let rect = resp.rect;
+        let pad = 8.0_f32.min(rect.width() * 0.1);
+        let x0 = rect.left() + pad;
+        let span = (rect.width() - 2.0 * pad).max(1.0);
+        let y_top = rect.bottom() - 2.0;
+        let painter = ui.painter();
+        for i in 0..=max_index {
+            let t = i as f32 / max_index as f32;
+            let x = x0 + t * span;
+            let is_major = i % 3 == 0;
+            let h = if is_major { 4.5 } else { 2.5 };
+            let col = if i == *index {
+                ACCENT_CYAN
+            } else if is_major {
+                TEXT_SECONDARY
+            } else {
+                BORDER_CRISP
+            };
+            painter.line_segment(
+                [egui::pos2(x, y_top), egui::pos2(x, y_top + h)],
+                Stroke::new(if is_major { 1.2 } else { 1.0 }, col),
+            );
+        }
+        ui.add_space(4.0);
+    }
+    resp.changed()
+}
