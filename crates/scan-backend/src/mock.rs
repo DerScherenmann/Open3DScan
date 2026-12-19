@@ -286,6 +286,9 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetDetectionTuning(tuning) => {
                     self.state.device.tuning = tuning;
                 }
+                CaptureCmd::SetButtonConfig(cfg) => {
+                    self.state.device.button_config = cfg;
+                }
                 CaptureCmd::StartScan => {
                     self.state.device.session_state = ScanSessionState::Scanning;
                     self.state.device.laser_enabled =

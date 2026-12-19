@@ -4,10 +4,13 @@
 use std::path::PathBuf;
 
 use egui::RichText;
-use scan_api::{CaptureCmd, ScanMode, ScanSessionState, TrackingMode, UiCommand};
+use scan_api::{
+    ButtonMappingConfig, CaptureCmd, ScanMode, ScanSessionState, ScannerButtonAction, TrackingMode,
+    UiCommand,
+};
 
 use super::PanelCtx;
-use super::presets::{PresetStore, ScanPreset};
+use super::presets::{PresetStore, ScanPreset, load_button_config, save_button_config};
 use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
@@ -19,6 +22,12 @@ use crate::ui_kit::{
 enum PrimaryScanMode {
     BlueLight,
     Nir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuningTab {
+    PresetsAndLive,
+    ScannerButtons,
 }
 
 pub struct ScanPanel {
@@ -35,6 +44,9 @@ pub struct ScanPanel {
     selected_preset: usize,
     new_preset_name: String,
     tuning_window_open: bool,
+    tuning_tab: TuningTab,
+    button_config: ButtonMappingConfig,
+    button_config_synced: bool,
 }
 
 impl Default for ScanPanel {
@@ -53,6 +65,9 @@ impl Default for ScanPanel {
             selected_preset: 0,
             new_preset_name: String::new(),
             tuning_window_open: false,
+            tuning_tab: TuningTab::PresetsAndLive,
+            button_config: load_button_config(),
+            button_config_synced: false,
         }
     }
 }
@@ -77,16 +92,131 @@ impl ScanPanel {
     }
 
     fn show_tuning_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
+        if !self.button_config_synced {
+            self.button_config_synced = true;
+            ctx.commands
+                .push(UiCommand::Capture(CaptureCmd::SetButtonConfig(
+                    self.button_config,
+                )));
+        }
         if !self.tuning_window_open {
             return;
         }
         let dev = &ctx.snap.device;
         let mut open = self.tuning_window_open;
-        egui::Window::new("Live Preview Setup & Presets")
+        egui::Window::new("Live Preview Setup, Presets & Buttons")
             .open(&mut open)
             .resizable(true)
-            .default_width(340.0)
+            .default_width(360.0)
             .show(egui_ctx, |ui| {
+                let tabs = [
+                    (TuningTab::PresetsAndLive, "Presets & Live"),
+                    (TuningTab::ScannerButtons, "Scanner Buttons"),
+                ];
+                if let Some(t) = segmented_pills(ui, self.tuning_tab, &tabs) {
+                    self.tuning_tab = t;
+                }
+                ui.add_space(6.0);
+
+                if self.tuning_tab == TuningTab::ScannerButtons {
+                    section_title(ui, "Raptor Physical Buttons");
+                    ui.label(
+                        RichText::new(
+                            "Center Long Press uses the Raptor firmware's built-in hold trigger (~1.5–2 s, HID action=2).",
+                        )
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+
+                    let mut cfg = self.button_config;
+                    let mut changed = false;
+
+                    let mut combo_row = |ui: &mut egui::Ui,
+                                         id: &str,
+                                         label: &str,
+                                         val: &mut ScannerButtonAction| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).size(11.5));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt(id)
+                                        .width(175.0)
+                                        .selected_text(val.label())
+                                        .show_ui(ui, |ui| {
+                                            for act in ScannerButtonAction::ALL {
+                                                if ui
+                                                    .selectable_value(val, act, act.label())
+                                                    .clicked()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        });
+                    };
+
+                    combo_row(ui, "btn_center_short", "Center (Short Press)", &mut cfg.center_short);
+                    combo_row(ui, "btn_center_long", "Center (Long Press)", &mut cfg.center_long);
+                    ui.separator();
+                    combo_row(ui, "btn_bright_up", "Brightness + (Up)", &mut cfg.brightness_up);
+                    combo_row(ui, "btn_bright_dn", "Brightness − (Down)", &mut cfg.brightness_down);
+                    combo_row(ui, "btn_zoom_in", "Zoom + (Left/Right)", &mut cfg.zoom_in);
+                    combo_row(ui, "btn_zoom_out", "Zoom − (Left/Right)", &mut cfg.zoom_out);
+
+                    ui.separator();
+                    if labeled_slider(
+                        ui,
+                        "Exposure Button Step",
+                        &mut cfg.exposure_step_us,
+                        50..=1000,
+                        |v| format!("{v} µs"),
+                    ) {
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut cfg.center_double_press_stop,
+                            "Double-Press Center → Stop Scan",
+                        )
+                        .on_hover_text(
+                            "Alternative to hardware Long Press: press Center twice quickly to stop & finish the scan",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.add_enabled_ui(cfg.center_double_press_stop, |ui| {
+                        if labeled_slider(
+                            ui,
+                            "Double-Press Window",
+                            &mut cfg.double_press_ms,
+                            250..=1000,
+                            |v| format!("{v} ms"),
+                        ) {
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    if secondary_button(ui, "Reset Button Defaults", true).clicked() {
+                        cfg = ButtonMappingConfig::default();
+                        changed = true;
+                    }
+
+                    if changed {
+                        self.button_config = cfg;
+                        save_button_config(&cfg);
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::SetButtonConfig(cfg)));
+                    }
+                    return;
+                }
+
                 // 1. Presets
                 section_title(ui, "Scan Presets");
                 ui.add_space(3.0);

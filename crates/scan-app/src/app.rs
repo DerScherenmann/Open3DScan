@@ -148,6 +148,9 @@ impl RaptorStudioApp {
                         created: now,
                     });
                 }
+                BackendEvent::ViewportZoom(delta) => {
+                    self.viewport.zoom_camera(delta);
+                }
                 BackendEvent::NodeCreated(_)
                 | BackendEvent::NodeUpdated(_)
                 | BackendEvent::CameraFrameUpdated => {}

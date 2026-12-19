@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use scan_api::{
-    AppStateSnapshot, BackendEvent, CameraPreviewFrame, CaptureCmd, DetectedMarker,
-    LaserLineSegment, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera, ScanMode,
-    ScanSessionState, ScannerBackend, ScannerCameraPose, ScannerId, SceneCmd, SceneNode,
-    SceneNodeId, SceneNodeKind, TrackingHealth, TrackingMode, UiCommand,
+    AppStateSnapshot, BackendEvent, ButtonMappingConfig, CameraPreviewFrame, CaptureCmd,
+    DetectedMarker, LaserLineSegment, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera,
+    ScanMode, ScanSessionState, ScannerBackend, ScannerButtonAction, ScannerCameraPose, ScannerId,
+    SceneCmd, SceneNode, SceneNodeId, SceneNodeKind, TrackingHealth, TrackingMode, UiCommand,
 };
 use scan_cal::ScannerCalibration;
 use scan_cal::board::DetectedBlob;
@@ -164,6 +164,7 @@ pub struct LiveScannerBackend {
     laser_profile: LaserProfileState,
     world_origin_mm: Option<[f64; 3]>,
     last_button_seq: Option<u32>,
+    last_center_press: Option<Instant>,
     active_scan_node: Option<SceneNodeId>,
     ir1_preview: Option<CameraPreviewFrame>,
     ir2_preview: Option<CameraPreviewFrame>,
@@ -257,6 +258,7 @@ impl LiveScannerBackend {
             laser_profile: LaserProfileState::default(),
             world_origin_mm: None,
             last_button_seq: None,
+            last_center_press: None,
             active_scan_node: None,
             ir1_preview: None,
             ir2_preview: None,
@@ -849,6 +851,71 @@ impl LiveScannerBackend {
 
     /// Return from active scanning to Armed preview: keep cameras, aiming emitters,
     /// distance gauge, and live viewport tracking active without fusing new points.
+    fn execute_button_action(&mut self, action: ScannerButtonAction, cfg: ButtonMappingConfig) {
+        match action {
+            ScannerButtonAction::None => {}
+            ScannerButtonAction::StartPauseScan => self.toggle_physical_start_pause(),
+            ScannerButtonAction::StopScan => {
+                let _ = self.send(UiCommand::Capture(CaptureCmd::StopScan));
+            }
+            ScannerButtonAction::ExposureUp => {
+                let hi = self.state.device.capabilities.exposure_range_us.1;
+                let next = (self.state.device.exposure_us + cfg.exposure_step_us).min(hi);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
+            }
+            ScannerButtonAction::ExposureDown => {
+                let lo = self.state.device.capabilities.exposure_range_us.0;
+                let next = self
+                    .state
+                    .device
+                    .exposure_us
+                    .saturating_sub(cfg.exposure_step_us)
+                    .max(lo);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
+            }
+            ScannerButtonAction::GainUp => {
+                let hi = self.state.device.capabilities.gain_range.1;
+                let next = (self.state.device.gain + 500).min(hi);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetGain(next)));
+            }
+            ScannerButtonAction::GainDown => {
+                let lo = self.state.device.capabilities.gain_range.0;
+                let next = self.state.device.gain.saturating_sub(500).max(lo);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetGain(next)));
+            }
+            ScannerButtonAction::MarkerSensitivityUp => {
+                let mut t = self.state.device.tuning;
+                t.marker_threshold_min = t.marker_threshold_min.saturating_add(10).min(220);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::MarkerSensitivityDown => {
+                let mut t = self.state.device.tuning;
+                t.marker_threshold_min = t.marker_threshold_min.saturating_sub(10).max(16);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::LaserSensitivityUp => {
+                let mut t = self.state.device.tuning;
+                t.laser_threshold_min = (t.laser_threshold_min + 5).min(120);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::LaserSensitivityDown => {
+                let mut t = self.state.device.tuning;
+                t.laser_threshold_min = t.laser_threshold_min.saturating_sub(5).max(8);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::ToggleAutoExposure => {
+                let next = !self.state.device.auto_exposure;
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetAutoExposure(next)));
+            }
+            ScannerButtonAction::ZoomIn => {
+                self.events.push(BackendEvent::ViewportZoom(140.0));
+            }
+            ScannerButtonAction::ZoomOut => {
+                self.events.push(BackendEvent::ViewportZoom(-140.0));
+            }
+        }
+    }
+
     fn apply_detection_tuning(&mut self, tuning: scan_api::DetectionTuning) {
         self.pipeline.profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
         self.pipeline.profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
@@ -1418,21 +1485,31 @@ impl LiveScannerBackend {
                     return false;
                 }
                 self.last_button_seq = Some(ev.sequence);
-                if ev.action == 1 {
-                    match ev.button {
-                        RaptorButton::StartPause => self.toggle_physical_start_pause(),
-                        RaptorButton::BrightnessUp => {
-                            let hi = self.state.device.capabilities.exposure_range_us.1;
-                            let next = (self.state.device.exposure_us + 200).min(hi);
-                            let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
+                let cfg = self.state.device.button_config;
+                let action = match (ev.button, ev.action) {
+                    (RaptorButton::StartPause, 2) => Some(cfg.center_long),
+                    (RaptorButton::StartPause, 1) => {
+                        let now = Instant::now();
+                        let is_double = cfg.center_double_press_stop
+                            && self.last_center_press.is_some_and(|t| {
+                                now.duration_since(t).as_millis() <= u128::from(cfg.double_press_ms)
+                            });
+                        if is_double {
+                            self.last_center_press = None;
+                            Some(ScannerButtonAction::StopScan)
+                        } else {
+                            self.last_center_press = Some(now);
+                            Some(cfg.center_short)
                         }
-                        RaptorButton::BrightnessDown => {
-                            let lo = self.state.device.capabilities.exposure_range_us.0;
-                            let next = self.state.device.exposure_us.saturating_sub(200).max(lo);
-                            let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
-                        }
-                        RaptorButton::ZoomIn | RaptorButton::ZoomOut => {}
                     }
+                    (RaptorButton::BrightnessUp, 1) => Some(cfg.brightness_up),
+                    (RaptorButton::BrightnessDown, 1) => Some(cfg.brightness_down),
+                    (RaptorButton::ZoomIn, 1) => Some(cfg.zoom_in),
+                    (RaptorButton::ZoomOut, 1) => Some(cfg.zoom_out),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    self.execute_button_action(act, cfg);
                 }
             }
         }
@@ -3134,6 +3211,11 @@ impl ScannerBackend for LiveScannerBackend {
                     tuning.live_voxel_mm = tuning.live_voxel_mm.clamp(0.2, 2.0);
                     self.state.device.tuning = tuning;
                     self.apply_detection_tuning(tuning);
+                }
+                CaptureCmd::SetButtonConfig(mut cfg) => {
+                    cfg.exposure_step_us = cfg.exposure_step_us.clamp(50, 1000);
+                    cfg.double_press_ms = cfg.double_press_ms.clamp(250, 1000);
+                    self.state.device.button_config = cfg;
                 }
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,

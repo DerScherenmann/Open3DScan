@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use super::types::{
-    AlignMethod, CoordAlignAction, DecimateParams, DetectionTuning, ExportFormat, HoleFillParams,
-    MeshParams, PrimitiveKind, ScanMode, ScannerId, SceneNodeId, SelectionTool, ShadingMode,
-    TrackingMode,
+    AlignMethod, ButtonMappingConfig, CoordAlignAction, DecimateParams, DetectionTuning,
+    ExportFormat, HoleFillParams, MeshParams, PrimitiveKind, ScanMode, ScannerId, SceneNodeId,
+    SelectionTool, ShadingMode, TrackingMode,
 };
 
 /// Top-level command envelope routed by domain.
@@ -36,6 +36,7 @@ pub enum CaptureCmd {
     SetFusionRamMb(u32),
     SetPruneNoiseVoxels(bool),
     SetDetectionTuning(DetectionTuning),
+    SetButtonConfig(ButtonMappingConfig),
     StartScan,
     PauseScan,
     StopScan,
@@ -189,6 +190,7 @@ pub enum BackendEvent {
     ToastWarning(String),
     ToastError(String),
     NodeCreated(SceneNodeId),
+    ViewportZoom(f32),
     NodeUpdated(SceneNodeId),
     CameraFrameUpdated,
 }

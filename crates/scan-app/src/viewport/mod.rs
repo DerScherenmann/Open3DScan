@@ -68,6 +68,10 @@ impl ViewportWidget {
         self.main_pane.camera.reset();
     }
 
+    pub fn zoom_camera(&mut self, scroll_delta: f32) {
+        self.main_pane.camera.zoom(scroll_delta);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
