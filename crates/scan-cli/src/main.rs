@@ -795,9 +795,7 @@ fn cmd_laser(args: &[String]) -> Result<(), String> {
     client
         .set_int(PROP_LASER_STREAM_SYNC, en)
         .map_err(|e| format!("set laser stream sync failed: {e}"))?;
-    client
-        .set_int(PROP_LASER_ENABLE, 0)
-        .map_err(|e| format!("set prop 239 off failed: {e}"))?;
+    let _ = client.set_int(PROP_LASER_ENABLE, 0);
     if en == 0 {
         client.stop_emitters();
         println!("All emitters turned off cleanly.");
