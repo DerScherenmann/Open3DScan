@@ -219,7 +219,12 @@ impl LiveScannerBackend {
             visible_marker_indices: Vec::new(),
             observed_marker_holes: Vec::new(),
             current_marker_pose: None,
-            reloc: RelocTracker::new(RelocTuning::default()),
+            reloc: RelocTracker::new(RelocTuning {
+                confirm_hits: 2,
+                max_dt_mm: 45.0,
+                max_ang_deg: 22.0,
+                global_interval_us: 30_000,
+            }),
             last_ir2_blobs: Vec::new(),
             ir1_tracks: BlobTrackSet::new(),
             ir2_tracks: BlobTrackSet::new(),
@@ -494,8 +499,9 @@ impl LiveScannerBackend {
             world_raw[1] / world_len,
             world_raw[2] / world_len,
         ];
-        // ~31 deg margin for hand acceleration while rejecting inverted/wrong-face locks.
-        Some((cam_up_opt, world_up_opt, 0.85))
+        // Hemisphere gravity check (~81 deg) rejects 180 deg inverted/wrong-face locks without
+        // blocking handheld tilting or uncalibrated IMU-to-camera mounting offsets.
+        Some((cam_up_opt, world_up_opt, 0.15))
     }
 
     /// Check that a candidate optical-frame camera pose is consistent with the scanner's
@@ -706,6 +712,13 @@ impl LiveScannerBackend {
             self.compute_ctx = Some(Arc::new(pollster::block_on(ComputeContext::new_vulkan())?));
         }
         let ctx = Arc::clone(self.compute_ctx.as_ref().unwrap());
+        let tuning = self.state.device.tuning;
+        let mut profile = profile;
+        profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
+        profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
+        profile.stripes.threshold_min = tuning.laser_threshold_min;
+        profile.stripes.threshold_offset = tuning.laser_threshold_offset;
+        profile.tsdf.voxel_size_mm = tuning.live_voxel_mm;
         self.pipeline = DepthPipeline::vulkan(ctx, profile.clone());
 
         let cfg = SessionConfig {
@@ -746,7 +759,7 @@ impl LiveScannerBackend {
         self.registration = LiveRegistration::default();
         self.performance = Performance::default();
         self.performance_capture_counts = (0, 0);
-        self.fusion.reset(profile.tsdf.voxel_size_mm);
+        self.fusion.reset(self.pipeline.profile.tsdf.voxel_size_mm);
         self.ae_settle_until_us = 0;
         self.last_reg_imu_rot = None;
         self.texture_tracker.reset();
@@ -836,6 +849,19 @@ impl LiveScannerBackend {
 
     /// Return from active scanning to Armed preview: keep cameras, aiming emitters,
     /// distance gauge, and live viewport tracking active without fusing new points.
+    fn apply_detection_tuning(&mut self, tuning: scan_api::DetectionTuning) {
+        self.pipeline.profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
+        self.pipeline.profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
+        self.pipeline.profile.stripes.threshold_min = tuning.laser_threshold_min;
+        self.pipeline.profile.stripes.threshold_offset = tuning.laser_threshold_offset;
+        let voxel_changed =
+            (self.pipeline.profile.tsdf.voxel_size_mm - tuning.live_voxel_mm).abs() > 1e-4;
+        self.pipeline.profile.tsdf.voxel_size_mm = tuning.live_voxel_mm;
+        if voxel_changed && self.fusion.voxel_count() == 0 {
+            self.fusion.reset(tuning.live_voxel_mm);
+        }
+    }
+
     fn pause_to_armed(&mut self) -> Result<(), String> {
         if let Some(sess) = &self.session {
             sess.set_emitter_state(EmitterState::ArmedPreview)
@@ -1649,8 +1675,17 @@ impl LiveScannerBackend {
                                     .as_ref()
                                     .map_or(p[2], |c| c.scanner_forward_distance_mm(p))
                                     - front_offset_mm;
+                                let image_uv = blobs
+                                    .get(m.left)
+                                    .map(|b| {
+                                        [
+                                            (b.u / width.max(1) as f64) as f32,
+                                            (b.v / height.max(1) as f64) as f32,
+                                        ]
+                                    })
+                                    .unwrap_or([0.5, 0.5]);
                                 DetectedMarker {
-                                    image_uv: [0.5, 0.5],
+                                    image_uv,
                                     position_mm: [
                                         world[0] as f32,
                                         world[1] as f32,
@@ -3090,6 +3125,15 @@ impl ScannerBackend for LiveScannerBackend {
                             }
                         }
                     }
+                }
+                CaptureCmd::SetDetectionTuning(mut tuning) => {
+                    tuning.marker_threshold_min = tuning.marker_threshold_min.clamp(16, 220);
+                    tuning.marker_threshold_offset = tuning.marker_threshold_offset.clamp(4, 80);
+                    tuning.laser_threshold_min = tuning.laser_threshold_min.clamp(8, 120);
+                    tuning.laser_threshold_offset = tuning.laser_threshold_offset.clamp(4, 40);
+                    tuning.live_voxel_mm = tuning.live_voxel_mm.clamp(0.2, 2.0);
+                    self.state.device.tuning = tuning;
+                    self.apply_detection_tuning(tuning);
                 }
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,

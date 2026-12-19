@@ -933,28 +933,73 @@ pub fn triangulate_stereo_laser_masked_labeled(
             u
         }
     };
-    // Precompute squared mask radii once per frame (O(B) instead of recomputing sqrt in inner loop).
-    // Mask only the bright reflective dot (+ 2 px transition) so surrounding surface laser points
-    // are preserved right up to the black ring without carving oversized holes around markers.
-    let mask_circles = |blobs: &[crate::board::DetectedBlob]| -> Vec<(f64, f64, f64)> {
-        blobs
-            .iter()
-            .map(|b| {
-                let r = (f64::from(b.area_px) / std::f64::consts::PI)
-                    .sqrt()
-                    .max(2.0);
-                let pad_r = r * 1.15 + 2.0;
-                (b.u, b.v, pad_r * pad_r)
-            })
-            .collect()
+    // Stereo-triangulate markers visible in both cameras into 3D exclusion spheres so that
+    // background markers (e.g. on a turntable behind the part) do NOT punch parallax holes
+    // into foreground geometry via blind 2D masking. Unmatched single-camera blobs still use
+    // a 2D fallback mask.
+    let stereo_matches = if !left_blobs.is_empty() && !right_blobs.is_empty() {
+        crate::board::triangulate_stereo_markers_sized_indexed(
+            left_blobs,
+            &[],
+            right_blobs,
+            &[],
+            &[],
+            cal,
+            3.0,
+            z_min_mm,
+            z_max_mm,
+        )
+    } else {
+        Vec::new()
     };
-    let ir1_masks = mask_circles(ir1_blobs);
-    let ir2_masks = mask_circles(ir2_blobs);
+    let mut matched_left = vec![false; left_blobs.len()];
+    let mut matched_right = vec![false; right_blobs.len()];
+    let mut marker_spheres_3d: Vec<([f64; 3], f64)> = Vec::with_capacity(stereo_matches.len());
+    for m in &stereo_matches {
+        if m.left < matched_left.len() {
+            matched_left[m.left] = true;
+        }
+        if m.right < matched_right.len() {
+            matched_right[m.right] = true;
+        }
+        let r_mm = (m.marker.diameter_mm * 0.5 + 1.5).clamp(2.5, 6.0);
+        marker_spheres_3d.push((m.marker.position_mm, r_mm * r_mm));
+    }
+    let (ir1_matched, ir2_matched) = if cal.frame_mapping.swap_cameras {
+        (&matched_right[..], &matched_left[..])
+    } else {
+        (&matched_left[..], &matched_right[..])
+    };
+    let mask_circles =
+        |blobs: &[crate::board::DetectedBlob], matched: &[bool]| -> Vec<(f64, f64, f64)> {
+            blobs
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| !matched.get(idx).copied().unwrap_or(false))
+                .map(|(_, b)| {
+                    let r = (f64::from(b.area_px) / std::f64::consts::PI)
+                        .sqrt()
+                        .max(2.0);
+                    let pad_r = r * 1.15 + 2.0;
+                    (b.u, b.v, pad_r * pad_r)
+                })
+                .collect()
+        };
+    let ir1_masks = mask_circles(ir1_blobs, ir1_matched);
+    let ir2_masks = mask_circles(ir2_blobs, ir2_matched);
     let is_masked = |u: f64, v: f64, masks: &[(f64, f64, f64)]| -> bool {
         masks.iter().any(|&(bu, bv, r2)| {
             let du = u - bu;
             let dv = v - bv;
             du * du + dv * dv <= r2
+        })
+    };
+    let is_masked_3d = |p: [f64; 3]| -> bool {
+        marker_spheres_3d.iter().any(|&(c, r2)| {
+            let dx = p[0] - c[0];
+            let dy = p[1] - c[1];
+            let dz = p[2] - c[2];
+            dx * dx + dy * dy + dz * dz <= r2
         })
     };
 
@@ -1004,6 +1049,9 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     continue;
                 };
                 if !(z_min_mm..=z_max_mm).contains(&p[2]) {
+                    continue;
+                }
+                if !marker_spheres_3d.is_empty() && is_masked_3d(p) {
                     continue;
                 }
                 let Some((u_proj, v)) = project_point(

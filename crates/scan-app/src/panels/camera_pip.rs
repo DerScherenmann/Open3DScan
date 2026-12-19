@@ -24,6 +24,7 @@ pub struct CameraPipPanel {
     texture: Option<TextureHandle>,
     last_ts: i64,
     last_cam: PreviewCamera,
+    show_marker_overlay: bool,
 }
 
 impl Default for CameraPipPanel {
@@ -33,6 +34,7 @@ impl Default for CameraPipPanel {
             texture: None,
             last_ts: i64::MIN,
             last_cam: PreviewCamera::Ir1,
+            show_marker_overlay: true,
         }
     }
 }
@@ -135,7 +137,8 @@ impl CameraPipPanel {
                 .inner;
 
             // Distance-colored marker overlays (live 2D blobs while armed or actively scanning)
-            if self.active_cam == PreviewCamera::Ir1
+            if self.show_marker_overlay
+                && self.active_cam == PreviewCamera::Ir1
                 && matches!(
                     dev.session_state,
                     scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused
@@ -175,9 +178,13 @@ impl CameraPipPanel {
                 };
                 ui.label(RichText::new(cam_name).size(10.5).color(TEXT_MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.active_cam == PreviewCamera::Ir1 {
+                        ui.toggle_value(&mut self.show_marker_overlay, "Highlight")
+                            .on_hover_text("Highlight detected markers in live IR1 camera preview");
+                    }
                     if dev.tracking_mode == scan_api::TrackingMode::Marker {
                         ui.label(
-                            RichText::new(format!("{} markers in view", markers.len()))
+                            RichText::new(format!("{} markers", markers.len()))
                                 .monospace()
                                 .size(10.5)
                                 .color(if markers.is_empty() {

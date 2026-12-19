@@ -7,6 +7,7 @@ use egui::RichText;
 use scan_api::{CaptureCmd, ScanMode, ScanSessionState, TrackingMode, UiCommand};
 
 use super::PanelCtx;
+use super::presets::{PresetStore, ScanPreset};
 use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
@@ -30,6 +31,10 @@ pub struct ScanPanel {
     markers_path: String,
     last_exposure_sent: Option<(u32, std::time::Instant)>,
     last_gain_sent: Option<(u32, std::time::Instant)>,
+    presets: PresetStore,
+    selected_preset: usize,
+    new_preset_name: String,
+    tuning_window_open: bool,
 }
 
 impl Default for ScanPanel {
@@ -44,11 +49,252 @@ impl Default for ScanPanel {
             markers_path: "captures/global_markers.raptor-markers".into(),
             last_exposure_sent: None,
             last_gain_sent: None,
+            presets: PresetStore::default(),
+            selected_preset: 0,
+            new_preset_name: String::new(),
+            tuning_window_open: false,
         }
     }
 }
 
 impl ScanPanel {
+    fn apply_preset(preset: &ScanPreset, commands: &mut Vec<UiCommand>) {
+        commands.push(UiCommand::Capture(CaptureCmd::SetAutoExposure(
+            preset.auto_exposure,
+        )));
+        if !preset.auto_exposure {
+            commands.push(UiCommand::Capture(CaptureCmd::SetExposureUs(
+                preset.exposure_us,
+            )));
+            commands.push(UiCommand::Capture(CaptureCmd::SetGain(preset.gain)));
+        }
+        commands.push(UiCommand::Capture(CaptureCmd::SetPruneNoiseVoxels(
+            preset.prune_noise_voxels,
+        )));
+        commands.push(UiCommand::Capture(CaptureCmd::SetDetectionTuning(
+            preset.tuning,
+        )));
+    }
+
+    fn show_tuning_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
+        if !self.tuning_window_open {
+            return;
+        }
+        let dev = &ctx.snap.device;
+        let mut open = self.tuning_window_open;
+        egui::Window::new("Live Preview Setup & Presets")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(340.0)
+            .show(egui_ctx, |ui| {
+                // 1. Presets
+                section_title(ui, "Scan Presets");
+                ui.add_space(3.0);
+                if self.selected_preset >= self.presets.presets.len() {
+                    self.selected_preset = 0;
+                }
+                let current_name = self
+                    .presets
+                    .presets
+                    .get(self.selected_preset)
+                    .map_or("Standard", |p| p.name.as_str())
+                    .to_string();
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("scan_preset_combo")
+                        .width(ui.available_width() - 64.0)
+                        .selected_text(&current_name)
+                        .show_ui(ui, |ui| {
+                            for (idx, p) in self.presets.presets.iter().enumerate() {
+                                let label = if p.builtin {
+                                    p.name.clone()
+                                } else {
+                                    format!("★ {}", p.name)
+                                };
+                                if ui
+                                    .selectable_value(&mut self.selected_preset, idx, label)
+                                    .clicked()
+                                {
+                                    Self::apply_preset(p, ctx.commands);
+                                }
+                            }
+                        });
+                    if ui.button("Apply").clicked()
+                        && let Some(p) = self.presets.presets.get(self.selected_preset)
+                    {
+                        Self::apply_preset(p, ctx.commands);
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let is_custom = self
+                        .presets
+                        .presets
+                        .get(self.selected_preset)
+                        .is_some_and(|p| !p.builtin);
+                    let btn_space = if is_custom { 112.0 } else { 58.0 };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_preset_name)
+                            .hint_text("Preset name (e.g. 3D-Spray)…")
+                            .desired_width((ui.available_width() - btn_space).max(80.0)),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.new_preset_name.trim().is_empty(),
+                            egui::Button::new("Save"),
+                        )
+                        .clicked()
+                    {
+                        let preset = ScanPreset {
+                            name: self.new_preset_name.trim().to_string(),
+                            builtin: false,
+                            auto_exposure: dev.auto_exposure,
+                            exposure_us: dev.exposure_us,
+                            gain: dev.gain,
+                            prune_noise_voxels: dev.prune_noise_voxels,
+                            tuning: dev.tuning,
+                        };
+                        let saved_name = preset.name.clone();
+                        self.presets.save_custom(preset);
+                        if let Some(pos) = self
+                            .presets
+                            .presets
+                            .iter()
+                            .position(|p| !p.builtin && p.name == saved_name)
+                        {
+                            self.selected_preset = pos;
+                        }
+                        self.new_preset_name.clear();
+                    }
+                    if is_custom
+                        && ui
+                            .button(RichText::new("Del").color(STATUS_RED))
+                            .on_hover_text("Delete selected custom preset")
+                            .clicked()
+                    {
+                        let del_name = current_name.clone();
+                        self.presets.delete_custom(&del_name);
+                        self.selected_preset = 0;
+                    }
+                });
+
+                ui.separator();
+
+                // 2. Optics
+                section_title(ui, "Optics (Live)");
+                let mut auto_exp = dev.auto_exposure;
+                if ui.checkbox(&mut auto_exp, "Auto Exposure").changed() {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
+                }
+                ui.add_enabled_ui(!dev.auto_exposure, |ui| {
+                    let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
+                    let mut exposure = dev.exposure_us;
+                    if labeled_slider(ui, "Exposure", &mut exposure, exp_min..=exp_max, |v| {
+                        format!("{v} µs")
+                    }) {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::SetExposureUs(exposure)));
+                    }
+                    let (gain_min, gain_max) = dev.capabilities.gain_range;
+                    if gain_max > gain_min {
+                        let mut gain = dev.gain;
+                        if labeled_slider(ui, "Gain", &mut gain, gain_min..=gain_max, |v| {
+                            format!("{:.1}×", v as f32 / 1000.0)
+                        }) {
+                            ctx.commands
+                                .push(UiCommand::Capture(CaptureCmd::SetGain(gain)));
+                        }
+                    }
+                });
+
+                ui.separator();
+
+                // 3. Marker Sensitivity
+                section_title(ui, "Marker Sensitivity (Live)");
+                ui.label(
+                    RichText::new("Higher = stricter (suppresses false markers on shiny parts)")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+                let mut tuning = dev.tuning;
+                let mut tuning_changed = false;
+                let mut m_min = u32::from(tuning.marker_threshold_min);
+                if labeled_slider(ui, "Marker Min Brightness", &mut m_min, 16..=220, |v| {
+                    format!("{v} DN")
+                }) {
+                    tuning.marker_threshold_min = m_min as u8;
+                    tuning_changed = true;
+                }
+                let mut m_off = u32::from(tuning.marker_threshold_offset);
+                if labeled_slider(ui, "Marker Contrast Offset", &mut m_off, 4..=80, |v| {
+                    format!("+{v} DN")
+                }) {
+                    tuning.marker_threshold_offset = m_off as u8;
+                    tuning_changed = true;
+                }
+
+                ui.separator();
+
+                // 4. Laser Sensitivity
+                section_title(ui, "Laser Sensitivity (Live)");
+                ui.label(
+                    RichText::new("Lower = captures darker parts · Higher = less noise")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+                if labeled_slider(
+                    ui,
+                    "Laser Min Brightness",
+                    &mut tuning.laser_threshold_min,
+                    8..=120,
+                    |v| format!("{v} DN"),
+                ) {
+                    tuning_changed = true;
+                }
+                if labeled_slider(
+                    ui,
+                    "Laser Contrast Offset",
+                    &mut tuning.laser_threshold_offset,
+                    4..=40,
+                    |v| format!("+{v} DN"),
+                ) {
+                    tuning_changed = true;
+                }
+
+                ui.separator();
+
+                // 5. Fusion Quality
+                section_title(ui, "Live Fusion & Filter");
+                if labeled_slider(
+                    ui,
+                    "Live Voxel Size",
+                    &mut tuning.live_voxel_mm,
+                    0.2..=2.0,
+                    |v| format!("{v:.2} mm"),
+                ) {
+                    tuning_changed = true;
+                }
+                let mut prune = dev.prune_noise_voxels;
+                if ui.checkbox(&mut prune, "Prune Noise Voxels").changed() {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SetPruneNoiseVoxels(prune)));
+                }
+
+                if tuning_changed {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SetDetectionTuning(tuning)));
+                }
+
+                ui.add_space(6.0);
+                if secondary_button(ui, "Reset to Defaults", true).clicked() {
+                    let def = ScanPreset::builtins().into_iter().next().unwrap();
+                    Self::apply_preset(&def, ctx.commands);
+                    self.selected_preset = 0;
+                }
+            });
+        self.tuning_window_open = open;
+    }
     fn emit_mode_commands(&self, commands: &mut Vec<UiCommand>) {
         let scan_mode = match self.primary_mode {
             PrimaryScanMode::BlueLight => {
@@ -386,13 +632,18 @@ impl ScanPanel {
                     scan_api::ExposureHint::Optimal => {}
                 }
             }
-            ui.label(
-                RichText::new("Laser power control not yet verified on hardware")
-                    .size(10.5)
-                    .italics()
-                    .color(TEXT_MUTED),
-            );
+            ui.add_space(6.0);
+            if secondary_button(ui, "Live Setup & Presets…", true)
+                .on_hover_text(
+                    "Open floating window for Marker/Laser sensitivity, Exposure, Voxel size & custom Presets",
+                )
+                .clicked()
+            {
+                self.tuning_window_open = !self.tuning_window_open;
+            }
         });
+
+        self.show_tuning_window(ui.ctx(), ctx);
 
         ui.add_space(8.0);
 

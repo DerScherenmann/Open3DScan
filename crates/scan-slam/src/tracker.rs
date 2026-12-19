@@ -1818,7 +1818,7 @@ impl GlobalMarkerMap {
                     misses: 0,
                 }
             };
-            if next.count >= 6 && self.len() < 256 {
+            if next.count >= 3 && self.len() < 256 {
                 let mean = next.mean_pos();
                 let v = sub(pose.t, mean);
                 let view_dir = if norm(v) > 1e-6 {

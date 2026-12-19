@@ -283,6 +283,9 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetPruneNoiseVoxels(en) => {
                     self.state.device.prune_noise_voxels = en;
                 }
+                CaptureCmd::SetDetectionTuning(tuning) => {
+                    self.state.device.tuning = tuning;
+                }
                 CaptureCmd::StartScan => {
                     self.state.device.session_state = ScanSessionState::Scanning;
                     self.state.device.laser_enabled =

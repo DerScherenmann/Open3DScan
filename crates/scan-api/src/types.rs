@@ -152,6 +152,34 @@ pub enum ExposureHint {
     TooBright,
 }
 
+/// Live marker, laser-stripe, and voxel sensitivity tuning (adjustable during armed preview).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectionTuning {
+    /// Minimum IR brightness (DN, `16..=220`) for retro-reflective marker detection.
+    /// Raise to suppress false markers on shiny/bright part surfaces.
+    pub marker_threshold_min: u8,
+    /// Local contrast offset (DN, `4..=80`) above background for retro-marker detection.
+    pub marker_threshold_offset: u8,
+    /// Minimum IR brightness (DN, `8..=120`) for blue-laser stripe extraction.
+    pub laser_threshold_min: u32,
+    /// Local contrast offset (DN, `4..=40`) above row median for laser stripes.
+    pub laser_threshold_offset: u32,
+    /// Live TSDF fusion voxel size in mm (`0.2..=2.0`).
+    pub live_voxel_mm: f32,
+}
+
+impl Default for DetectionTuning {
+    fn default() -> Self {
+        Self {
+            marker_threshold_min: 28,
+            marker_threshold_offset: 14,
+            laser_threshold_min: 16,
+            laser_threshold_offset: 8,
+            live_voxel_mm: 0.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
     pub connected: bool,
@@ -185,6 +213,8 @@ pub struct DeviceStatus {
     pub fusion_ram_mb: u32,
     /// Periodically evict stale single-hit (`weight < 2`) noise voxels during fusion
     pub prune_noise_voxels: bool,
+    /// Live marker/laser/voxel sensitivity tuning.
+    pub tuning: DetectionTuning,
     pub fps: f32,
     /// Median target distance in mm (optimal Raptor range: 150..400 mm)
     pub working_distance_mm: Option<f32>,
@@ -221,6 +251,7 @@ impl Default for DeviceStatus {
             gain: 1000,
             fusion_ram_mb: DEFAULT_FUSION_RAM_MB,
             prune_noise_voxels: true,
+            tuning: DetectionTuning::default(),
             fps: 0.0,
             working_distance_mm: None,
             distance_histogram: [0.0; 16],
