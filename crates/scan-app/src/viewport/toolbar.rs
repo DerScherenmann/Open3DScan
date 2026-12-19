@@ -43,7 +43,7 @@ impl ViewportWidget {
                                     cur == SelectionTool::Box,
                                     STATUS_RED,
                                 )
-                                .on_hover_text("Box selection (hold Shift to add)")
+                                .on_hover_text("Box selection (hold Shift to deselect)")
                                 .clicked()
                                 {
                                     let next = if cur == SelectionTool::Box {
@@ -61,7 +61,7 @@ impl ViewportWidget {
                                     cur == SelectionTool::Lasso,
                                     STATUS_RED,
                                 )
-                                .on_hover_text("Freehand lasso selection (hold Shift to add)")
+                                .on_hover_text("Freehand lasso selection (hold Shift to deselect)")
                                 .clicked()
                                 {
                                     let next = if cur == SelectionTool::Lasso {
@@ -117,9 +117,9 @@ impl ViewportWidget {
                                     "New"
                                 };
                                 let mode_tip = if self.selection_additive {
-                                    "Additive selection: each stroke adds to existing selection (hold Ctrl to deselect)"
+                                    "Additive selection: each stroke adds to existing selection (hold Shift to deselect)"
                                 } else {
-                                    "Replace selection: each stroke starts a new selection (hold Shift to add, Ctrl to deselect)"
+                                    "Replace selection: each stroke starts a new selection (hold Shift to deselect)"
                                 };
                                 if ui
                                     .selectable_label(

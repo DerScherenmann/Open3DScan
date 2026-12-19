@@ -52,7 +52,6 @@ impl ViewportWidget {
             && snap.selection_tool != SelectionTool::None
             && pick_mode == SinglePickMode::None;
         let shift_held = ui.input(|i| i.modifiers.shift);
-        let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let scanner_pose_active = snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
 
         let user_moved_camera = self.main_pane.handle_camera_input(ui, &response);
@@ -72,7 +71,6 @@ impl ViewportWidget {
                 pos,
                 drag_started,
                 shift_held,
-                ctrl_held,
                 commands,
             );
         }
@@ -85,7 +83,6 @@ impl ViewportWidget {
                 rect,
                 aspect,
                 shift_held,
-                ctrl_held,
                 commands,
             );
             self.clear_active_stroke();
@@ -224,7 +221,7 @@ impl ViewportWidget {
                 self.drag_end,
                 &self.lasso_points,
                 response.hover_pos(),
-                ctrl_held,
+                shift_held,
             );
         }
 
@@ -262,8 +259,7 @@ impl ViewportWidget {
         aspect: f32,
         pos: egui::Pos2,
         drag_started: bool,
-        shift_held: bool,
-        ctrl_held: bool,
+        deselect: bool,
         commands: &mut Vec<UiCommand>,
     ) {
         match snap.selection_tool {
@@ -287,8 +283,7 @@ impl ViewportWidget {
                     && let Some(node) = snap.scene.iter().find(|n| n.id == target)
                     && let Some(buf) = backend.point_cloud_buffer(target)
                 {
-                    let clear_first =
-                        drag_started && !ctrl_held && !self.selection_additive && !shift_held;
+                    let clear_first = drag_started && !deselect && !self.selection_additive;
                     let hits = hit_test_points(
                         &self.main_pane.camera,
                         rect,
@@ -302,7 +297,7 @@ impl ViewportWidget {
                             target,
                             indices: hits,
                             additive: !clear_first,
-                            deselect: ctrl_held,
+                            deselect,
                         }));
                     }
                 }
@@ -319,8 +314,7 @@ impl ViewportWidget {
         active_cloud_id: Option<SceneNodeId>,
         rect: Rect,
         aspect: f32,
-        shift_held: bool,
-        ctrl_held: bool,
+        deselect: bool,
         commands: &mut Vec<UiCommand>,
     ) {
         let Some(target) = active_cloud_id else {
@@ -332,7 +326,7 @@ impl ViewportWidget {
         let Some(buf) = backend.point_cloud_buffer(target) else {
             return;
         };
-        let additive = self.selection_additive || shift_held;
+        let additive = self.selection_additive;
         match snap.selection_tool {
             SelectionTool::Box => {
                 if let (Some(a), Some(b)) = (self.drag_start, self.drag_end) {
@@ -349,7 +343,7 @@ impl ViewportWidget {
                         target,
                         indices: hits,
                         additive,
-                        deselect: ctrl_held,
+                        deselect,
                     }));
                 }
             }
@@ -368,7 +362,7 @@ impl ViewportWidget {
                         target,
                         indices: hits,
                         additive,
-                        deselect: ctrl_held,
+                        deselect,
                     }));
                 }
             }

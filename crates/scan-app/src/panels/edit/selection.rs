@@ -32,7 +32,7 @@ pub fn ui_selection_card(
             });
         });
         ui.label(
-            RichText::new("Pick Box, Lasso, or Brush in the viewport toolbar. Toggle + Add / New; hold Ctrl to deselect; press Delete to remove.")
+            RichText::new("Pick Box, Lasso, or Brush in the viewport toolbar. Toggle + Add / New; hold Shift to deselect; press Delete to remove.")
                 .size(11.0)
                 .color(TEXT_MUTED),
         );
