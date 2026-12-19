@@ -770,10 +770,17 @@ pub fn auto_align_by_markers_constrained(
     const MAX_HYPOTHESES: usize = 1500;
     const MAX_HYPOTHESES_PER_TRI: usize = 48;
     let mut scored_hypotheses = 0usize;
+    let mut tested_candidates = 0usize;
     let mut truncated = false;
     let search_start = std::time::Instant::now();
 
     'outer: for st in &src_tris {
+        if cfg!(not(debug_assertions))
+            && search_start.elapsed() >= std::time::Duration::from_millis(8)
+        {
+            truncated = true;
+            break 'outer;
+        }
         let [a, b, c] = st.idx;
         let [dab, dbc, dca] = st.edges;
         let src_tri = [src_markers[a], src_markers[b], src_markers[c]];
@@ -810,6 +817,14 @@ pub fn auto_align_by_markers_constrained(
                     || (edge_len(perm[2], perm[0]) - dca).abs() > edge_tol_mm
                 {
                     continue;
+                }
+                tested_candidates += 1;
+                if cfg!(not(debug_assertions))
+                    && tested_candidates.is_multiple_of(32)
+                    && search_start.elapsed() >= std::time::Duration::from_millis(8)
+                {
+                    truncated = true;
+                    break 'outer;
                 }
                 let d0 = dst_markers[di0];
                 let d1 = dst_markers[di1];

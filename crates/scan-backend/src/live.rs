@@ -224,7 +224,7 @@ impl LiveScannerBackend {
                 confirm_hits: 2,
                 max_dt_mm: 45.0,
                 max_ang_deg: 22.0,
-                global_interval_us: 30_000,
+                global_interval_us: 80_000,
             }),
             last_ir2_blobs: Vec::new(),
             ir1_tracks: BlobTrackSet::new(),

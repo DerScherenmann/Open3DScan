@@ -242,8 +242,8 @@ pub(super) fn handle_point_edit_cmd(
                     .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                     .collect();
                 if let Some(sr) = std_ratio {
-                    let radius = (sr.clamp(0.5, 10.0) * 2.5) as f64;
-                    let keep = editing::remove_sparse_outliers(&pts64, radius, 4);
+                    let keep =
+                        editing::remove_statistical_outliers(&pts64, 16, sr.clamp(0.2, 10.0) as f64);
                     let mut kept = vec![false; n];
                     for idx in keep {
                         if let Some(slot) = kept.get_mut(idx) {
@@ -298,8 +298,8 @@ pub(super) fn handle_point_edit_cmd(
                 .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                 .collect();
             let before = pts64.len();
-            let radius = (std_ratio.clamp(0.5, 10.0) * 2.5) as f64;
-            let keep = editing::remove_sparse_outliers(&pts64, radius, 4);
+            let keep =
+                editing::remove_statistical_outliers(&pts64, 16, std_ratio.clamp(0.2, 10.0) as f64);
             let buf = Arc::make_mut(buf_arc);
             filter_cloud_by_indices(buf, &keep);
             update_node_cloud_stats(state, target, buf);
@@ -309,7 +309,7 @@ pub(super) fn handle_point_edit_cmd(
                 events,
                 LogLevel::Info,
                 format!(
-                    "Removed {} sparse outliers ({} remaining)",
+                    "Removed {} statistical outliers ({} remaining)",
                     before.saturating_sub(buf.positions.len()),
                     buf.positions.len()
                 ),

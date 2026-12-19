@@ -344,7 +344,7 @@ impl OrbbecSession {
         let (imu_tx, imu_rx) = mpsc::sync_channel(2048);
         // Keep the camera packet queue tightly bounded (~240 ms max at 50 fps) so slow
         // reconstruction frames never build a multi-second / gigabyte FIFO backlog.
-        let (tx, rx) = mpsc::sync_channel(24);
+        let (tx, rx) = mpsc::sync_channel(64);
         let (button_tx, buttons) = mpsc::channel();
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<UsbCtrlCmd>(32);
         let ctrl_settle_until_us = Arc::new(AtomicI64::new(0));
