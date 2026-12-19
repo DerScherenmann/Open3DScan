@@ -466,11 +466,31 @@ impl ScanPanel {
                             );
                     });
                 });
-                let mut auto_exp = dev.auto_exposure;
-                if ui.checkbox(&mut auto_exp, "Auto Exposure").changed() {
-                    ctx.commands
-                        .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
-                }
+                ui.horizontal(|ui| {
+                    let mut auto_exp = dev.auto_exposure;
+                    if ui.checkbox(&mut auto_exp, "Auto Exposure").changed() {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
+                    }
+                    let green_btn = egui::Button::new(
+                        RichText::new("● Auto 1×")
+                            .size(10.5)
+                            .strong()
+                            .color(egui::Color32::from_rgb(12, 24, 16)),
+                    )
+                    .fill(STATUS_GREEN)
+                    .corner_radius(egui::CornerRadius::same(10));
+                    if ui
+                        .add(green_btn)
+                        .on_hover_text(
+                            "One-shot Auto Exposure (Pentax Green Button): meter once and lock into manual mode",
+                        )
+                        .clicked()
+                    {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::AutoExposeOnce));
+                    }
+                });
                 let photo_units = self.photo_units;
                 ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                     let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
@@ -845,6 +865,24 @@ impl ScanPanel {
                     {
                         ctx.commands
                             .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
+                    }
+                    let green_btn = egui::Button::new(
+                        RichText::new("● 1×")
+                            .size(10.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(12, 24, 16)),
+                    )
+                    .fill(STATUS_GREEN)
+                    .corner_radius(egui::CornerRadius::same(10));
+                    if ui
+                        .add(green_btn)
+                        .on_hover_text(
+                            "One-shot Auto Exposure (Pentax Green Button): meter once from live camera and lock in manual mode",
+                        )
+                        .clicked()
+                    {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::AutoExposeOnce));
                     }
                     ui.checkbox(&mut self.photo_units, "1/s·ISO")
                         .on_hover_text(

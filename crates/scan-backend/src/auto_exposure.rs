@@ -269,6 +269,64 @@ impl AutoExposureController {
             gain: final_gain,
         })
     }
+
+    /// One-shot metering (Pentax Green Button): immediately compute optimal `(exposure_us, gain)`
+    /// from the current live IR frame without waiting for multi-frame streaks or cooldowns.
+    pub fn meter_one_shot(
+        gray8: &[u8],
+        width: u32,
+        height: u32,
+        input: AeInput,
+    ) -> Option<AeUpdate> {
+        if width < 8 || height < 8 || gray8.len() < (width as usize) * (height as usize) {
+            return None;
+        }
+        let (raw_exp_min, raw_exp_max) = input.exposure_range_us;
+        let (gain_min, raw_gain_max) = input.gain_range;
+        if raw_exp_min >= raw_exp_max {
+            return None;
+        }
+        let is_blue = matches!(
+            input.scan_mode,
+            ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
+        );
+        let (ae_laser_min, ae_laser_max) = input.ae_laser_range_us;
+        let exp_min = if is_blue {
+            raw_exp_min.max(ae_laser_min).min(raw_exp_max)
+        } else {
+            raw_exp_min
+        };
+        let exp_max = if is_blue {
+            raw_exp_max.min(ae_laser_max).max(exp_min)
+        } else {
+            raw_exp_max.min(input.ae_nir_max_us).max(exp_min)
+        };
+        let gain_max = raw_gain_max.max(gain_min);
+
+        let meter = meter_ir_frame(gray8, width, height, input.scan_mode, input.scanning);
+        let (target, sat_limit) = match (input.scan_mode, input.scanning) {
+            (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, _) => (165.0f32, 0.05f32),
+            (ScanMode::NirStructuredLight | ScanMode::NirBinned, _) => (145.0f32, 0.025f32),
+        };
+
+        let base_gain = gain_min.max(1) as f32;
+        let cur_exp = input.exposure_us.clamp(raw_exp_min, raw_exp_max) as f32;
+        let cur_gain = input.gain.clamp(gain_min, gain_max) as f32;
+        let cur_total = cur_exp * (cur_gain / base_gain);
+
+        let ratio = if meter.saturated_fraction > sat_limit {
+            let excess = (meter.saturated_fraction - sat_limit).clamp(0.0, 0.5);
+            (0.65 - excess * 0.5).clamp(0.35, 0.70)
+        } else {
+            (target / meter.brightness.max(12.0)).clamp(0.25, 4.0)
+        };
+
+        let max_total = (exp_max as f32) * (gain_max.max(1) as f32 / base_gain);
+        let new_total = (cur_total * ratio).clamp(exp_min as f32, max_total);
+        let (exposure_us, gain) =
+            split_exposure_and_gain(new_total, exp_min, exp_max, gain_min, gain_max);
+        Some(AeUpdate { exposure_us, gain })
+    }
 }
 
 /// Split combined sensitivity (`exposure_us * gain / gain_min`) into exposure first,

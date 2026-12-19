@@ -178,6 +178,7 @@ pub struct LiveScannerBackend {
     fps_frames: u32,
     usb_poll_accum: f32,
     auto_exposure: AutoExposureController,
+    pending_auto_expose_once: bool,
     /// Monotonic timestamp (us) until which frames are skipped from preview/tracking/fusion
     /// while the sensor/strobe settles after an exposure or gain hardware write.
     ae_settle_until_us: i64,
@@ -272,6 +273,7 @@ impl LiveScannerBackend {
             fps_frames: 0,
             usb_poll_accum: 0.0,
             auto_exposure: AutoExposureController::new(),
+            pending_auto_expose_once: false,
             ae_settle_until_us: 0,
             last_reg_imu_rot: None,
             texture_tracker: TextureKeypointTracker::default(),
@@ -1621,7 +1623,8 @@ impl LiveScannerBackend {
         let scanning = self.state.device.session_state == ScanSessionState::Scanning;
         self.state.device.exposure_hint =
             classify_exposure_hint(gray8, width, height, self.state.device.scan_mode, scanning);
-        if !self.state.device.auto_exposure {
+        let one_shot = self.pending_auto_expose_once;
+        if !one_shot && !self.state.device.auto_exposure {
             return;
         }
         let Some(sess) = &self.session else {
@@ -1637,21 +1640,42 @@ impl LiveScannerBackend {
             ae_nir_max_us: self.state.device.capabilities.ae_nir_max_us,
             gain_range: self.state.device.capabilities.gain_range,
         };
-        let Some(upd) = self
-            .auto_exposure
-            .evaluate(gray8, width, height, input, Instant::now())
-        else {
+        let upd = if one_shot {
+            self.pending_auto_expose_once = false;
+            AutoExposureController::meter_one_shot(gray8, width, height, input)
+        } else {
+            self.auto_exposure
+                .evaluate(gray8, width, height, input, Instant::now())
+        };
+        let Some(upd) = upd else {
             return;
         };
         let mut exp_changed = false;
-        if upd.exposure_us != self.state.device.exposure_us
+        if (one_shot || upd.exposure_us != self.state.device.exposure_us)
             && sess.set_exposure_us(upd.exposure_us).is_ok()
         {
             self.state.device.exposure_us = upd.exposure_us;
             exp_changed = true;
         }
-        if upd.gain != self.state.device.gain && sess.set_gain(upd.gain).is_ok() {
+        if (one_shot || upd.gain != self.state.device.gain) && sess.set_gain(upd.gain).is_ok() {
             self.state.device.gain = upd.gain;
+        }
+        if one_shot {
+            let denom = (1_000_000.0 / upd.exposure_us.max(1) as f64)
+                .round()
+                .max(1.0) as u32;
+            let iso = ((upd.gain as f64 / self.state.device.capabilities.gain_range.0.max(1) as f64)
+                * 100.0)
+                .round() as u32;
+            push_log(
+                &mut self.state,
+                &mut self.events,
+                LogLevel::Info,
+                format!(
+                    "One-shot auto-exposure locked: 1/{denom} s ({} µs), ISO {iso}",
+                    upd.exposure_us
+                ),
+            );
         }
         if exp_changed {
             // Only pause preview/fusion on exposure writes (gain transitions cleanly without
@@ -3200,6 +3224,20 @@ impl ScannerBackend for LiveScannerBackend {
                     self.state.device.auto_exposure = en;
                     if en {
                         self.auto_exposure.reset();
+                    }
+                }
+                CaptureCmd::AutoExposeOnce => {
+                    self.state.device.auto_exposure = false;
+                    self.auto_exposure.reset();
+                    if self.session.is_some() {
+                        self.pending_auto_expose_once = true;
+                    } else {
+                        push_log(
+                            &mut self.state,
+                            &mut self.events,
+                            LogLevel::Info,
+                            "Arm scanner first to run one-shot auto-exposure",
+                        );
                     }
                 }
                 CaptureCmd::SetExposureUs(us) => {

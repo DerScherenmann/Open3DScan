@@ -33,6 +33,9 @@ pub enum CaptureCmd {
     /// 12 white texture/illumination LEDs (`0` = off, `1..=4` = brightness).
     SetWhiteLedLevel(u8),
     SetAutoExposure(bool),
+    /// One-shot auto-exposure (Pentax Green Button): meter the live IR frame once,
+    /// apply optimal exposure/gain, and lock into manual mode.
+    AutoExposeOnce,
     SetExposureUs(u32),
     SetGain(u32),
     SetFusionRamMb(u32),

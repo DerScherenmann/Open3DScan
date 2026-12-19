@@ -269,6 +269,11 @@ impl ScannerBackend for MockScannerBackend {
                         self.ae.reset();
                     }
                 }
+                CaptureCmd::AutoExposeOnce => {
+                    self.state.device.auto_exposure = false;
+                    self.state.device.exposure_us = 2000;
+                    self.state.device.gain = self.state.device.capabilities.gain_range.0;
+                }
                 CaptureCmd::SetExposureUs(us) => {
                     let (lo, hi) = self.state.device.capabilities.exposure_range_us;
                     self.state.device.auto_exposure = false;
