@@ -153,7 +153,7 @@ impl AutoExposureController {
             // Calibrated on real Raptor captures: normal board/object p98 = 165..175,
             // matte black object p98 = 67, overexposed p98 = 255.
             (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, true) => {
-                (165.0f32, 75.0f32, 0.05f32)
+                (165.0f32, 75.0f32, 0.08f32)
             }
             // Armed preview (laser off): keep markers visible without hunting.
             (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, false) => {
@@ -305,7 +305,7 @@ impl AutoExposureController {
 
         let meter = meter_ir_frame(gray8, width, height, input.scan_mode, input.scanning);
         let (target, sat_limit) = match (input.scan_mode, input.scanning) {
-            (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, _) => (165.0f32, 0.05f32),
+            (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, _) => (165.0f32, 0.08f32),
             (ScanMode::NirStructuredLight | ScanMode::NirBinned, _) => (145.0f32, 0.025f32),
         };
 
@@ -414,9 +414,16 @@ pub fn meter_ir_frame(
 
     match (scan_mode, scanning) {
         (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, true) => {
-            // 98th percentile of whole ROI tracks laser-stripe & object highlight brightness
-            // cleanly without blinding AE when laser lines reach 245..255 on dark objects.
-            let brightness = percentile_from_hist(&hist, total_samples, 0.98);
+            // Exclude saturated retro-reflective marker pixels (250..=255) when computing p98
+            // so a marker-dense turntable (2–6% of ROI at 255 DN) never tricks AE into crushing
+            // exposure and starving the blue laser lines on dark surfaces. Genuine widespread
+            // glare (> 8% saturated) is still caught by `saturated_fraction > sat_limit`.
+            let non_sat_total = total_samples.saturating_sub(sat_count);
+            let brightness = if non_sat_total > 0 {
+                percentile_from_hist(&hist[..250], non_sat_total, 0.98)
+            } else {
+                255.0
+            };
             FrameMeter {
                 brightness,
                 saturated_fraction,
@@ -556,6 +563,34 @@ mod tests {
         assert!(
             upd.is_none(),
             "saturated markers must not trigger exposure pullback, got {upd:?}"
+        );
+    }
+
+    #[test]
+    fn laser_mode_ignores_dense_turntable_markers_and_boosts_dim_stripes() {
+        let mut ae = AutoExposureController::new();
+        // Dark matte turntable (5), dim laser stripes at 45 (~6% of ROI), plus dense
+        // retro-reflective markers at 255 occupying ~4% of ROI (> 2%, which used to make
+        // raw p98 == 255 and crush exposure!).
+        let mut frame = make_frame(320, 200, 5, 45, 90..98);
+        for y in 110..118 {
+            for x in 80..220 {
+                frame[(y * 320 + x) as usize] = 255;
+            }
+        }
+        let t0 = Instant::now();
+        let upd = eval_streak(
+            &mut ae,
+            &frame,
+            320,
+            200,
+            base_input(ScanMode::BlueLaser7Line, true, 1800, 1000),
+            t0,
+        )
+        .expect("dim stripes must boost exposure even with 4% saturated markers");
+        assert!(
+            upd.exposure_us > 1800,
+            "expected exposure increase, got {upd:?}"
         );
     }
 
