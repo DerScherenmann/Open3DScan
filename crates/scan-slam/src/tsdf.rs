@@ -355,6 +355,29 @@ impl TsdfVolume {
         colors: Option<&[[u8; 3]]>,
         pose: &Pose3,
     ) {
+        let _ = self.integrate_points_with_progress(
+            points_local,
+            normals_local,
+            colors,
+            pose,
+            &mut |_| true,
+        );
+    }
+
+    /// Cancellable [`integrate_points`](Self::integrate_points).
+    ///
+    /// `progress` is invoked with the index of the last processed point every 4096 points;
+    /// returning `false` aborts the integration. Points already integrated stay integrated
+    /// (the volume remains a valid partial fusion). Returns `true` when fully integrated,
+    /// `false` when cancelled.
+    pub fn integrate_points_with_progress(
+        &mut self,
+        points_local: &[[f64; 3]],
+        normals_local: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        pose: &Pose3,
+        progress: &mut dyn FnMut(usize) -> bool,
+    ) -> bool {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let vs = self.voxel_size_mm as f64;
@@ -365,6 +388,9 @@ impl TsdfVolume {
         let band_steps = (trunc * inv_vs).ceil() as i32;
 
         for (idx, (p_loc, n_loc)) in points_local.iter().zip(normals_local.iter()).enumerate() {
+            if idx > 0 && idx % 4096 == 0 && !progress(idx) {
+                return false;
+            }
             let pw = pose.transform_point(*p_loc);
             let nw = pose.transform_normal(*n_loc);
             let col = colors.map(|c| c[idx]).unwrap_or([200, 210, 220]);
@@ -417,6 +443,7 @@ impl TsdfVolume {
                 }
             }
         }
+        true
     }
 
     /// Directly integrate world-space oriented points without intermediate 125× sample buffers.

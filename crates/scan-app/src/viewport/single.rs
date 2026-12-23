@@ -212,6 +212,7 @@ impl ViewportWidget {
             rect,
             snap.device.session_state,
             snap.device.tracking_health,
+            snap.device.tracking_issue,
             snap.device.tracking_mode,
             !show_selection_tools,
             !snap.scene.is_empty(),

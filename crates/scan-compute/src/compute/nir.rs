@@ -144,13 +144,14 @@ impl VulkanNirMatcher {
         stereo: [f64; 6],
         cfg: &NirStereoConfig,
     ) -> Result<Vec<[f64; 3]>, String> {
-        let (_, _, grid) = self.dispatch_grid(left, right, width, height, stereo, cfg)?;
-        let raw: Vec<[f64; 3]> = grid
-            .into_iter()
-            .filter(|p| p[3] > 0.5)
-            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-            .collect();
-        Ok(filter_isolated_nir_outliers(raw, 15.0))
+        let (cols, rows, grid) = self.dispatch_grid(left, right, width, height, stereo, cfg)?;
+        // Use the same organized 2D speckle filter + bilateral smoothing as the live
+        // `match_depth_with_normals` path so offline tools and live fusion consume
+        // identical point clouds. The former unstructured "2 neighbours within 15 mm"
+        // 3D filter gutted sparse but valid low-texture clouds (14 raw matches -> 6
+        // points, below the 12-point registration floor) while the grid-aware CC
+        // filter trims only isolated speckle spikes.
+        Ok(postprocess_nir_grid(cols, rows, &grid, stereo, cfg.stride).points)
     }
 
     pub fn match_grid_with_normals(
@@ -197,7 +198,14 @@ pub(crate) fn postprocess_nir_grid(
     }
 
     let max_cc_step_mm = (8.0 * (stride_f / 4.0)).clamp(6.0, 15.0);
-    let min_component_cells = if total < 250 { 3 } else { 5 };
+    let valid_count = valid.iter().filter(|v| **v).count();
+    // Speckle-spike rejection needs density context: on sparse low-texture grids
+    // (e.g. 14 scattered matches over 2457 stride-20 cells) every component looks
+    // isolated, and a fixed cell floor wiped the entire valid cloud — below the
+    // 12-point registration floor, which killed tracking on start. Filter only
+    // when at least 5% of grid cells match; sparse frames keep every cell and
+    // TSDF noise pruning owns spike rejection there.
+    let min_component_cells = if valid_count.saturating_mul(20) >= total { 5 } else { 1 };
     let mut visited = vec![false; total];
     let mut queue = Vec::with_capacity(256);
     let mut component = Vec::with_capacity(256);
@@ -393,61 +401,6 @@ pub(crate) fn postprocess_nir_grid(
     NirDepthFrame { points, normals }
 }
 
-/// Remove isolated single-point NIR stereo mismatch spikes (speckle outliers) via a fast O(N)
-/// 3D spatial hash: keep points that have at least 2 neighbors within `radius_mm`.
-fn filter_isolated_nir_outliers(points: Vec<[f64; 3]>, radius_mm: f64) -> Vec<[f64; 3]> {
-    if points.len() < 8 {
-        return points;
-    }
-    let inv = 1.0 / radius_mm.max(1.0);
-    let r2 = radius_mm * radius_mm;
-    let mut grid: rustc_hash::FxHashMap<(i32, i32, i32), Vec<usize>> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(points.len(), Default::default());
-    for (i, p) in points.iter().enumerate() {
-        grid.entry((
-            (p[0] * inv).floor() as i32,
-            (p[1] * inv).floor() as i32,
-            (p[2] * inv).floor() as i32,
-        ))
-        .or_default()
-        .push(i);
-    }
-    let mut out = Vec::with_capacity(points.len());
-    for (i, p) in points.iter().enumerate() {
-        let gx = (p[0] * inv).floor() as i32;
-        let gy = (p[1] * inv).floor() as i32;
-        let gz = (p[2] * inv).floor() as i32;
-        let mut neighbors = 0usize;
-        'search: for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
-                        for &j in bucket {
-                            if j == i {
-                                continue;
-                            }
-                            let q = points[j];
-                            let d2 = (p[0] - q[0]).powi(2)
-                                + (p[1] - q[1]).powi(2)
-                                + (p[2] - q[2]).powi(2);
-                            if d2 <= r2 {
-                                neighbors += 1;
-                                if neighbors >= 2 {
-                                    break 'search;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if neighbors >= 2 {
-            out.push(*p);
-        }
-    }
-    out
-}
-
 impl StereoMatcher for VulkanNirMatcher {
     fn match_depth(
         &self,
@@ -511,6 +464,12 @@ impl StereoMatcher for CpuNirMatcher {
             cfg.stride as usize,
             cfg.z_min_mm as f64,
             cfg.z_max_mm as f64,
+            scan_cal::triangulate::SpeckleMatchGates {
+                min_zncc: cfg.min_zncc as f64,
+                min_separation: cfg.min_separation as f64,
+                min_variance: cfg.min_variance as f64,
+                max_reverse_err_px: cfg.max_reverse_err_px as f64,
+            },
         ))
     }
 }
@@ -554,5 +513,32 @@ mod tests {
             // Oriented toward camera (-Z)
             assert!(n[2] < -0.98, "expected camera-facing -Z normal, got {n:?}");
         }
+    }
+
+    #[test]
+    fn sparse_grid_keeps_every_match_for_registration_floor() {
+        // Low-texture baseline-capture shape: 14 scattered valid cells over a
+        // 63x39 stride-20 grid (0.6% density). Every component looks "isolated",
+        // so the density-gated CC filter must keep them all — a fixed floor once
+        // wiped the cloud below the 12-point registration floor and killed
+        // tracking on start.
+        let cols = 63usize;
+        let rows = 39usize;
+        let stereo = [1681.0, 1681.0, 640.0, 400.0, 0.0, 131.0];
+        let stride = 20u32;
+        let mut grid = vec![[0.0f32; 4]; cols * rows];
+        let spots = [
+            (3, 5), (17, 9), (22, 30), (40, 12), (51, 25), (8, 33), (60, 4), (29, 19),
+            (45, 36), (12, 22), (36, 7), (55, 15), (2, 28), (48, 2),
+        ];
+        for &(gx, gy) in &spots {
+            let z = 270.0f32;
+            let x = (4.0 + gx as f32 * stride as f32 - 640.0) * z / 1681.0;
+            let y = (4.0 + gy as f32 * stride as f32 - 400.0) * z / 1681.0;
+            grid[gy * cols + gx] = [x, y, z, 1.0];
+        }
+        let frame = postprocess_nir_grid(cols, rows, &grid, stereo, stride);
+        assert_eq!(frame.points.len(), spots.len());
+        assert_eq!(frame.normals.len(), spots.len());
     }
 }

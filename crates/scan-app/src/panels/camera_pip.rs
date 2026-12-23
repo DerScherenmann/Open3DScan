@@ -221,6 +221,32 @@ impl CameraPipPanel {
                     status_pill(ui, t_label, t_col);
                 });
             });
+            // Specific failure reason while tracking struggles (reference SDK
+            // surfaces per-frame failure taxonomy, not just a generic state).
+            if let Some(issue) = dev.tracking_issue
+                && dev.tracking_health != TrackingHealth::Locked
+            {
+                ui.colored_label(
+                    if dev.tracking_health == TrackingHealth::Lost {
+                        STATUS_RED
+                    } else {
+                        STATUS_YELLOW
+                    },
+                    format!(
+                        "Why: {}",
+                        crate::viewport::overlays::tracking_issue_hint(issue)
+                    ),
+                );
+            }
+            match dev.marker_distance_advice {
+                scan_api::MarkerDistanceAdvice::TooClose => {
+                    ui.colored_label(STATUS_YELLOW, "Markers too close — move scanner back");
+                }
+                scan_api::MarkerDistanceAdvice::TooFar => {
+                    ui.colored_label(STATUS_YELLOW, "Markers too far — move scanner closer");
+                }
+                _ => {}
+            }
             ui.add_space(4.0);
             let temp = dev
                 .imu_temp_c
