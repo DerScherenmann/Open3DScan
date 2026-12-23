@@ -1305,6 +1305,9 @@ pub struct TrackedStereoMatch {
 /// small score bonus, so near-ties between adjacent markers resolve toward continuity.
 /// `left_ids`/`right_ids` are per-blob track IDs (see `scan_slam::BlobTrackSet`); empty slices
 /// and an empty `prior` reduce this to stateless [`triangulate_nir_markers`] exactly.
+/// `z_min_mm..=z_max_mm` bounds the triangulated depth; callers pass their marker working-range
+/// config (the laser path already does), so close-range markers are not silently rejected.
+#[allow(clippy::too_many_arguments)]
 pub fn triangulate_nir_markers_sized_tracked(
     left: &[DetectedBlob],
     left_ids: &[u32],
@@ -1312,6 +1315,8 @@ pub fn triangulate_nir_markers_sized_tracked(
     right_ids: &[u32],
     prior: &[(u32, u32)],
     cal: &ScannerCalibration,
+    z_min_mm: f64,
+    z_max_mm: f64,
 ) -> Vec<TrackedStereoMatch> {
     let mut candidates = Vec::new();
     for (i, a) in left.iter().enumerate() {
@@ -1325,7 +1330,7 @@ pub fn triangulate_nir_markers_sized_tracked(
                 continue;
             }
             let z = -cal.ir1_to_ir2.translation[0] * cal.ir1_intrinsics.fx / disparity;
-            if !(170.0..=1200.0).contains(&z) {
+            if !(z_min_mm..=z_max_mm).contains(&z) {
                 continue;
             }
             let da = classify_marker_diameter_mm(a, z, cal.ir1_intrinsics.fx);
@@ -1372,8 +1377,10 @@ pub fn triangulate_nir_markers(
     left: &[DetectedBlob],
     right: &[DetectedBlob],
     cal: &ScannerCalibration,
+    z_min_mm: f64,
+    z_max_mm: f64,
 ) -> Vec<[f64; 3]> {
-    triangulate_nir_markers_sized_tracked(left, &[], right, &[], &[], cal)
+    triangulate_nir_markers_sized_tracked(left, &[], right, &[], &[], cal, z_min_mm, z_max_mm)
         .into_iter()
         .map(|m| m.marker.position_mm)
         .collect()
@@ -1931,21 +1938,21 @@ mod nir_tests {
             u: 200.0 + 250.0 - 1000.0 / 3.0,
             ..left
         };
-        let pts = triangulate_nir_markers(&[left], &[right], &cal);
+        let pts = triangulate_nir_markers(&[left], &[right], &cal, 170.0, 1200.0);
         assert_eq!(pts.len(), 1);
         assert!((pts[0][2] - 300.0).abs() < 1e-8);
         let ambiguous = DetectedBlob {
             u: right.u + 2.0,
             ..right
         };
-        assert!(triangulate_nir_markers(&[left], &[right, ambiguous], &cal).is_empty());
+        assert!(triangulate_nir_markers(&[left], &[right, ambiguous], &cal, 170.0, 1200.0).is_empty());
         let tiny = DetectedBlob {
             area_px: 4,
             semi_major_px: (4.0 / std::f64::consts::PI).sqrt(),
             semi_minor_px: (4.0 / std::f64::consts::PI).sqrt(),
             ..right
         };
-        assert!(triangulate_nir_markers(&[left], &[tiny], &cal).is_empty());
+        assert!(triangulate_nir_markers(&[left], &[tiny], &cal, 170.0, 1200.0).is_empty());
     }
 
     #[test]
@@ -2000,7 +2007,7 @@ mod nir_tests {
 
         // No history: geometry wins, the near candidate is kept.
         let plain =
-            triangulate_nir_markers_sized_tracked(&left, &left_ids, &right, &right_ids, &[], &cal);
+            triangulate_nir_markers_sized_tracked(&left, &left_ids, &right, &right_ids, &[], &cal, 170.0, 1200.0);
         assert_eq!(plain.len(), 1);
         assert_eq!(
             plain[0].right, 0,
@@ -2016,6 +2023,8 @@ mod nir_tests {
             &right_ids,
             &[(7, 12)],
             &cal,
+            170.0,
+            1200.0,
         );
         assert_eq!(paired.len(), 1);
         assert_eq!(
@@ -2032,6 +2041,8 @@ mod nir_tests {
             &right_ids,
             &[(7, 11)],
             &cal,
+            170.0,
+            1200.0,
         );
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].right, 0);
@@ -2329,7 +2340,7 @@ mod nir_tests {
         };
         for (area_px, expected_d) in [(79, 3.0), (314, 6.0)] {
             let (l, r) = mk_pair(area_px);
-            let out = triangulate_nir_markers_sized_tracked(&[l], &[], &[r], &[], &[], &cal)
+            let out = triangulate_nir_markers_sized_tracked(&[l], &[], &[r], &[], &[], &cal, 170.0, 1200.0)
                 .into_iter()
                 .map(|m| m.marker)
                 .collect::<Vec<_>>();
@@ -2339,7 +2350,7 @@ mod nir_tests {
         for calib_area in [218u32, 254, 873] {
             let (l, r) = mk_pair(calib_area);
             assert!(
-                triangulate_nir_markers_sized_tracked(&[l], &[], &[r], &[], &[], &cal).is_empty(),
+                triangulate_nir_markers_sized_tracked(&[l], &[], &[r], &[], &[], &cal, 170.0, 1200.0).is_empty(),
                 "NIR calibration board dot (area={calib_area}) should be rejected"
             );
         }

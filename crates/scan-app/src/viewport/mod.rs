@@ -6,7 +6,7 @@
 //! - [`single`]: Main single-canvas viewport
 //! - [`split`]: Side-by-side dual viewport for 2-scan marker / point-pair alignment
 
-mod overlays;
+pub mod overlays;
 mod pane;
 mod picking;
 mod single;

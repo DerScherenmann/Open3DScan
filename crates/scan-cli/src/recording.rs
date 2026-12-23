@@ -67,7 +67,9 @@ pub fn record(args: &[String]) -> Result<(), String> {
     let cfg = SessionConfig {
         scan_mode: mode,
         tracking_mode,
-        exposure_us: 1200,
+        // 2403 = official-app combined emitter drive default; prop 2026 below
+        // ~1600 kills the laser/NIR emitters (sweep 2026-12-08).
+        exposure_us: 2403,
         gain: 1000,
         laser_power: 4,
         enable_rgb,

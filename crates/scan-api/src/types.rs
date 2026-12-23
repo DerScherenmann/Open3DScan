@@ -39,6 +39,39 @@ pub enum TrackingHealth {
     Lost,
 }
 
+/// Specific reason the latest frame failed to register, mirroring the reference
+/// SDK's per-frame tracking-failure taxonomy (`OBScanTrackingStatus`: ambiguous
+/// plane, insufficient valid points, textureless, markerless, moving too fast).
+/// `None` while tracking is healthy, or when the loss cause is already reported
+/// through the error log (fusion/pipeline errors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingIssue {
+    /// Too few points, or too few verified correspondences, to register.
+    InsufficientPoints,
+    /// The scene offers no speckle/texture for ZNCC to match (dark, glossy or
+    /// featureless field of view).
+    Textureless,
+    /// Marker tracking is required but no marker pose could be derived.
+    Markerless,
+    /// The visible surface does not constrain all 6 DoF (planar or sliding).
+    AmbiguousPlane,
+    /// A good fit exists but the scanner moved further than the per-frame step
+    /// budget allows.
+    MovingTooFast,
+}
+
+/// Aggregate working-distance advice derived from the visible stereo markers —
+/// the reference SDK reports this per marker (`OBScanMarkerStatus`:
+/// NORMAL / TOO_CLOSE / TOO_FAR) and color-codes the rendered markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkerDistanceAdvice {
+    #[default]
+    Unknown,
+    Normal,
+    TooClose,
+    TooFar,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanSessionState {
     Disconnected,
@@ -188,6 +221,12 @@ pub struct DeviceStatus {
     pub fps: f32,
     /// Median target distance in mm (optimal Raptor range: 150..400 mm)
     pub working_distance_mm: Option<f32>,
+    /// Why the latest frame failed to register (see [`TrackingIssue`]); cleared
+    /// whenever registration succeeds.
+    pub tracking_issue: Option<TrackingIssue>,
+    /// Working-distance guidance from the visible stereo markers (see
+    /// [`MarkerDistanceAdvice`]).
+    pub marker_distance_advice: MarkerDistanceAdvice,
     /// 16-bin normalized distance histogram across the scanner's distance bar range
     pub distance_histogram: [f32; 16],
     pub total_points: usize,
@@ -223,6 +262,8 @@ impl Default for DeviceStatus {
             prune_noise_voxels: true,
             fps: 0.0,
             working_distance_mm: None,
+            tracking_issue: None,
+            marker_distance_advice: MarkerDistanceAdvice::default(),
             distance_histogram: [0.0; 16],
             total_points: 0,
             detected_markers: 0,

@@ -4,7 +4,9 @@
 //! sensor exposure time first (for minimum noise) and gain second, with:
 //! - Marker-safe Blue Laser metering (excludes retroreflective `>= 245` marker peaks from
 //!   stripe brightness and saturation ratio so markers never trigger exposure pullback).
-//! - Minimum Blue Laser AE floor (`1000 µs`) so retroreflective tracking markers stay lockable.
+//! - Minimum Blue Laser AE floor (`2000 µs`): prop 2026 is the combined emitter drive —
+//!   below ~1600 the laser/NIR emitters stop projecting (live sweep 2026-12-08), so the
+//!   AE must never pull the drive under the firing margin.
 //! - Consecutive out-of-band persistence filter + `700 ms` settle cooldown so `PROP_LASER_EXPOSURE`
 //!   is only written on genuine scene-brightness changes, avoiding mid-stream rolling-shutter
 //!   tearing and stereo desync.
@@ -80,9 +82,15 @@ impl AutoExposureController {
     /// Persistence streak during active NIR scanning (~260 ms at 30 fps).
     pub const NIR_SCAN_STREAK: i8 = 8;
 
-    /// Minimum auto-exposure floor in Blue Laser mode (matches CrealityScan's 1000 µs floor
-    /// so retroreflective tracking markers remain detectable).
-    pub const BLUE_LASER_MIN_AE_US: u32 = 1000;
+    /// Minimum auto-exposure floor in Blue Laser mode. Prop 2026 is the combined emitter
+    /// drive (SDK: `combined_exposure_and_laser_current`): a live sweep on FW 1.5.7
+    /// (2026-12-08) showed the laser is dark at 1200 (3 px >200) and healthy at 2403
+    /// (2615 px >200), with emission failing entirely below ~1600. Note: AE no longer
+    /// WRITES exposure in laser mode at all — any mid-session 2026 write re-latches
+    /// the emitter subsystem and permanently dims the laser to ~22% (Q1-Q3/R1q/R2q).
+    /// The floor still guards the explicit writers (TUI brightness keys, driver ctrl
+    /// thread) so a manual pull-down can never kill the emitters.
+    pub const BLUE_LASER_MIN_AE_US: u32 = 2000;
 
     /// Maximum safe auto-exposure ceiling in 50 fps Blue Laser mode (matches Raptor's V4L2
     /// `exposure_time_absolute` upper limit of `3000 µs`). Pushing `PROP_LASER_EXPOSURE`
@@ -530,14 +538,14 @@ mod tests {
             &frame,
             320,
             200,
-            base_input(ScanMode::BlueLaser7Line, true, 1200, 1000),
+            base_input(ScanMode::BlueLaser7Line, true, 3000, 1000),
             t0,
         )
         .expect("widespread glare should reduce exposure");
-        assert!(upd.exposure_us < 1200);
+        assert!(upd.exposure_us < 3000);
         assert!(
             upd.exposure_us >= AutoExposureController::BLUE_LASER_MIN_AE_US,
-            "blue laser AE must not drop below 1000 us floor, got {}",
+            "blue laser AE must not drop below the emitter firing floor, got {}",
             upd.exposure_us
         );
     }

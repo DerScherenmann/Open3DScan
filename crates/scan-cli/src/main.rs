@@ -12,9 +12,9 @@ use std::time::Duration;
 use scan_cal::orbbec_flash;
 use scan_driver::hid::HidImu;
 use scan_driver::orbbec_xu::{
-    self, OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_LASER_ENABLE, PROP_LASER_EXPOSURE,
-    PROP_LASER_STREAM_SYNC, PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE,
-    PROP_RAW_IMU_CFG, PROP_VERSION_INFO, PROP_WHITE_LED_LEVEL, PROP_WORK_MODE, WorkMode,
+    self, OrbbecXuClient, PROP_ACCEL_SWITCH, PROP_BLUE_LASER_MODE, PROP_AUX_ENABLE,
+    PROP_LASER_EXPOSURE, PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE,
+    PROP_RAW_IMU_CFG, PROP_VERSION_INFO, PROP_AUX_LEVEL, PROP_WORK_MODE, WorkMode,
 };
 use scan_driver::v4l2::{FOURCC_GREY, V4l2Camera, fourcc_to_string};
 use scan_driver::xu::XuHandle;
@@ -416,11 +416,11 @@ fn cmd_info() -> Result<(), String> {
             println!("  - {} (flags=0x{:02x})", m.name, m.flags);
         }
     }
-    if let Ok(v) = client.get_int(PROP_LASER_ENABLE) {
-        println!("Laser enable (prop 239): {v}");
+    if let Ok(v) = client.get_int(PROP_AUX_ENABLE) {
+        println!("Aux enable   (prop 239): {v}");
     }
-    if let Ok(v) = client.get_int(PROP_WHITE_LED_LEVEL) {
-        println!("White LEDs   (prop 192): {v}");
+    if let Ok(v) = client.get_int(PROP_AUX_LEVEL) {
+        println!("Aux level    (prop 192): {v}");
     }
     if let Ok(v) = client.get_int(PROP_LED_LEVEL) {
         println!("LED level    (prop 164): {v}");
@@ -781,10 +781,11 @@ fn cmd_laser(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Failed to open {}: {e}", cam.dev_path.display()))?;
     let client = OrbbecXuClient::new(&xu);
 
-    // Keep white LEDs (prop 192) OFF in blue-laser mode (matches CrealityScan [267.854s])
+    // Keep aux props (192/239) at 0 in blue-laser mode — matches the official
+    // app's laser-mode steady state (CrealityScan trace [267.854s]).
     client
-        .set_int(PROP_WHITE_LED_LEVEL, 0)
-        .map_err(|e| format!("set white LEDs off failed: {e}"))?;
+        .set_int(PROP_AUX_LEVEL, 0)
+        .map_err(|e| format!("set aux level (prop 192) off failed: {e}"))?;
     if en == 1 {
         let _ = client.set_int(PROP_LASER_EXPOSURE, 2403);
         let _ = client.set_int(PROP_LED_LEVEL, 0);
@@ -793,15 +794,15 @@ fn cmd_laser(args: &[String]) -> Result<(), String> {
         .set_int(PROP_BLUE_LASER_MODE, en)
         .map_err(|e| format!("set blue laser mode failed: {e}"))?;
     client
-        .set_int(PROP_LASER_STREAM_SYNC, en)
-        .map_err(|e| format!("set laser stream sync failed: {e}"))?;
-    let _ = client.set_int(PROP_LASER_ENABLE, 0);
+        .set_int(PROP_ACCEL_SWITCH, en)
+        .map_err(|e| format!("set accel switch (prop 2020) failed: {e}"))?;
+    let _ = client.set_int(PROP_AUX_ENABLE, 0);
     if en == 0 {
         client.stop_emitters();
         println!("All emitters turned off cleanly.");
         return Ok(());
     }
-    println!("Blue laser set to {state} (prop 158={en}, white LEDs prop 192=0)");
+    println!("Blue laser set to {state} (prop 158={en}, aux props 192/239=0)");
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 
 mod align;
 mod edit;
-mod mesh;
+pub mod mesh;
 mod metrology;
 mod project;
 

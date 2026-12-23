@@ -33,6 +33,9 @@ pub struct WorkerBackend {
     clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     pending: bool,
+    /// Set once the worker thread is detected dead (panic/exit); stops futile
+    /// sends and surfaces one fatal toast instead of a frozen UI.
+    worker_dead: bool,
 }
 impl WorkerBackend {
     pub fn new() -> Self {
@@ -136,28 +139,42 @@ impl WorkerBackend {
             clouds: HashMap::new(),
             meshes: HashMap::new(),
             pending: false,
+            worker_dead: false,
         }
     }
 }
 impl ScannerBackend for WorkerBackend {
     fn tick(&mut self, _: f32) {
-        if let Ok(mut next) = self.rx.try_recv() {
-            self.clouds.extend(next.clouds);
-            self.meshes.extend(next.meshes);
-            self.clouds
-                .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
-            self.meshes
-                .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
-            self.state = next.state;
-            self.events.append(&mut next.events);
-            for (slot, upd) in self.previews.iter_mut().zip(next.preview_updates) {
-                if let Some(frame) = upd {
-                    *slot = frame;
+        match self.rx.try_recv() {
+            Ok(mut next) => {
+                self.clouds.extend(next.clouds);
+                self.meshes.extend(next.meshes);
+                self.clouds
+                    .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
+                self.meshes
+                    .retain(|id, _| next.state.scene.iter().any(|n| n.id == *id));
+                self.state = next.state;
+                self.events.append(&mut next.events);
+                for (slot, upd) in self.previews.iter_mut().zip(next.preview_updates) {
+                    if let Some(frame) = upd {
+                        *slot = frame;
+                    }
+                }
+                self.pending = false;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // Worker thread died (panic or exit). Stop queueing work and tell
+                // the user instead of showing a frozen last-known state forever.
+                if !self.worker_dead {
+                    self.worker_dead = true;
+                    self.events.push(BackendEvent::ToastError(
+                        "Backend worker crashed; restart the application to continue".into(),
+                    ));
                 }
             }
-            self.pending = false;
         }
-        if !self.pending && self.tx.try_send(Request::Snapshot).is_ok() {
+        if !self.worker_dead && !self.pending && self.tx.try_send(Request::Snapshot).is_ok() {
             self.pending = true;
         }
     }
@@ -165,6 +182,9 @@ impl ScannerBackend for WorkerBackend {
         self.state.clone()
     }
     fn send(&mut self, c: UiCommand) -> Result<(), String> {
+        if self.worker_dead {
+            return Err("Backend worker crashed; restart the application".into());
+        }
         self.tx
             .try_send(Request::Command(c, Instant::now()))
             .map_err(|e| format!("Backend busy/disconnected: {e}"))
@@ -209,5 +229,40 @@ impl Drop for WorkerBackend {
 impl Default for WorkerBackend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dead worker thread (panic or exit) must surface a fatal toast and make
+    /// further commands fail loudly instead of freezing the UI on stale state.
+    #[test]
+    fn dead_worker_thread_surfaces_fatal_error() {
+        let mut backend = WorkerBackend::new();
+        // End the worker thread the same way a panic does: its snapshot sender
+        // drops, disconnecting `rx`.
+        let _ = backend.tx.send(Request::Stop);
+        if let Some(w) = backend.worker.take() {
+            let _ = w.join();
+        }
+        backend.tick(0.0);
+        assert!(backend.worker_dead, "disconnected worker must be detected");
+        let events = backend.poll_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackendEvent::ToastError(_))),
+            "fatal toast expected, got {events:?}"
+        );
+        // Commands must fail loudly, not queue into the void.
+        let err = backend
+            .send(UiCommand::Capture(CaptureCmd::StartScan))
+            .unwrap_err();
+        assert!(err.contains("crashed"), "{err}");
+        // Ticks after death must not keep queueing snapshot requests.
+        backend.tick(0.0);
+        backend.tick(0.0);
     }
 }

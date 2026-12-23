@@ -143,6 +143,8 @@ pub enum MeshCmd {
     ComputeTexture {
         target: SceneNodeId,
     },
+    /// Cancel the currently running background mesh job, if any.
+    CancelJob,
 }
 
 /// Pro reverse-engineering and metrology inspection commands.

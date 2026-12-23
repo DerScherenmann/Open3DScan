@@ -1,14 +1,25 @@
-//! Pulsed white-LED RGB keyframe capture and YUYV 4:2:2 -> RGB8 decoding.
+//! Ambient-light RGB keyframe capture and YUYV 4:2:2 -> RGB8 decoding.
 //!
-//! Designed for "Blue Laser + Color Texture" scanning: briefly pulses `prop 157` (12 white
-//! texture LEDs) while suppressing the blue laser, grabs a clean `1280x800 YUYV` keyframe,
-//! and immediately restores `prop 157 = 0` so laser contrast is never degraded.
+//! Illumination evidence (live emitter probes, 2026-12-08, FW 1.5.7):
+//! - props 192/239 (written by the official app during ~430 ms capture events)
+//!   produce NO visible emission on this firmware — accepted but inert; likely
+//!   laser/projector current control. Not used for illumination here.
+//! - prop 157 (flood) DOES reach the RGB camera (+4.9 mean brightness over
+//!   ambient), but writing it after the sync config (prop 5) is applied is
+//!   destructive to the blue laser: 157=0 permanently collapses laser output to
+//!   ~10% (live L2/L6), 157=0 + 3=0 kills projection outright (M1/M3), and a
+//!   157 pulse (1 -> hold -> 0) kills it even harder (T2q). The flood therefore
+//!   stays at its firmware default (0) for the whole session.
+//! - The official CrealityScan app never enables prop 157 (usbmon trace
+//!   2026-12-06): it captures RGB keyframes under ambient light. We do the same;
+//!   dark rooms yield dark keyframes (accepted limitation — the firmware offers
+//!   no safe mid-session white fill).
+//!
+//! The blue laser (prop 158) is left untouched: the official app captures RGB
+//! keyframes with the laser pattern on (laser–texture fusion).
 
 use std::io;
-use std::thread;
-use std::time::Duration;
 
-use crate::transport::orbbec_xu::{OrbbecXuClient, PROP_IR_LED_ENABLE, PROP_LASER_ENABLE};
 use crate::transport::v4l2::{FOURCC_YUYV, V4l2Camera};
 
 #[derive(Debug, Clone)]
@@ -48,32 +59,20 @@ pub fn yuyv_to_rgb8(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
     rgb
 }
 
-/// Briefly pulse the 12 white texture LEDs (`prop 157 = 1`) while pausing the blue laser,
-/// capture one clean RGB keyframe, and guarantee `prop 157 = 0` afterward.
-pub fn capture_pulsed_rgb_keyframe(
-    xu: &OrbbecXuClient<'_>,
+/// Capture one ambient-lit `RGB8` keyframe.
+///
+/// Grabs 3 frames after the format switch (early frames may predate the RGB
+/// auto-exposure converging; the last is used). No emitter is touched: prop 157
+/// writes after the sync config permanently damage laser output (see module
+/// docs), and the official app captures keyframes under ambient light too.
+pub fn capture_rgb_keyframe(
     rgb_cam: &V4l2Camera,
     width: u32,
     height: u32,
-    restore_laser_after: bool,
 ) -> io::Result<RgbKeyframe> {
     let fmt = rgb_cam.set_format(width, height, FOURCC_YUYV)?;
 
-    // Suppress blue laser during RGB exposure so texture is color-accurate, pulse white LEDs
-    let _ = xu.set_int(PROP_LASER_ENABLE, 0);
-    let _ = xu.set_int(PROP_IR_LED_ENABLE, 1);
-    thread::sleep(Duration::from_millis(35));
-
-    // Grab 2 frames (frame 0 may be pre-pulse; frame 1 is cleanly white-lit)
-    let capture_res = rgb_cam.capture_frames(2);
-
-    // Always turn white LEDs off immediately and restore laser if requested
-    let _ = xu.set_int(PROP_IR_LED_ENABLE, 0);
-    if restore_laser_after {
-        let _ = xu.set_int(PROP_LASER_ENABLE, 1);
-    }
-
-    let frames = capture_res?;
+    let frames = rgb_cam.capture_frames(3)?;
     let frame = frames
         .last()
         .ok_or_else(|| io::Error::other("no RGB frame captured"))?;

@@ -578,6 +578,30 @@ pub fn estimate_laser_stereo_prior_z(
 /// Pixel-resolution ZNCC on calibrated rectified NIR images. Require a unique match
 /// and reverse consistency; coarse depth sampling misses narrow speckle correlation peaks.
 #[allow(clippy::too_many_arguments)]
+/// ZNCC match gates for [`stereo_speckle_to_points`]. The defaults reproduce the
+/// historical hardcoded thresholds; live callers pass their device/mode tuning so
+/// the CPU reference mirrors the Vulkan NIR matcher exactly (which reads the same
+/// gates from `NirStereoConfig`).
+#[derive(Debug, Clone, Copy)]
+pub struct SpeckleMatchGates {
+    pub min_zncc: f64,
+    pub min_separation: f64,
+    pub min_variance: f64,
+    pub max_reverse_err_px: f64,
+}
+
+impl Default for SpeckleMatchGates {
+    fn default() -> Self {
+        Self {
+            min_zncc: 0.8,
+            min_separation: 0.08,
+            min_variance: 200.0,
+            max_reverse_err_px: 1.0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn stereo_speckle_to_points(
     ir1: &[u8],
     ir2: &[u8],
@@ -587,6 +611,7 @@ pub fn stereo_speckle_to_points(
     stride_px: usize,
     z_min_mm: f64,
     z_max_mm: f64,
+    gates: SpeckleMatchGates,
 ) -> Vec<[f64; 3]> {
     let (w, h) = (width as usize, height as usize);
     if w < 16 || h < 16 || ir1.len() != w * h || ir2.len() != w * h {
@@ -612,7 +637,7 @@ pub fn stereo_speckle_to_points(
             if lo >= hi {
                 continue;
             }
-            let Some((xr, delta)) = unique_patch_match(ir1, ir2, w, y, x, lo, hi) else {
+            let Some((xr, delta)) = unique_patch_match(ir1, ir2, w, y, x, lo, hi, gates) else {
                 continue;
             };
             let rlo = (xr as f64 - offset + dmin).ceil().max(2.) as usize;
@@ -620,10 +645,10 @@ pub fn stereo_speckle_to_points(
                 .floor()
                 .min((w - 3) as f64)
                 .max(0.) as usize;
-            let Some((back, _)) = unique_patch_match(ir2, ir1, w, y, xr, rlo, rhi) else {
+            let Some((back, _)) = unique_patch_match(ir2, ir1, w, y, xr, rlo, rhi, gates) else {
                 continue;
             };
-            if back.abs_diff(x) > 1 {
+            if (back as f64 - x as f64).abs() > gates.max_reverse_err_px {
                 continue;
             }
             let disparity = x as f64 - (xr as f64 + delta) + offset;
@@ -685,6 +710,7 @@ pub fn rectified_stereo_parameters(
         .filter(|p| p[0] > 0. && p[1] > 0.)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unique_patch_match(
     a: &[u8],
     b: &[u8],
@@ -693,6 +719,7 @@ fn unique_patch_match(
     x: usize,
     lo: usize,
     hi: usize,
+    gates: SpeckleMatchGates,
 ) -> Option<(usize, f64)> {
     if lo > hi || hi >= w - 2 {
         return None;
@@ -700,13 +727,13 @@ fn unique_patch_match(
     let mut scores = Vec::with_capacity(hi - lo + 1);
     let mut best = (-1.0, lo);
     for xx in lo..=hi {
-        let score = patch_zncc(a, b, w, y, x, xx);
+        let score = patch_zncc(a, b, w, y, x, xx, gates);
         scores.push(score);
         if score > best.0 {
             best = (score, xx);
         }
     }
-    if best.0 < 0.8 {
+    if best.0 < gates.min_zncc {
         return None;
     }
     let second = scores
@@ -715,7 +742,7 @@ fn unique_patch_match(
         .filter(|(i, _)| (i + lo).abs_diff(best.1) > 2)
         .map(|(_, s)| *s)
         .fold(-1.0, f64::max);
-    if best.0 - second < 0.08 {
+    if best.0 - second < gates.min_separation {
         return None;
     }
     let k = best.1 - lo;
@@ -728,7 +755,7 @@ fn unique_patch_match(
     }
     Some((best.1, delta))
 }
-fn patch_zncc(a: &[u8], b: &[u8], w: usize, y: usize, x: usize, xx: usize) -> f64 {
+fn patch_zncc(a: &[u8], b: &[u8], w: usize, y: usize, x: usize, xx: usize, gates: SpeckleMatchGates) -> f64 {
     let (mut sa, mut sb, mut aa, mut bb, mut ab) = (0., 0., 0., 0., 0.);
     for yy in y - 2..=y + 2 {
         for dx in 0..5 {
@@ -743,7 +770,7 @@ fn patch_zncc(a: &[u8], b: &[u8], w: usize, y: usize, x: usize, xx: usize) -> f6
     }
     let va = aa - sa * sa / 25.;
     let vb = bb - sb * sb / 25.;
-    if va < 200. || vb < 200. {
+    if va < gates.min_variance || vb < gates.min_variance {
         return -1.;
     }
     (ab - sa * sb / 25.) / (va * vb).sqrt()
@@ -1209,7 +1236,8 @@ mod stereo_regressions {
             }
         }
         let c = calibration();
-        let pts = stereo_speckle_to_points(&a, &b, 128, 64, &c, 8, 150., 650.);
+        let pts =
+            stereo_speckle_to_points(&a, &b, 128, 64, &c, 8, 150., 650., SpeckleMatchGates::default());
         assert!(pts.len() > 50, "{}", pts.len());
         for p in pts {
             assert!((p[2] - 200.).abs() < 2., "{:?}", p);
@@ -1218,7 +1246,10 @@ mod stereo_regressions {
             .map(|i| if i % 4 < 2 { 220 } else { 20 })
             .collect();
         assert!(
-            stereo_speckle_to_points(&repeated, &repeated, 128, 64, &c, 8, 100., 1000.).is_empty()
+            stereo_speckle_to_points(
+                &repeated, &repeated, 128, 64, &c, 8, 100., 1000., SpeckleMatchGates::default()
+            )
+            .is_empty()
         );
     }
     #[test]
