@@ -6,6 +6,7 @@
 pub mod auto_exposure;
 mod fusion_worker;
 pub mod live;
+mod mesh_job;
 pub mod mock;
 pub mod ops;
 mod performance;
