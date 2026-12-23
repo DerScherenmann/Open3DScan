@@ -27,6 +27,8 @@ pub struct ViewportWidget {
     pub show_markers: bool,
     pub show_laser_lines: bool,
     pub follow_scan: bool,
+    pub scanner_cam_roll_quarters: u8,
+    pub selection_additive: bool,
     brush_radius_px: f32,
     auto_fitted_node: Option<SceneNodeId>,
     drag_start: Option<Pos2>,
@@ -44,6 +46,8 @@ impl ViewportWidget {
             show_markers: true,
             show_laser_lines: true,
             follow_scan: true,
+            scanner_cam_roll_quarters: 0,
+            selection_additive: true,
             brush_radius_px: 26.0,
             auto_fitted_node: None,
             drag_start: None,
@@ -66,6 +70,10 @@ impl ViewportWidget {
             self.follow_scan = false;
         }
         self.main_pane.camera.reset();
+    }
+
+    pub fn zoom_camera(&mut self, scroll_delta: f32) {
+        self.main_pane.camera.zoom(scroll_delta);
     }
 
     #[allow(clippy::too_many_arguments)]

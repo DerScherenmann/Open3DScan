@@ -121,67 +121,103 @@ pub fn section_title_with_icon(ui: &mut Ui, icon: Icon, title: &str) {
     });
 }
 
-/// High-contrast electric-cyan primary CTA button.
+/// High-contrast electric-cyan primary CTA button with hover & press visual feedback.
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = if enabled {
-        ACCENT_SOLID
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            if enabled {
+                w.inactive.weak_bg_fill = ACCENT_SOLID;
+                w.inactive.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+                w.hovered.weak_bg_fill = Color32::from_rgb(20, 152, 212);
+                w.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(125, 211, 252));
+                w.active.weak_bg_fill = Color32::from_rgb(10, 108, 158);
+                w.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
+            } else {
+                w.inactive.weak_bg_fill = Color32::from_rgb(27, 33, 44);
+                w.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            }
+            let text_col = if enabled {
+                Color32::WHITE
+            } else {
+                TEXT_DISABLED
+            };
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).strong().size(12.2).color(text_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(ui.available_width(), 29.0)),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        Color32::from_rgb(27, 33, 44)
-    };
-    let text_col = if enabled {
-        Color32::WHITE
-    } else {
-        TEXT_DISABLED
-    };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).strong().size(12.2).color(text_col))
-            .fill(fill)
-            .stroke(Stroke::new(
-                1.0,
-                if enabled { ACCENT_CYAN } else { BORDER_SUBTLE },
-            ))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(ui.available_width(), 29.0)),
-    )
+        resp
+    }
 }
 
-/// Full-width secondary action button with crisp border.
+/// Full-width secondary action button with crisp hover & press visual feedback.
 pub fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let text_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).size(12.0).color(text_col))
-            .fill(SURFACE_BG)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(ui.available_width(), 27.0)),
-    )
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = SURFACE_BG;
+            w.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            w.hovered.weak_bg_fill = Color32::from_rgb(38, 46, 61);
+            w.hovered.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+            w.active.weak_bg_fill = Color32::from_rgb(22, 30, 42);
+            w.active.bg_stroke = Stroke::new(1.2, ACCENT_CYAN);
+            let text_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).size(12.0).color(text_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(ui.available_width(), 27.0)),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-/// Destructive / Stop action button with muted crimson tint.
+/// Destructive / Stop action button with muted crimson tint and hover/press feedback.
 pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = if enabled {
-        Color32::from_rgba_unmultiplied(239, 68, 68, 38)
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            if enabled {
+                w.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(239, 68, 68, 38);
+                w.inactive.bg_stroke = Stroke::new(1.0, STATUS_RED);
+                w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(239, 68, 68, 72);
+                w.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(252, 165, 165));
+                w.active.weak_bg_fill = Color32::from_rgba_unmultiplied(185, 28, 28, 120);
+                w.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
+            } else {
+                w.inactive.weak_bg_fill = SURFACE_BG;
+                w.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            }
+            let text_col = if enabled {
+                Color32::from_rgb(252, 165, 165)
+            } else {
+                TEXT_DISABLED
+            };
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).strong().size(12.0).color(text_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(0.0, 28.0)),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        SURFACE_BG
-    };
-    let text_col = if enabled {
-        Color32::from_rgb(252, 165, 165)
-    } else {
-        TEXT_DISABLED
-    };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).strong().size(12.0).color(text_col))
-            .fill(fill)
-            .stroke(Stroke::new(
-                1.0,
-                if enabled { STATUS_RED } else { BORDER_SUBTLE },
-            ))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(0.0, 28.0)),
-    )
+        resp
+    }
 }
 
 /// Compact square vector icon button with subtle hover fill.
@@ -415,4 +451,91 @@ pub fn labeled_slider<Num: egui::emath::Numeric>(
     ui.spacing_mut().slider_width = w;
     ui.add(egui::Slider::new(value, range).show_value(false))
         .changed()
+}
+
+pub fn labeled_slider_log<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    format_val: impl FnOnce(Num) -> String,
+) -> bool {
+    let value_text = format_val(*value);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.8).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value_text)
+                    .monospace()
+                    .size(11.5)
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+        });
+    });
+    let w = ui.available_width();
+    ui.spacing_mut().slider_width = w;
+    ui.add(
+        egui::Slider::new(value, range)
+            .logarithmic(true)
+            .show_value(false),
+    )
+    .changed()
+}
+
+/// Discrete stepped slider with visible stop notches (e.g. 1/3-EV camera shutter / ISO stops).
+pub fn labeled_stepped_slider(
+    ui: &mut Ui,
+    label: &str,
+    index: &mut usize,
+    max_index: usize,
+    value_text: String,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.8).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value_text)
+                    .monospace()
+                    .size(11.5)
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+        });
+    });
+    let w = ui.available_width();
+    ui.spacing_mut().slider_width = w;
+    let resp = ui.add(
+        egui::Slider::new(index, 0..=max_index)
+            .step_by(1.0)
+            .show_value(false),
+    );
+    // Draw subtle tick notches for each discrete stop directly beneath the slider track.
+    if max_index > 0 {
+        let rect = resp.rect;
+        let pad = 8.0_f32.min(rect.width() * 0.1);
+        let x0 = rect.left() + pad;
+        let span = (rect.width() - 2.0 * pad).max(1.0);
+        let y_top = rect.bottom() - 2.0;
+        let painter = ui.painter();
+        for i in 0..=max_index {
+            let t = i as f32 / max_index as f32;
+            let x = x0 + t * span;
+            let is_major = i % 3 == 0;
+            let h = if is_major { 4.5 } else { 2.5 };
+            let col = if i == *index {
+                ACCENT_CYAN
+            } else if is_major {
+                TEXT_SECONDARY
+            } else {
+                BORDER_CRISP
+            };
+            painter.line_segment(
+                [egui::pos2(x, y_top), egui::pos2(x, y_top + h)],
+                Stroke::new(if is_major { 1.2 } else { 1.0 }, col),
+            );
+        }
+        ui.add_space(4.0);
+    }
+    resp.changed()
 }

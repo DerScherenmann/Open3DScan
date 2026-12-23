@@ -767,13 +767,22 @@ pub fn auto_align_by_markers_constrained(
 
     // Bound per-triangle and total hypothesis scoring on highly symmetric grids while
     // ensuring every well-conditioned source triangle gets tested without stalling 50 fps.
-    const MAX_HYPOTHESES: usize = 1500;
-    const MAX_HYPOTHESES_PER_TRI: usize = 48;
+    // Lower per-triangle cap spreads the budget across many source triangles so 1–2 noisy or
+    // partially-occluded outer-rim markers cannot starve clean interior triangles.
+    const MAX_HYPOTHESES: usize = 4000;
+    const MAX_HYPOTHESES_PER_TRI: usize = 16;
     let mut scored_hypotheses = 0usize;
+    let mut tested_candidates = 0usize;
     let mut truncated = false;
     let search_start = std::time::Instant::now();
 
     'outer: for st in &src_tris {
+        if cfg!(not(debug_assertions))
+            && search_start.elapsed() >= std::time::Duration::from_millis(15)
+        {
+            truncated = true;
+            break 'outer;
+        }
         let [a, b, c] = st.idx;
         let [dab, dbc, dca] = st.edges;
         let src_tri = [src_markers[a], src_markers[b], src_markers[c]];
@@ -811,6 +820,14 @@ pub fn auto_align_by_markers_constrained(
                 {
                     continue;
                 }
+                tested_candidates += 1;
+                if cfg!(not(debug_assertions))
+                    && tested_candidates.is_multiple_of(32)
+                    && search_start.elapsed() >= std::time::Duration::from_millis(15)
+                {
+                    truncated = true;
+                    break 'outer;
+                }
                 let d0 = dst_markers[di0];
                 let d1 = dst_markers[di1];
                 let d2 = dst_markers[di2];
@@ -834,7 +851,7 @@ pub fn auto_align_by_markers_constrained(
                 if scored_hypotheses > MAX_HYPOTHESES
                     || (cfg!(not(debug_assertions))
                         && scored_hypotheses.is_multiple_of(64)
-                        && search_start.elapsed() >= std::time::Duration::from_millis(8))
+                        && search_start.elapsed() >= std::time::Duration::from_millis(15))
                 {
                     truncated = true;
                     break 'outer;
@@ -942,6 +959,15 @@ pub fn auto_align_by_markers_constrained(
                         best_pairs = pairs;
                         best_pose = Some(cand);
                         best_rms = rms;
+                        // Early exit once we have an unambiguous 6+ marker lock with tight RMS
+                        // and clear margin over any runner-up hypothesis.
+                        if best_pairs.len() >= 6
+                            && best_rms <= 0.60
+                            && best_pairs.len() >= second_inliers + 2
+                            && (!reject_ambiguous || best_pairs.len() >= src_markers.len().min(8))
+                        {
+                            break 'outer;
+                        }
                     } else if let Some(cur_best) = best_pose
                         && poses_distinct(&cand, &cur_best)
                         && (pairs.len() > second_inliers

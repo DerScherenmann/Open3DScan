@@ -152,6 +152,152 @@ pub enum ExposureHint {
     TooBright,
 }
 
+/// Configurable action bound to a physical CR-Scan Raptor button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScannerButtonAction {
+    None,
+    StartPauseScan,
+    StopScan,
+    ExposureUp,
+    ExposureDown,
+    GainUp,
+    GainDown,
+    MarkerSensitivityUp,
+    MarkerSensitivityDown,
+    LaserSensitivityUp,
+    LaserSensitivityDown,
+    ToggleAutoExposure,
+    AutoExposeOnce,
+    ZoomIn,
+    ZoomOut,
+}
+
+impl ScannerButtonAction {
+    pub const ALL: [Self; 15] = [
+        Self::None,
+        Self::StartPauseScan,
+        Self::StopScan,
+        Self::ExposureUp,
+        Self::ExposureDown,
+        Self::GainUp,
+        Self::GainDown,
+        Self::MarkerSensitivityUp,
+        Self::MarkerSensitivityDown,
+        Self::LaserSensitivityUp,
+        Self::LaserSensitivityDown,
+        Self::ToggleAutoExposure,
+        Self::AutoExposeOnce,
+        Self::ZoomIn,
+        Self::ZoomOut,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Disabled",
+            Self::StartPauseScan => "Start / Pause Scan",
+            Self::StopScan => "Stop / Finish Scan",
+            Self::ExposureUp => "Exposure +",
+            Self::ExposureDown => "Exposure −",
+            Self::GainUp => "Gain +500",
+            Self::GainDown => "Gain −500",
+            Self::MarkerSensitivityUp => "Marker Threshold +10",
+            Self::MarkerSensitivityDown => "Marker Threshold −10",
+            Self::LaserSensitivityUp => "Laser Threshold +5",
+            Self::LaserSensitivityDown => "Laser Threshold −5",
+            Self::ToggleAutoExposure => "Toggle Auto-Exposure",
+            Self::AutoExposeOnce => "One-Shot Auto-Exposure (1×)",
+            Self::ZoomIn => "Viewport Zoom In",
+            Self::ZoomOut => "Viewport Zoom Out",
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::StartPauseScan => "start_pause",
+            Self::StopScan => "stop_scan",
+            Self::ExposureUp => "exposure_up",
+            Self::ExposureDown => "exposure_down",
+            Self::GainUp => "gain_up",
+            Self::GainDown => "gain_down",
+            Self::MarkerSensitivityUp => "marker_up",
+            Self::MarkerSensitivityDown => "marker_down",
+            Self::LaserSensitivityUp => "laser_up",
+            Self::LaserSensitivityDown => "laser_down",
+            Self::ToggleAutoExposure => "toggle_ae",
+            Self::AutoExposeOnce => "ae_once",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_key() == s)
+    }
+}
+
+/// User-configurable mapping for the CR-Scan Raptor's 5 physical buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonMappingConfig {
+    pub center_short: ScannerButtonAction,
+    /// Triggered by the scanner's hardware long-press HID event (`action == 2`, ~1.5–2 s).
+    pub center_long: ScannerButtonAction,
+    pub brightness_up: ScannerButtonAction,
+    pub brightness_down: ScannerButtonAction,
+    pub zoom_in: ScannerButtonAction,
+    pub zoom_out: ScannerButtonAction,
+    /// Step size in microseconds for `ExposureUp` / `ExposureDown` (`50..=1000`).
+    pub exposure_step_us: u32,
+    /// Optional software double-press on the center button to stop the scan.
+    pub center_double_press_stop: bool,
+    /// Maximum gap between two short presses (ms, `250..=1000`) to count as double-press.
+    pub double_press_ms: u32,
+}
+
+impl Default for ButtonMappingConfig {
+    fn default() -> Self {
+        Self {
+            center_short: ScannerButtonAction::StartPauseScan,
+            center_long: ScannerButtonAction::StopScan,
+            brightness_up: ScannerButtonAction::ExposureUp,
+            brightness_down: ScannerButtonAction::ExposureDown,
+            zoom_in: ScannerButtonAction::ZoomIn,
+            zoom_out: ScannerButtonAction::ZoomOut,
+            exposure_step_us: 200,
+            center_double_press_stop: false,
+            double_press_ms: 450,
+        }
+    }
+}
+
+/// Live marker, laser-stripe, and voxel sensitivity tuning (adjustable during armed preview).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectionTuning {
+    /// Minimum IR brightness (DN, `16..=220`) for retro-reflective marker detection.
+    /// Raise to suppress false markers on shiny/bright part surfaces.
+    pub marker_threshold_min: u8,
+    /// Local contrast offset (DN, `4..=80`) above background for retro-marker detection.
+    pub marker_threshold_offset: u8,
+    /// Minimum IR brightness (DN, `8..=120`) for blue-laser stripe extraction.
+    pub laser_threshold_min: u32,
+    /// Local contrast offset (DN, `4..=40`) above row median for laser stripes.
+    pub laser_threshold_offset: u32,
+    /// Live TSDF fusion voxel size in mm (`0.2..=2.0`).
+    pub live_voxel_mm: f32,
+}
+
+impl Default for DetectionTuning {
+    fn default() -> Self {
+        Self {
+            marker_threshold_min: 28,
+            marker_threshold_offset: 14,
+            laser_threshold_min: 16,
+            laser_threshold_offset: 8,
+            live_voxel_mm: 0.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
     pub connected: bool,
@@ -173,6 +319,8 @@ pub struct DeviceStatus {
     pub laser_power: u8,
     /// `0..=6`
     pub led_level: u8,
+    /// 12 white illumination/texture LEDs (`0` = off, `1..=4` = brightness)
+    pub white_led_level: u8,
     /// Automatic closed-loop exposure & gain control (enabled by default).
     pub auto_exposure: bool,
     /// Live exposure metering hint (surfaced to the operator when manual exposure is active).
@@ -185,6 +333,10 @@ pub struct DeviceStatus {
     pub fusion_ram_mb: u32,
     /// Periodically evict stale single-hit (`weight < 2`) noise voxels during fusion
     pub prune_noise_voxels: bool,
+    /// Live marker/laser/voxel sensitivity tuning.
+    pub tuning: DetectionTuning,
+    /// Physical scanner button mappings.
+    pub button_config: ButtonMappingConfig,
     pub fps: f32,
     /// Median target distance in mm (optimal Raptor range: 150..400 mm)
     pub working_distance_mm: Option<f32>,
@@ -215,12 +367,15 @@ impl Default for DeviceStatus {
             laser_enabled: false,
             laser_power: 4,
             led_level: 0,
+            white_led_level: 0,
             auto_exposure: true,
             exposure_hint: ExposureHint::Optimal,
             exposure_us: 2403,
             gain: 1000,
             fusion_ram_mb: DEFAULT_FUSION_RAM_MB,
             prune_noise_voxels: true,
+            tuning: DetectionTuning::default(),
+            button_config: ButtonMappingConfig::default(),
             fps: 0.0,
             working_distance_mm: None,
             distance_histogram: [0.0; 16],

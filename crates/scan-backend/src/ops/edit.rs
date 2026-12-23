@@ -19,6 +19,7 @@ pub(super) fn handle_point_edit_cmd(
             target,
             indices,
             additive,
+            deselect,
         } => {
             let Some(buf_arc) = store.clouds.get_mut(&target) else {
                 return Err("Target node is not a point cloud".into());
@@ -28,12 +29,20 @@ pub(super) fn handle_point_edit_cmd(
             if buf.selected.len() != n {
                 buf.selected.resize(n, false);
             }
-            if !additive {
-                buf.selected.fill(false);
-            }
-            for idx in indices {
-                if let Some(slot) = buf.selected.get_mut(idx as usize) {
-                    *slot = true;
+            if deselect {
+                for idx in indices {
+                    if let Some(slot) = buf.selected.get_mut(idx as usize) {
+                        *slot = false;
+                    }
+                }
+            } else {
+                if !additive {
+                    buf.selected.fill(false);
+                }
+                for idx in indices {
+                    if let Some(slot) = buf.selected.get_mut(idx as usize) {
+                        *slot = true;
+                    }
                 }
             }
             buf.revision += 1;
@@ -224,6 +233,70 @@ pub(super) fn handle_point_edit_cmd(
                 );
             }
         }
+        EditCmd::PreviewCleanup {
+            target,
+            std_ratio,
+            min_island_ratio,
+            min_quality,
+        } => {
+            let Some(buf_arc) = store.clouds.get_mut(&target) else {
+                return Err("Target node is not a point cloud".into());
+            };
+            let n = buf_arc.positions.len();
+            let mut to_remove = vec![false; n];
+            if std_ratio.is_some() || min_island_ratio.is_some() {
+                let pts64: Vec<[f64; 3]> = buf_arc
+                    .positions
+                    .iter()
+                    .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                    .collect();
+                if let Some(sr) = std_ratio {
+                    let keep =
+                        editing::remove_statistical_outliers(&pts64, 16, sr.clamp(0.2, 10.0) as f64);
+                    let mut kept = vec![false; n];
+                    for idx in keep {
+                        if let Some(slot) = kept.get_mut(idx) {
+                            *slot = true;
+                        }
+                    }
+                    for (r, &k) in to_remove.iter_mut().zip(&kept) {
+                        if !k {
+                            *r = true;
+                        }
+                    }
+                }
+                if let Some(mr) = min_island_ratio {
+                    let keep =
+                        editing::remove_isolated_components(&pts64, 4.0, mr.clamp(0.01, 0.9) as f64);
+                    let mut kept = vec![false; n];
+                    for idx in keep {
+                        if let Some(slot) = kept.get_mut(idx) {
+                            *slot = true;
+                        }
+                    }
+                    for (r, &k) in to_remove.iter_mut().zip(&kept) {
+                        if !k {
+                            *r = true;
+                        }
+                    }
+                }
+            }
+            if let Some(mq) = min_quality
+                && let Some(qual) = buf_arc.quality.as_ref()
+                && qual.len() == n
+            {
+                let threshold = mq.clamp(0.0, 1.0);
+                for (r, &q) in to_remove.iter_mut().zip(qual) {
+                    if q < threshold {
+                        *r = true;
+                    }
+                }
+            }
+            let buf = Arc::make_mut(buf_arc);
+            buf.selected = to_remove;
+            buf.revision += 1;
+            events.push(BackendEvent::NodeUpdated(target));
+        }
         EditCmd::RemoveOutliers { target, std_ratio } => {
             let Some(buf_arc) = store.clouds.get_mut(&target) else {
                 return Err("Target node is not a point cloud".into());
@@ -234,8 +307,8 @@ pub(super) fn handle_point_edit_cmd(
                 .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                 .collect();
             let before = pts64.len();
-            let radius = (std_ratio.clamp(0.5, 10.0) * 2.5) as f64;
-            let keep = editing::remove_sparse_outliers(&pts64, radius, 4);
+            let keep =
+                editing::remove_statistical_outliers(&pts64, 16, std_ratio.clamp(0.2, 10.0) as f64);
             let buf = Arc::make_mut(buf_arc);
             filter_cloud_by_indices(buf, &keep);
             update_node_cloud_stats(state, target, buf);
@@ -245,7 +318,7 @@ pub(super) fn handle_point_edit_cmd(
                 events,
                 LogLevel::Info,
                 format!(
-                    "Removed {} sparse outliers ({} remaining)",
+                    "Removed {} statistical outliers ({} remaining)",
                     before.saturating_sub(buf.positions.len()),
                     buf.positions.len()
                 ),

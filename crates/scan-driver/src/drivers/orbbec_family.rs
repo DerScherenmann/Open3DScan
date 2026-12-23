@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -286,6 +286,7 @@ enum UsbCtrlCmd {
     ExposureUs(u32),
     Gain(u32),
     LedLevel(u8),
+    WhiteLedLevel(u8),
     Stop,
 }
 
@@ -295,7 +296,7 @@ struct OrbbecSession {
     xu_unit_id: u8,
     work_mode: WorkMode,
     enable_blue_markers: bool,
-    enable_white_leds: bool,
+    white_led_level: Arc<AtomicU8>,
     imu_rx: Receiver<(SessionPacket, Instant)>,
     rx: Receiver<(SessionPacket, Instant)>,
     buttons: Receiver<(ButtonEvent, Instant)>,
@@ -344,7 +345,7 @@ impl OrbbecSession {
         let (imu_tx, imu_rx) = mpsc::sync_channel(2048);
         // Keep the camera packet queue tightly bounded (~240 ms max at 50 fps) so slow
         // reconstruction frames never build a multi-second / gigabyte FIFO backlog.
-        let (tx, rx) = mpsc::sync_channel(24);
+        let (tx, rx) = mpsc::sync_channel(64);
         let (button_tx, buttons) = mpsc::channel();
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<UsbCtrlCmd>(32);
         let ctrl_settle_until_us = Arc::new(AtomicI64::new(0));
@@ -366,7 +367,7 @@ impl OrbbecSession {
             xu_unit_id: spec.xu_unit_id,
             work_mode: mode_spec.work_mode,
             enable_blue_markers,
-            enable_white_leds,
+            white_led_level: Arc::new(AtomicU8::new(u8::from(enable_white_leds))),
             imu_rx,
             rx,
             buttons,
@@ -398,11 +399,13 @@ impl OrbbecSession {
                             let mut latest_exp = None;
                             let mut latest_gain = None;
                             let mut latest_led = None;
+                            let mut latest_white_led = None;
                             let mut stop_now = false;
                             let mut apply = |cmd: UsbCtrlCmd| match cmd {
                                 UsbCtrlCmd::ExposureUs(us) => latest_exp = Some(us),
                                 UsbCtrlCmd::Gain(g) => latest_gain = Some(g),
                                 UsbCtrlCmd::LedLevel(lvl) => latest_led = Some(lvl),
+                                UsbCtrlCmd::WhiteLedLevel(lvl) => latest_white_led = Some(lvl),
                                 UsbCtrlCmd::Stop => stop_now = true,
                             };
                             apply(first);
@@ -467,6 +470,20 @@ impl OrbbecSession {
                                 if let Some(ref xu) = xu_handle {
                                     let c = OrbbecXuClient::with_unit(xu, unit_id);
                                     if c.set_int(PROP_LED_LEVEL, i32::from(lvl.min(6))).is_err() {
+                                        xu_handle = None;
+                                    }
+                                }
+                            }
+                            if let Some(lvl) = latest_white_led {
+                                if xu_handle.is_none() {
+                                    xu_handle = XuHandle::open(&ir1_ctrl).ok();
+                                }
+                                if let Some(ref xu) = xu_handle {
+                                    let c = OrbbecXuClient::with_unit(xu, unit_id);
+                                    let v = i32::from(lvl.min(4));
+                                    if c.set_int(PROP_WHITE_LED_LEVEL, v).is_err()
+                                        || c.set_int(PROP_IR_LED_ENABLE, i32::from(v > 0)).is_err()
+                                    {
                                         xu_handle = None;
                                     }
                                 }
@@ -769,16 +786,15 @@ impl ScannerSession for OrbbecSession {
     fn set_emitter_state(&self, state: EmitterState) -> io::Result<()> {
         let active = state != EmitterState::PausedOff;
         let laser = active && self.work_mode == WorkMode::LaserLines;
+        let white_lvl = if active {
+            i32::from(self.white_led_level.load(Ordering::Relaxed).min(4))
+        } else {
+            0
+        };
         self.with_xu(|client| {
             for (prop, value) in [
-                (
-                    PROP_WHITE_LED_LEVEL,
-                    i32::from(active && self.enable_white_leds),
-                ),
-                (
-                    PROP_IR_LED_ENABLE,
-                    i32::from(active && self.enable_white_leds),
-                ),
+                (PROP_WHITE_LED_LEVEL, white_lvl),
+                (PROP_IR_LED_ENABLE, i32::from(white_lvl > 0)),
                 (
                     PROP_BLUE_LASER_MODE,
                     i32::from(active && self.enable_blue_markers),
@@ -841,6 +857,13 @@ impl ScannerSession for OrbbecSession {
 
     fn set_led_level(&self, level: u8) -> io::Result<()> {
         let _ = self.ctrl_tx.try_send(UsbCtrlCmd::LedLevel(level.min(6)));
+        Ok(())
+    }
+
+    fn set_white_led_level(&self, level: u8) -> io::Result<()> {
+        let clamped = level.min(4);
+        self.white_led_level.store(clamped, Ordering::Relaxed);
+        let _ = self.ctrl_tx.try_send(UsbCtrlCmd::WhiteLedLevel(clamped));
         Ok(())
     }
 

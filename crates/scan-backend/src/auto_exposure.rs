@@ -153,7 +153,7 @@ impl AutoExposureController {
             // Calibrated on real Raptor captures: normal board/object p98 = 165..175,
             // matte black object p98 = 67, overexposed p98 = 255.
             (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, true) => {
-                (165.0f32, 75.0f32, 0.05f32)
+                (165.0f32, 75.0f32, 0.08f32)
             }
             // Armed preview (laser off): keep markers visible without hunting.
             (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, false) => {
@@ -269,6 +269,64 @@ impl AutoExposureController {
             gain: final_gain,
         })
     }
+
+    /// One-shot metering (Pentax Green Button): immediately compute optimal `(exposure_us, gain)`
+    /// from the current live IR frame without waiting for multi-frame streaks or cooldowns.
+    pub fn meter_one_shot(
+        gray8: &[u8],
+        width: u32,
+        height: u32,
+        input: AeInput,
+    ) -> Option<AeUpdate> {
+        if width < 8 || height < 8 || gray8.len() < (width as usize) * (height as usize) {
+            return None;
+        }
+        let (raw_exp_min, raw_exp_max) = input.exposure_range_us;
+        let (gain_min, raw_gain_max) = input.gain_range;
+        if raw_exp_min >= raw_exp_max {
+            return None;
+        }
+        let is_blue = matches!(
+            input.scan_mode,
+            ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
+        );
+        let (ae_laser_min, ae_laser_max) = input.ae_laser_range_us;
+        let exp_min = if is_blue {
+            raw_exp_min.max(ae_laser_min).min(raw_exp_max)
+        } else {
+            raw_exp_min
+        };
+        let exp_max = if is_blue {
+            raw_exp_max.min(ae_laser_max).max(exp_min)
+        } else {
+            raw_exp_max.min(input.ae_nir_max_us).max(exp_min)
+        };
+        let gain_max = raw_gain_max.max(gain_min);
+
+        let meter = meter_ir_frame(gray8, width, height, input.scan_mode, input.scanning);
+        let (target, sat_limit) = match (input.scan_mode, input.scanning) {
+            (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, _) => (165.0f32, 0.08f32),
+            (ScanMode::NirStructuredLight | ScanMode::NirBinned, _) => (145.0f32, 0.025f32),
+        };
+
+        let base_gain = gain_min.max(1) as f32;
+        let cur_exp = input.exposure_us.clamp(raw_exp_min, raw_exp_max) as f32;
+        let cur_gain = input.gain.clamp(gain_min, gain_max) as f32;
+        let cur_total = cur_exp * (cur_gain / base_gain);
+
+        let ratio = if meter.saturated_fraction > sat_limit {
+            let excess = (meter.saturated_fraction - sat_limit).clamp(0.0, 0.5);
+            (0.65 - excess * 0.5).clamp(0.35, 0.70)
+        } else {
+            (target / meter.brightness.max(12.0)).clamp(0.25, 4.0)
+        };
+
+        let max_total = (exp_max as f32) * (gain_max.max(1) as f32 / base_gain);
+        let new_total = (cur_total * ratio).clamp(exp_min as f32, max_total);
+        let (exposure_us, gain) =
+            split_exposure_and_gain(new_total, exp_min, exp_max, gain_min, gain_max);
+        Some(AeUpdate { exposure_us, gain })
+    }
 }
 
 /// Split combined sensitivity (`exposure_us * gain / gain_min`) into exposure first,
@@ -356,9 +414,16 @@ pub fn meter_ir_frame(
 
     match (scan_mode, scanning) {
         (ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines, true) => {
-            // 98th percentile of whole ROI tracks laser-stripe & object highlight brightness
-            // cleanly without blinding AE when laser lines reach 245..255 on dark objects.
-            let brightness = percentile_from_hist(&hist, total_samples, 0.98);
+            // Exclude saturated retro-reflective marker pixels (250..=255) when computing p98
+            // so a marker-dense turntable (2–6% of ROI at 255 DN) never tricks AE into crushing
+            // exposure and starving the blue laser lines on dark surfaces. Genuine widespread
+            // glare (> 8% saturated) is still caught by `saturated_fraction > sat_limit`.
+            let non_sat_total = total_samples.saturating_sub(sat_count);
+            let brightness = if non_sat_total > 0 {
+                percentile_from_hist(&hist[..250], non_sat_total, 0.98)
+            } else {
+                255.0
+            };
             FrameMeter {
                 brightness,
                 saturated_fraction,
@@ -498,6 +563,34 @@ mod tests {
         assert!(
             upd.is_none(),
             "saturated markers must not trigger exposure pullback, got {upd:?}"
+        );
+    }
+
+    #[test]
+    fn laser_mode_ignores_dense_turntable_markers_and_boosts_dim_stripes() {
+        let mut ae = AutoExposureController::new();
+        // Dark matte turntable (5), dim laser stripes at 45 (~6% of ROI), plus dense
+        // retro-reflective markers at 255 occupying ~4% of ROI (> 2%, which used to make
+        // raw p98 == 255 and crush exposure!).
+        let mut frame = make_frame(320, 200, 5, 45, 90..98);
+        for y in 110..118 {
+            for x in 80..220 {
+                frame[(y * 320 + x) as usize] = 255;
+            }
+        }
+        let t0 = Instant::now();
+        let upd = eval_streak(
+            &mut ae,
+            &frame,
+            320,
+            200,
+            base_input(ScanMode::BlueLaser7Line, true, 1800, 1000),
+            t0,
+        )
+        .expect("dim stripes must boost exposure even with 4% saturated markers");
+        assert!(
+            upd.exposure_us > 1800,
+            "expected exposure increase, got {upd:?}"
         );
     }
 

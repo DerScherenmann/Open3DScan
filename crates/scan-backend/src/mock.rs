@@ -260,11 +260,19 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetLedLevel(l) => {
                     self.state.device.led_level = l.min(6);
                 }
+                CaptureCmd::SetWhiteLedLevel(l) => {
+                    self.state.device.white_led_level = l.min(4);
+                }
                 CaptureCmd::SetAutoExposure(en) => {
                     self.state.device.auto_exposure = en;
                     if en {
                         self.ae.reset();
                     }
+                }
+                CaptureCmd::AutoExposeOnce => {
+                    self.state.device.auto_exposure = false;
+                    self.state.device.exposure_us = 2000;
+                    self.state.device.gain = self.state.device.capabilities.gain_range.0;
                 }
                 CaptureCmd::SetExposureUs(us) => {
                     let (lo, hi) = self.state.device.capabilities.exposure_range_us;
@@ -282,6 +290,12 @@ impl ScannerBackend for MockScannerBackend {
                 }
                 CaptureCmd::SetPruneNoiseVoxels(en) => {
                     self.state.device.prune_noise_voxels = en;
+                }
+                CaptureCmd::SetDetectionTuning(tuning) => {
+                    self.state.device.tuning = tuning;
+                }
+                CaptureCmd::SetButtonConfig(cfg) => {
+                    self.state.device.button_config = cfg;
                 }
                 CaptureCmd::StartScan => {
                     self.state.device.session_state = ScanSessionState::Scanning;

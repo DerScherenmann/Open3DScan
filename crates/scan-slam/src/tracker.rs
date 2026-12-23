@@ -1259,9 +1259,10 @@ impl GlobalMarkerMap {
             / pairs.len() as f64)
             .sqrt();
         let rms_limit = match pairs.len() {
-            0..=3 => reloc_tol.min(0.35),
-            4 => reloc_tol.min(0.45),
-            _ => reloc_tol.min(0.65),
+            0..=3 => reloc_tol.min(0.40),
+            4 => reloc_tol.min(0.60),
+            5..=6 => reloc_tol.min(0.85),
+            _ => reloc_tol.min(1.05),
         };
         if rms_mm > rms_limit {
             return None;
@@ -1355,7 +1356,7 @@ impl GlobalMarkerMap {
                 tracked_locally = pose.is_some();
             }
         }
-        let reloc_inlier_tol = inlier_tol_mm.min(1.0);
+        let reloc_inlier_tol = inlier_tol_mm.min(1.6);
         if pose.is_none() && allow_global {
             // Use immutable viewing directions (not display surface normals) for
             // front-hemisphere filtering, full diameter typing, gravity prior, and ambiguity rejection.
@@ -1377,7 +1378,7 @@ impl GlobalMarkerMap {
                 dst_diameters,
                 Some(&view_dirs),
                 gravity_prior,
-                edge_tol_mm.min(0.85),
+                edge_tol_mm.min(1.4),
                 reloc_inlier_tol,
                 true,
             )
@@ -1392,7 +1393,9 @@ impl GlobalMarkerMap {
         let mut pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, verify_tol);
         // Local continuous tracking allows panning into new markers as long as `required` known
         // markers stay locked; global relocalization requires >= 4 matched markers when >= 4 are
-        // visible (and 60% majority consensus) to reject accidental single-triangle collisions.
+        // visible (and 67% majority consensus up to 6 markers). Once >= 6 distinct 3D markers agree
+        // within sub-mm RMS, a random rigid collision is geometrically impossible even when many
+        // newly visible unmapped markers are also in the frame (e.g. after Pause -> Resume).
         let consensus = if tracked_locally {
             required
         } else {
@@ -1401,11 +1404,12 @@ impl GlobalMarkerMap {
             } else {
                 required
             };
-            if obs_cam.len() >= 5 {
-                min_global.max((obs_cam.len() * 2).div_ceil(3))
+            let frac_need = if obs_cam.len() >= 5 {
+                (obs_cam.len() * 2).div_ceil(3)
             } else {
-                min_global.max((obs_cam.len() * 3).div_ceil(5))
-            }
+                (obs_cam.len() * 3).div_ceil(5)
+            };
+            min_global.max(frac_need.min(6))
         };
         if pairs.len() < consensus {
             return None;
@@ -1461,9 +1465,10 @@ impl GlobalMarkerMap {
             .sqrt();
         // Reject loose global relocalization fits that can teleport/rotate the camera on symmetric patterns.
         let global_rms_limit = match pairs.len() {
-            0..=3 => reloc_inlier_tol.min(0.35),
-            4 => reloc_inlier_tol.min(0.45),
-            _ => reloc_inlier_tol.min(0.65),
+            0..=3 => reloc_inlier_tol.min(0.40),
+            4 => reloc_inlier_tol.min(0.60),
+            5..=6 => reloc_inlier_tol.min(0.85),
+            _ => reloc_inlier_tol.min(1.05),
         };
         if !tracked_locally && rms_mm > global_rms_limit {
             return None;
@@ -1590,7 +1595,7 @@ impl GlobalMarkerMap {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !used[*i])
-                    .filter(|(_, pm)| norm(sub(p, pm.mean_pos())) <= 1.0)
+                    .filter(|(_, pm)| norm(sub(p, pm.mean_pos())) <= 2.5)
                     .min_by(|(_, a), (_, b)| {
                         norm(sub(p, a.mean_pos())).total_cmp(&norm(sub(p, b.mean_pos())))
                     });
@@ -1818,7 +1823,7 @@ impl GlobalMarkerMap {
                     misses: 0,
                 }
             };
-            if next.count >= 6 && self.len() < 256 {
+            if next.count >= 3 && self.len() < 256 {
                 let mean = next.mean_pos();
                 let v = sub(pose.t, mean);
                 let view_dir = if norm(v) > 1e-6 {

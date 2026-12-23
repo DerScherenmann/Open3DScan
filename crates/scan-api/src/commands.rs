@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use super::types::{
-    AlignMethod, CoordAlignAction, DecimateParams, ExportFormat, HoleFillParams, MeshParams,
-    PrimitiveKind, ScanMode, ScannerId, SceneNodeId, SelectionTool, ShadingMode, TrackingMode,
+    AlignMethod, ButtonMappingConfig, CoordAlignAction, DecimateParams, DetectionTuning,
+    ExportFormat, HoleFillParams, MeshParams, PrimitiveKind, ScanMode, ScannerId, SceneNodeId,
+    SelectionTool, ShadingMode, TrackingMode,
 };
 
 /// Top-level command envelope routed by domain.
@@ -29,11 +30,18 @@ pub enum CaptureCmd {
     SetLaserEnabled(bool),
     SetLaserPower(u8),
     SetLedLevel(u8),
+    /// 12 white texture/illumination LEDs (`0` = off, `1..=4` = brightness).
+    SetWhiteLedLevel(u8),
     SetAutoExposure(bool),
+    /// One-shot auto-exposure (Pentax Green Button): meter the live IR frame once,
+    /// apply optimal exposure/gain, and lock into manual mode.
+    AutoExposeOnce,
     SetExposureUs(u32),
     SetGain(u32),
     SetFusionRamMb(u32),
     SetPruneNoiseVoxels(bool),
+    SetDetectionTuning(DetectionTuning),
+    SetButtonConfig(ButtonMappingConfig),
     StartScan,
     PauseScan,
     StopScan,
@@ -63,6 +71,7 @@ pub enum EditCmd {
         target: SceneNodeId,
         indices: Vec<u32>,
         additive: bool,
+        deselect: bool,
     },
     InvertSelection {
         target: SceneNodeId,
@@ -98,6 +107,12 @@ pub enum EditCmd {
         target: SceneNodeId,
         /// Minimum scan quality in `0.0..=1.0` required to keep a point.
         min_quality: f32,
+    },
+    PreviewCleanup {
+        target: SceneNodeId,
+        std_ratio: Option<f32>,
+        min_island_ratio: Option<f32>,
+        min_quality: Option<f32>,
     },
     AlignToCoordSystem {
         target: SceneNodeId,
@@ -187,6 +202,7 @@ pub enum BackendEvent {
     ToastWarning(String),
     ToastError(String),
     NodeCreated(SceneNodeId),
+    ViewportZoom(f32),
     NodeUpdated(SceneNodeId),
     CameraFrameUpdated,
 }

@@ -61,7 +61,18 @@ impl ViewportWidget {
             && selection_active
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.handle_selection_drag(snap, backend, active_cloud_id, rect, aspect, pos, commands);
+            let drag_started = response.drag_started_by(egui::PointerButton::Primary);
+            self.handle_selection_drag(
+                snap,
+                backend,
+                active_cloud_id,
+                rect,
+                aspect,
+                pos,
+                drag_started,
+                shift_held,
+                commands,
+            );
         }
 
         if response.drag_stopped_by(egui::PointerButton::Primary) && selection_active {
@@ -89,9 +100,15 @@ impl ViewportWidget {
             && let Some(sp) = snap.scanner_pose
             && sp.attach_viewport
         {
+            let rolled_up = roll_up_vector(
+                sp.eye_mm,
+                sp.target_mm,
+                sp.up_mm,
+                self.scanner_cam_roll_quarters,
+            );
             self.main_pane
                 .camera
-                .set_look_at(sp.eye_mm, sp.target_mm, sp.up_mm, 0.25);
+                .set_look_at(sp.eye_mm, sp.target_mm, rolled_up, 0.25);
         } else if self.follow_scan
             && snap.scanner_pose.is_none()
             && !user_dragging
@@ -204,6 +221,7 @@ impl ViewportWidget {
                 self.drag_end,
                 &self.lasso_points,
                 response.hover_pos(),
+                shift_held,
             );
         }
 
@@ -240,6 +258,8 @@ impl ViewportWidget {
         rect: Rect,
         aspect: f32,
         pos: egui::Pos2,
+        drag_started: bool,
+        deselect: bool,
         commands: &mut Vec<UiCommand>,
     ) {
         match snap.selection_tool {
@@ -263,6 +283,7 @@ impl ViewportWidget {
                     && let Some(node) = snap.scene.iter().find(|n| n.id == target)
                     && let Some(buf) = backend.point_cloud_buffer(target)
                 {
+                    let clear_first = drag_started && !deselect && !self.selection_additive;
                     let hits = hit_test_points(
                         &self.main_pane.camera,
                         rect,
@@ -271,11 +292,12 @@ impl ViewportWidget {
                         &buf.positions,
                         |p| p.distance(pos) <= radius_px,
                     );
-                    if !hits.is_empty() {
+                    if !hits.is_empty() || clear_first {
                         commands.push(UiCommand::Edit(EditCmd::SelectPoints {
                             target,
                             indices: hits,
-                            additive: true,
+                            additive: !clear_first,
+                            deselect,
                         }));
                     }
                 }
@@ -292,7 +314,7 @@ impl ViewportWidget {
         active_cloud_id: Option<SceneNodeId>,
         rect: Rect,
         aspect: f32,
-        shift_held: bool,
+        deselect: bool,
         commands: &mut Vec<UiCommand>,
     ) {
         let Some(target) = active_cloud_id else {
@@ -304,6 +326,7 @@ impl ViewportWidget {
         let Some(buf) = backend.point_cloud_buffer(target) else {
             return;
         };
+        let additive = self.selection_additive;
         match snap.selection_tool {
             SelectionTool::Box => {
                 if let (Some(a), Some(b)) = (self.drag_start, self.drag_end) {
@@ -319,7 +342,8 @@ impl ViewportWidget {
                     commands.push(UiCommand::Edit(EditCmd::SelectPoints {
                         target,
                         indices: hits,
-                        additive: shift_held,
+                        additive,
+                        deselect,
                     }));
                 }
             }
@@ -337,7 +361,8 @@ impl ViewportWidget {
                     commands.push(UiCommand::Edit(EditCmd::SelectPoints {
                         target,
                         indices: hits,
-                        additive: shift_held,
+                        additive,
+                        deselect,
                     }));
                 }
             }
@@ -470,6 +495,38 @@ impl ViewportWidget {
         };
         if !banner_msg.is_empty() {
             paint_info_banner(painter, rect, &banner_msg, ACCENT_CYAN);
+        }
+    }
+}
+
+/// Roll a camera's `up` vector in 90° clockwise steps around the `(target - eye)` viewing axis.
+fn roll_up_vector(eye: [f32; 3], target: [f32; 3], up: [f32; 3], quarters: u8) -> [f32; 3] {
+    match quarters % 4 {
+        0 => up,
+        2 => [-up[0], -up[1], -up[2]],
+        q => {
+            let fx = target[0] - eye[0];
+            let fy = target[1] - eye[1];
+            let fz = target[2] - eye[2];
+            let fl = (fx * fx + fy * fy + fz * fz).sqrt();
+            if fl < 1e-6 {
+                return up;
+            }
+            let (fx, fy, fz) = (fx / fl, fy / fl, fz / fl);
+            // right = forward × up
+            let rx = fy * up[2] - fz * up[1];
+            let ry = fz * up[0] - fx * up[2];
+            let rz = fx * up[1] - fy * up[0];
+            let rl = (rx * rx + ry * ry + rz * rz).sqrt();
+            if rl < 1e-6 {
+                return up;
+            }
+            let (rx, ry, rz) = (rx / rl, ry / rl, rz / rl);
+            if q == 1 {
+                [-rx, -ry, -rz]
+            } else {
+                [rx, ry, rz]
+            }
         }
     }
 }

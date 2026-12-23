@@ -43,7 +43,7 @@ impl ViewportWidget {
                                     cur == SelectionTool::Box,
                                     STATUS_RED,
                                 )
-                                .on_hover_text("Box selection (hold Shift to add)")
+                                .on_hover_text("Box selection (hold Shift to deselect)")
                                 .clicked()
                                 {
                                     let next = if cur == SelectionTool::Box {
@@ -61,7 +61,7 @@ impl ViewportWidget {
                                     cur == SelectionTool::Lasso,
                                     STATUS_RED,
                                 )
-                                .on_hover_text("Freehand lasso selection (hold Shift to add)")
+                                .on_hover_text("Freehand lasso selection (hold Shift to deselect)")
                                 .clicked()
                                 {
                                     let next = if cur == SelectionTool::Lasso {
@@ -108,6 +108,28 @@ impl ViewportWidget {
                                             radius_px: self.brush_radius_px,
                                         },
                                     )));
+                                }
+
+                                ui.separator();
+                                let mode_lbl = if self.selection_additive {
+                                    "+ Add"
+                                } else {
+                                    "New"
+                                };
+                                let mode_tip = if self.selection_additive {
+                                    "Additive selection: each stroke adds to existing selection (hold Shift to deselect)"
+                                } else {
+                                    "Replace selection: each stroke starts a new selection (hold Shift to deselect)"
+                                };
+                                if ui
+                                    .selectable_label(
+                                        self.selection_additive,
+                                        RichText::new(mode_lbl).size(11.5),
+                                    )
+                                    .on_hover_text(mode_tip)
+                                    .clicked()
+                                {
+                                    self.selection_additive = !self.selection_additive;
                                 }
 
                                 ui.separator();
@@ -280,6 +302,24 @@ impl ViewportWidget {
                             .clicked()
                             {
                                 self.follow_scan = !self.follow_scan;
+                            }
+                            if self.follow_scan {
+                                let roll_lbl = if self.scanner_cam_roll_quarters == 0 {
+                                    "↻".to_string()
+                                } else {
+                                    format!("↻{}°", u16::from(self.scanner_cam_roll_quarters) * 90)
+                                };
+                                if ui
+                                    .selectable_label(
+                                        self.scanner_cam_roll_quarters != 0,
+                                        RichText::new(roll_lbl).size(11.0),
+                                    )
+                                    .on_hover_text("Roll Scanner Cam view 90° clockwise (0°/90°/180°/270°)")
+                                    .clicked()
+                                {
+                                    self.scanner_cam_roll_quarters =
+                                        (self.scanner_cam_roll_quarters + 1) % 4;
+                                }
                             }
                             ui.separator();
                             if icon_toggle_button(ui, Icon::Focus, "Fit", false, ACCENT_CYAN)

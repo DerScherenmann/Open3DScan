@@ -13,11 +13,9 @@ use scan_cal::board::{
     CalibrationBoard, DetectedBlob, RetroDetectorTuning, detect_bright_blobs, detect_retro_markers,
     triangulate_stereo_markers,
 };
-use scan_cal::orbbec_flash;
 use scan_cal::texture::sample_rgb_for_ir1_points;
 use scan_cal::triangulate::{
-    extract_vertical_stripes_adaptive, stereo_speckle_to_points, triangulate_laser_frame,
-    triangulate_stereo_laser,
+    extract_vertical_stripes_adaptive, stereo_speckle_to_points, triangulate_stereo_laser,
 };
 use scan_driver::hid::RaptorButton;
 use scan_driver::orbbec_xu::{
@@ -1066,14 +1064,6 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let flash_raw = std::fs::read("captures/calib/flash_0x200000.bin")
-        .map_err(|e| format!("Run `raptor-cli dump-cal` first: {e}"))?;
-    let profiles = orbbec_flash::parse_laser_flash_blob(&flash_raw)?;
-    let cal = profiles
-        .iter()
-        .find(|p| p.ir1_intrinsics.width == 1920 && p.ir1_intrinsics.height == 1200)
-        .unwrap_or(&profiles[0]);
-
     let registry = ScannerRegistry::with_builtin_drivers();
     let dev = registry
         .discover_all()
@@ -1085,51 +1075,211 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
         .driver_for(&dev.info.driver_id)
         .ok_or_else(|| format!("Driver '{}' not registered", dev.info.driver_id))?;
 
+    let (cal, _) = driver.load_calibration(&dev, ScanMode::BlueLaser7Line)?;
+    let qr_pts_3d: Vec<[f64; 3]> = qr_board
+        .as_ref()
+        .map(|b| b.points_mm.iter().map(|&[x, y]| [x, y, 0.0]).collect())
+        .unwrap_or_default();
+
+    let mut exposure_us: u32 = 2400;
+    let mut white_led_lvl: u8 = 2;
     let cfg = SessionConfig {
         scan_mode: ScanMode::BlueLaser7Line,
         tracking_mode: TrackingMode::Marker,
+        exposure_us,
+        gain: 1000,
+        enable_rgb: false,
         start_armed: false,
         ..Default::default()
     };
     let mut session = driver.start_session(&dev, cfg).map_err(|e| e.to_string())?;
+    let _ = session.set_white_led_level(white_led_lvl);
     let term = RawTermGuard::enter();
 
-    let mut dots_seen = 0usize;
-    let mut flatness_rms: Option<f64> = None;
+    let mut sync = scan_driver::sync::StereoSynchronizer::with_tolerance_us(15_000);
+    let mut frames_seen = 0u64;
+    let mut ir1_mean = 0u32;
+    let mut dots_2d_ir1 = 0usize;
+    let mut dots_3d_count = 0usize;
+    let mut qr_matched = 0usize;
+    let mut qr_rms_mm: Option<f64> = None;
+    let mut board_flatness_rms: Option<f64> = None;
+    let mut laser_pts_count = 0usize;
+    let mut laser_flatness_rms: Option<f64> = None;
+    let mut laser_board_offset_mm: Option<f64> = None;
     let mut last_dist = DistanceTelemetry::default();
     let mut last_draw = Instant::now();
+    let mut last_qr_align = Instant::now() - Duration::from_secs(1);
+
+    let map_u = |u: f64, width: u32| -> f64 {
+        if cal.frame_mapping.flip_x {
+            (width.saturating_sub(1) as f64) - u
+        } else {
+            u
+        }
+    };
 
     loop {
-        if let Some(b'q' | b'Q' | 27 | b'\n' | b'\r') = term.poll_key() {
-            break;
+        if let Some(key) = term.poll_key() {
+            match key {
+                b'q' | b'Q' | 27 | b'\n' | b'\r' => break,
+                b'+' | b'=' => {
+                    exposure_us = (exposure_us + 300).min(12000);
+                    let _ = session.set_exposure_us(exposure_us);
+                }
+                b'-' | b'_' => {
+                    exposure_us = exposure_us.saturating_sub(300).max(300);
+                    let _ = session.set_exposure_us(exposure_us);
+                }
+                b'l' | b'L' => {
+                    white_led_lvl = (white_led_lvl + 1) % 5;
+                    let _ = session.set_white_led_level(white_led_lvl);
+                }
+                _ => {}
+            }
         }
         let mut cal_handled = 0usize;
-        while cal_handled < 8
+        while cal_handled < 12
             && let Some(pkt) = session.try_recv()
         {
             cal_handled += 1;
-            if let SessionPacket::Ir1 {
-                width,
-                height,
-                gray8,
-                is_laser_frame,
-                ..
-            } = pkt
+            if matches!(pkt, SessionPacket::Ir1 { .. } | SessionPacket::Ir2 { .. })
+                && let Some(pair) = sync.push(pkt)
             {
-                if is_laser_frame {
-                    let rows = extract_vertical_stripes_adaptive(&gray8, width, height, 2, 2, 24);
-                    let pts = triangulate_laser_frame(
-                        &rows,
-                        1,
-                        &cal.ir1_intrinsics,
-                        &cal.ir1_distortion,
-                        &cal.laser_planes,
-                        120.0,
-                        500.0,
+                let (
+                    SessionPacket::Ir1 {
+                        width,
+                        height,
+                        gray8: g1,
+                        ..
+                    },
+                    SessionPacket::Ir2 { gray8: g2, .. },
+                ) = (pair.ir1, pair.ir2)
+                else {
+                    continue;
+                };
+                frames_seen += 1;
+
+                // Adaptive threshold for CBR1 white dots on dark glass (works even with laser on).
+                let sample_n = (g1.len() / 256).max(1) as u64;
+                let bg1: u32 =
+                    (g1.iter().step_by(256).map(|&b| u64::from(b)).sum::<u64>() / sample_n) as u32;
+                let bg2: u32 =
+                    (g2.iter().step_by(256).map(|&b| u64::from(b)).sum::<u64>() / sample_n) as u32;
+                ir1_mean = bg1;
+                let thr1 = (bg1 + 35).clamp(45, 185) as u8;
+                let thr2 = (bg2 + 35).clamp(45, 185) as u8;
+
+                let blobs1: Vec<DetectedBlob> = detect_bright_blobs(&g1, width, height, thr1, 20, 8000)
+                    .into_iter()
+                    .filter(|b| b.circularity > 0.62)
+                    .collect();
+                let blobs2: Vec<DetectedBlob> = detect_bright_blobs(&g2, width, height, thr2, 20, 8000)
+                    .into_iter()
+                    .filter(|b| b.circularity > 0.62)
+                    .collect();
+                dots_2d_ir1 = blobs1.len();
+
+                // Stereo-triangulate circular CBR1 board dots (5 mm & 10 mm — no 3/6 mm size snap).
+                let (cam1_b, cam2_b) = if cal.frame_mapping.swap_cameras {
+                    (&blobs2, &blobs1)
+                } else {
+                    (&blobs1, &blobs2)
+                };
+                let rays1: Vec<[f64; 3]> = cam1_b
+                    .iter()
+                    .map(|b| {
+                        scan_cal::geometry::undistort_pixel(
+                            map_u(b.u, cal.ir1_intrinsics.width),
+                            b.v,
+                            &cal.ir1_intrinsics,
+                            &cal.ir1_distortion,
+                        )
+                    })
+                    .collect();
+                let rays2: Vec<[f64; 3]> = cam2_b
+                    .iter()
+                    .map(|b| {
+                        scan_cal::geometry::undistort_pixel(
+                            map_u(b.u, cal.ir2_intrinsics.width),
+                            b.v,
+                            &cal.ir2_intrinsics,
+                            &cal.ir2_distortion,
+                        )
+                    })
+                    .collect();
+                let mut cand: Vec<(f64, usize, usize, [f64; 3])> = Vec::new();
+                for (a, r1) in rays1.iter().enumerate() {
+                    for (b, r2) in rays2.iter().enumerate() {
+                        if let Some((pt, skew)) =
+                            scan_cal::triangulate::triangulate_stereo_rays(*r1, *r2, &cal.ir1_to_ir2)
+                            && skew <= 2.0
+                            && (120.0..=550.0).contains(&pt[2])
+                        {
+                            cand.push((skew, a, b, pt));
+                        }
+                    }
+                }
+                cand.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let mut u1 = vec![false; cam1_b.len()];
+                let mut u2 = vec![false; cam2_b.len()];
+                let mut dots_3d: Vec<[f64; 3]> = Vec::new();
+                for (_, a, b, pt) in cand {
+                    if !u1[a] && !u2[b] {
+                        u1[a] = true;
+                        u2[b] = true;
+                        dots_3d.push(pt);
+                    }
+                }
+                dots_3d_count = dots_3d.len();
+
+                // Fit glass board plane from 3D stereo dots and align against QR ground truth.
+                let mut board_plane: Option<[f64; 4]> = None;
+                if dots_3d.len() >= 6
+                    && let Some((plane, _)) =
+                        scan_slam::editing::remove_dominant_plane(&dots_3d, 1.5, 60)
+                {
+                    let (_, stats) = metrology::compute_plane_deviations(
+                        &dots_3d,
+                        [plane[0], plane[1], plane[2]],
+                        plane[3],
+                        0.1,
                     );
-                    if pts.len() >= 30
-                        && let Some((plane, _)) =
-                            scan_slam::editing::remove_dominant_plane(&pts, 2.0, 40)
+                    board_flatness_rms = Some(stats.rms_mm);
+                    board_plane = Some(plane);
+                }
+                if !qr_pts_3d.is_empty()
+                    && dots_3d.len() >= 6
+                    && last_qr_align.elapsed() >= Duration::from_millis(250)
+                {
+                    last_qr_align = Instant::now();
+                    if let Some(res) = scan_slam::multiscan::auto_align_by_markers_constrained(
+                        &dots_3d,
+                        None,
+                        &qr_pts_3d,
+                        None,
+                        None,
+                        None,
+                        1.5,
+                        2.0,
+                        false,
+                    ) {
+                        qr_matched = res.inliers;
+                        qr_rms_mm = Some(res.rms_mm);
+                    }
+                }
+
+                // Stereo-verified blue-laser triangulation for flatness & laser-to-board offset.
+                let rows1 = extract_vertical_stripes_adaptive(&g1, width, height, 4, 2, 24);
+                let rows2 = extract_vertical_stripes_adaptive(&g2, width, height, 4, 2, 24);
+                let pts: Vec<[f64; 3]> = triangulate_stereo_laser(&rows1, &rows2, &cal)
+                    .into_iter()
+                    .filter(|p| (120.0..=550.0).contains(&p[2]))
+                    .collect();
+                laser_pts_count = pts.len();
+                if pts.len() >= 30 {
+                    if let Some((plane, _)) =
+                        scan_slam::editing::remove_dominant_plane(&pts, 2.0, 40)
                     {
                         let (_, stats) = metrology::compute_plane_deviations(
                             &pts,
@@ -1137,19 +1287,33 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
                             plane[3],
                             0.1,
                         );
-                        flatness_rms = Some(stats.rms_mm);
-                        let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
-                        let zs: Vec<f64> = pts
-                            .iter()
-                            .map(|&p| {
-                                (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
-                            })
-                            .collect();
-                        last_dist = evaluate_distance_z(&zs);
+                        laser_flatness_rms = Some(stats.rms_mm);
                     }
-                } else {
-                    let blobs = detect_bright_blobs(&gray8, width, height, 190, 15, 5000);
-                    dots_seen = blobs.iter().filter(|b| b.circularity > 0.65).count();
+                    if let Some(bp) = board_plane {
+                        let mean_off: f64 = pts
+                            .iter()
+                            .map(|p| (bp[0] * p[0] + bp[1] * p[1] + bp[2] * p[2] + bp[3]).abs())
+                            .sum::<f64>()
+                            / pts.len() as f64;
+                        laser_board_offset_mm = Some(mean_off);
+                    }
+                    let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
+                    let zs: Vec<f64> = pts
+                        .iter()
+                        .map(|&p| {
+                            (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
+                        })
+                        .collect();
+                    last_dist = evaluate_distance_z(&zs);
+                } else if !dots_3d.is_empty() {
+                    let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
+                    let zs: Vec<f64> = dots_3d
+                        .iter()
+                        .map(|&p| {
+                            (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
+                        })
+                        .collect();
+                    last_dist = evaluate_distance_z(&zs);
                 }
             }
         }
@@ -1160,17 +1324,30 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
                 .as_ref()
                 .map(|b| format!("CBR1 {} ({} pts)", b.serial, b.points_mm.len()))
                 .unwrap_or_else(|| "CBR1 (38 fiducials expected)".into());
-            let rms_str = flatness_rms
+            let qr_rms_str = qr_rms_mm
+                .map(|r| format!("{r:.4} mm ({qr_matched}/38 matched)"))
+                .unwrap_or_else(|| "—".into());
+            let board_rms_str = board_flatness_rms
                 .map(|r| format!("{r:.4} mm"))
+                .unwrap_or_else(|| "—".into());
+            let laser_rms_str = laser_flatness_rms
+                .map(|r| format!("{r:.4} mm ({laser_pts_count} pts)"))
+                .unwrap_or_else(|| format!("— ({laser_pts_count} pts)"));
+            let offset_str = laser_board_offset_mm
+                .map(|o| format!("{o:.4} mm"))
                 .unwrap_or_else(|| "—".into());
             print!(
                 "\x1b[H\
-                 \x1b[1;35m=== CrealityRaptorReverse — Calibration Verification (Read-Only) ===\x1b[0m\x1b[K\n\
-                 Board   : {board_tag}\x1b[K\n\
-                 Fiducial: {dots_seen:2} / 38 circular dots detected\x1b[K\n\
-                 Distance: {}\x1b[K\n\
-                 Flatness: Laser-plane RMS on board = {rms_str}\x1b[K\n\
-                 \x1b[90mPress q or Enter to exit (never writes to scanner flash).\x1b[0m\x1b[K\n",
+                 \x1b[1;35m=== Open3DScan — CBR1 Calibration Verification (Read-Only) ===\x1b[0m\x1b[K\n\
+                 Board     : {board_tag}\x1b[K\n\
+                 Stream    : {frames_seen} stereo pairs | Exp={exposure_us} us | WhiteLED={white_led_lvl}/4 | IR1 bg={ir1_mean}\x1b[K\n\
+                 Fiducials : {dots_2d_ir1:2} IR1 2D -> {dots_3d_count:2} / 38 stereo 3D dots\x1b[K\n\
+                 QR 3D RMS : {qr_rms_str}\x1b[K\n\
+                 Dot Plane : {board_rms_str}\x1b[K\n\
+                 Distance  : {}\x1b[K\n\
+                 Laser RMS : {laser_rms_str}\x1b[K\n\
+                 Laser-Dot : mean |offset| = {offset_str}\x1b[K\n\
+                 \x1b[90mKeys: +/- Exposure | l White LED (0..4) | q/Enter exit (read-only).\x1b[0m\x1b[K\n",
                 render_distance_bar(&last_dist),
             );
             let _ = io::stdout().flush();
@@ -1181,7 +1358,7 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
     drop(term);
     session.stop();
     println!(
-        "Calibration check finished (last dots={dots_seen}/38, flatness_rms={flatness_rms:?} mm)."
+        "Calibration check finished (dots_3d={dots_3d_count}/38, qr_rms={qr_rms_mm:?} mm, board_rms={board_flatness_rms:?} mm, laser_rms={laser_flatness_rms:?} mm, laser_offset={laser_board_offset_mm:?} mm)."
     );
     Ok(())
 }

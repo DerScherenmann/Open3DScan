@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use scan_api::{
-    AppStateSnapshot, BackendEvent, CameraPreviewFrame, CaptureCmd, DetectedMarker,
-    LaserLineSegment, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera, ScanMode,
-    ScanSessionState, ScannerBackend, ScannerCameraPose, ScannerId, SceneCmd, SceneNode,
-    SceneNodeId, SceneNodeKind, TrackingHealth, TrackingMode, UiCommand,
+    AppStateSnapshot, BackendEvent, ButtonMappingConfig, CameraPreviewFrame, CaptureCmd,
+    DetectedMarker, LaserLineSegment, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera,
+    ScanMode, ScanSessionState, ScannerBackend, ScannerButtonAction, ScannerCameraPose, ScannerId,
+    SceneCmd, SceneNode, SceneNodeId, SceneNodeKind, TrackingHealth, TrackingMode, UiCommand,
 };
 use scan_cal::ScannerCalibration;
 use scan_cal::board::DetectedBlob;
@@ -146,6 +146,7 @@ pub struct LiveScannerBackend {
     last_marker_timestamp: Option<i64>,
     capture_after_us: i64,
     last_health_counts: (u64, u64),
+    last_reloc_diag_us: i64,
     is_armed_preview: bool,
     imu: ImuIntegrator,
     last_imu_ts_us: Option<u64>,
@@ -164,6 +165,7 @@ pub struct LiveScannerBackend {
     laser_profile: LaserProfileState,
     world_origin_mm: Option<[f64; 3]>,
     last_button_seq: Option<u32>,
+    last_center_press: Option<Instant>,
     active_scan_node: Option<SceneNodeId>,
     ir1_preview: Option<CameraPreviewFrame>,
     ir2_preview: Option<CameraPreviewFrame>,
@@ -177,6 +179,7 @@ pub struct LiveScannerBackend {
     fps_frames: u32,
     usb_poll_accum: f32,
     auto_exposure: AutoExposureController,
+    pending_auto_expose_once: bool,
     /// Monotonic timestamp (us) until which frames are skipped from preview/tracking/fusion
     /// while the sensor/strobe settles after an exposure or gain hardware write.
     ae_settle_until_us: i64,
@@ -219,7 +222,12 @@ impl LiveScannerBackend {
             visible_marker_indices: Vec::new(),
             observed_marker_holes: Vec::new(),
             current_marker_pose: None,
-            reloc: RelocTracker::new(RelocTuning::default()),
+            reloc: RelocTracker::new(RelocTuning {
+                confirm_hits: 2,
+                max_dt_mm: 25.0,
+                max_ang_deg: 12.0,
+                global_interval_us: 80_000,
+            }),
             last_ir2_blobs: Vec::new(),
             ir1_tracks: BlobTrackSet::new(),
             ir2_tracks: BlobTrackSet::new(),
@@ -239,6 +247,7 @@ impl LiveScannerBackend {
             last_marker_timestamp: None,
             capture_after_us: i64::MAX,
             last_health_counts: (0, 0),
+            last_reloc_diag_us: i64::MIN / 2,
             is_armed_preview: false,
             imu: ImuIntegrator::default(),
             last_imu_ts_us: None,
@@ -252,6 +261,7 @@ impl LiveScannerBackend {
             laser_profile: LaserProfileState::default(),
             world_origin_mm: None,
             last_button_seq: None,
+            last_center_press: None,
             active_scan_node: None,
             ir1_preview: None,
             ir2_preview: None,
@@ -265,6 +275,7 @@ impl LiveScannerBackend {
             fps_frames: 0,
             usb_poll_accum: 0.0,
             auto_exposure: AutoExposureController::new(),
+            pending_auto_expose_once: false,
             ae_settle_until_us: 0,
             last_reg_imu_rot: None,
             texture_tracker: TextureKeypointTracker::default(),
@@ -494,8 +505,9 @@ impl LiveScannerBackend {
             world_raw[1] / world_len,
             world_raw[2] / world_len,
         ];
-        // ~31 deg margin for hand acceleration while rejecting inverted/wrong-face locks.
-        Some((cam_up_opt, world_up_opt, 0.85))
+        // Hemisphere gravity check (~81 deg) rejects 180 deg inverted/wrong-face locks without
+        // blocking handheld tilting or uncalibrated IMU-to-camera mounting offsets.
+        Some((cam_up_opt, world_up_opt, 0.15))
     }
 
     /// Check that a candidate optical-frame camera pose is consistent with the scanner's
@@ -706,6 +718,22 @@ impl LiveScannerBackend {
             self.compute_ctx = Some(Arc::new(pollster::block_on(ComputeContext::new_vulkan())?));
         }
         let ctx = Arc::clone(self.compute_ctx.as_ref().unwrap());
+        let tuning = self.state.device.tuning;
+        let mut profile = profile;
+        profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
+        profile.markers.retro.threshold_max_dn = profile
+            .markers
+            .retro
+            .threshold_max_dn
+            .max(tuning.marker_threshold_min);
+        profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
+        profile.stripes.threshold_min = tuning.laser_threshold_min;
+        profile.stripes.threshold_max = profile
+            .stripes
+            .threshold_max
+            .max(tuning.laser_threshold_min);
+        profile.stripes.threshold_offset = tuning.laser_threshold_offset;
+        profile.tsdf.voxel_size_mm = tuning.live_voxel_mm;
         self.pipeline = DepthPipeline::vulkan(ctx, profile.clone());
 
         let cfg = SessionConfig {
@@ -732,6 +760,11 @@ impl LiveScannerBackend {
         self.calibration = Some(calibration);
         self.calibration_records = cal_records;
         self.session = Some(sess);
+        if self.state.device.white_led_level > 0 {
+            if let Some(sess) = &self.session {
+                let _ = sess.set_white_led_level(self.state.device.white_led_level);
+            }
+        }
         self.auto_exposure.reset();
         if !self.marker_map_preloaded {
             self.marker_map.reset();
@@ -746,7 +779,7 @@ impl LiveScannerBackend {
         self.registration = LiveRegistration::default();
         self.performance = Performance::default();
         self.performance_capture_counts = (0, 0);
-        self.fusion.reset(profile.tsdf.voxel_size_mm);
+        self.fusion.reset(self.pipeline.profile.tsdf.voxel_size_mm);
         self.ae_settle_until_us = 0;
         self.last_reg_imu_rot = None;
         self.texture_tracker.reset();
@@ -836,6 +869,100 @@ impl LiveScannerBackend {
 
     /// Return from active scanning to Armed preview: keep cameras, aiming emitters,
     /// distance gauge, and live viewport tracking active without fusing new points.
+    fn execute_button_action(&mut self, action: ScannerButtonAction, cfg: ButtonMappingConfig) {
+        match action {
+            ScannerButtonAction::None => {}
+            ScannerButtonAction::StartPauseScan => self.toggle_physical_start_pause(),
+            ScannerButtonAction::StopScan => {
+                let _ = self.send(UiCommand::Capture(CaptureCmd::StopScan));
+            }
+            ScannerButtonAction::ExposureUp => {
+                let hi = self.state.device.capabilities.exposure_range_us.1;
+                let next = (self.state.device.exposure_us + cfg.exposure_step_us).min(hi);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
+            }
+            ScannerButtonAction::ExposureDown => {
+                let lo = self.state.device.capabilities.exposure_range_us.0;
+                let next = self
+                    .state
+                    .device
+                    .exposure_us
+                    .saturating_sub(cfg.exposure_step_us)
+                    .max(lo);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
+            }
+            ScannerButtonAction::GainUp => {
+                let hi = self.state.device.capabilities.gain_range.1;
+                let next = (self.state.device.gain + 500).min(hi);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetGain(next)));
+            }
+            ScannerButtonAction::GainDown => {
+                let lo = self.state.device.capabilities.gain_range.0;
+                let next = self.state.device.gain.saturating_sub(500).max(lo);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetGain(next)));
+            }
+            ScannerButtonAction::MarkerSensitivityUp => {
+                let mut t = self.state.device.tuning;
+                t.marker_threshold_min = t.marker_threshold_min.saturating_add(10).min(220);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::MarkerSensitivityDown => {
+                let mut t = self.state.device.tuning;
+                t.marker_threshold_min = t.marker_threshold_min.saturating_sub(10).max(16);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::LaserSensitivityUp => {
+                let mut t = self.state.device.tuning;
+                t.laser_threshold_min = (t.laser_threshold_min + 5).min(120);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::LaserSensitivityDown => {
+                let mut t = self.state.device.tuning;
+                t.laser_threshold_min = t.laser_threshold_min.saturating_sub(5).max(8);
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetDetectionTuning(t)));
+            }
+            ScannerButtonAction::ToggleAutoExposure => {
+                let next = !self.state.device.auto_exposure;
+                let _ = self.send(UiCommand::Capture(CaptureCmd::SetAutoExposure(next)));
+            }
+            ScannerButtonAction::AutoExposeOnce => {
+                let _ = self.send(UiCommand::Capture(CaptureCmd::AutoExposeOnce));
+            }
+            ScannerButtonAction::ZoomIn => {
+                self.events.push(BackendEvent::ViewportZoom(140.0));
+            }
+            ScannerButtonAction::ZoomOut => {
+                self.events.push(BackendEvent::ViewportZoom(-140.0));
+            }
+        }
+    }
+
+    fn apply_detection_tuning(&mut self, tuning: scan_api::DetectionTuning) {
+        self.pipeline.profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
+        self.pipeline.profile.markers.retro.threshold_max_dn = self
+            .pipeline
+            .profile
+            .markers
+            .retro
+            .threshold_max_dn
+            .max(tuning.marker_threshold_min);
+        self.pipeline.profile.markers.retro.threshold_offset_dn = tuning.marker_threshold_offset;
+        self.pipeline.profile.stripes.threshold_min = tuning.laser_threshold_min;
+        self.pipeline.profile.stripes.threshold_max = self
+            .pipeline
+            .profile
+            .stripes
+            .threshold_max
+            .max(tuning.laser_threshold_min);
+        self.pipeline.profile.stripes.threshold_offset = tuning.laser_threshold_offset;
+        let voxel_changed =
+            (self.pipeline.profile.tsdf.voxel_size_mm - tuning.live_voxel_mm).abs() > 1e-4;
+        self.pipeline.profile.tsdf.voxel_size_mm = tuning.live_voxel_mm;
+        if voxel_changed && self.fusion.voxel_count() == 0 {
+            self.fusion.reset(tuning.live_voxel_mm);
+        }
+    }
+
     fn pause_to_armed(&mut self) -> Result<(), String> {
         if let Some(sess) = &self.session {
             sess.set_emitter_state(EmitterState::ArmedPreview)
@@ -912,15 +1039,25 @@ impl LiveScannerBackend {
             }
             self.is_armed_preview = false;
             self.consecutive_reg_failures = 0;
-            self.capture_after_us = monotonic_us();
+            let now_us = monotonic_us();
+            self.capture_after_us = now_us;
             self.synchronizer = StereoSynchronizer::with_tolerance_us(
                 self.pipeline.profile.quirks.stereo_pair_tolerance_us,
             );
-            self.current_marker_pose = None;
-            self.visible_marker_indices.clear();
+            // If Armed preview was already freshly locked onto the existing marker map (<250 ms),
+            // preserve that pose so Pause -> Resume continues seamlessly without a forced reloc gap.
+            let armed_pose_fresh = !self.marker_map.is_empty()
+                && self.current_marker_pose.is_some()
+                && self
+                    .last_marker_timestamp
+                    .is_some_and(|t| now_us >= t && now_us - t <= 250_000);
+            if !armed_pose_fresh {
+                self.current_marker_pose = None;
+                self.visible_marker_indices.clear();
+                self.last_marker_timestamp = None;
+            }
             self.reloc.abort();
             self.registration.clear_pose();
-            self.last_marker_timestamp = None;
             self.state.device.session_state = ScanSessionState::Scanning;
             self.auto_exposure.reset();
             self.state.device.tracking_health = TrackingHealth::Idle;
@@ -1392,21 +1529,31 @@ impl LiveScannerBackend {
                     return false;
                 }
                 self.last_button_seq = Some(ev.sequence);
-                if ev.action == 1 {
-                    match ev.button {
-                        RaptorButton::StartPause => self.toggle_physical_start_pause(),
-                        RaptorButton::BrightnessUp => {
-                            let hi = self.state.device.capabilities.exposure_range_us.1;
-                            let next = (self.state.device.exposure_us + 200).min(hi);
-                            let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
+                let cfg = self.state.device.button_config;
+                let action = match (ev.button, ev.action) {
+                    (RaptorButton::StartPause, 2) => Some(cfg.center_long),
+                    (RaptorButton::StartPause, 1) => {
+                        let now = Instant::now();
+                        let is_double = cfg.center_double_press_stop
+                            && self.last_center_press.is_some_and(|t| {
+                                now.duration_since(t).as_millis() <= u128::from(cfg.double_press_ms)
+                            });
+                        if is_double {
+                            self.last_center_press = None;
+                            Some(ScannerButtonAction::StopScan)
+                        } else {
+                            self.last_center_press = Some(now);
+                            Some(cfg.center_short)
                         }
-                        RaptorButton::BrightnessDown => {
-                            let lo = self.state.device.capabilities.exposure_range_us.0;
-                            let next = self.state.device.exposure_us.saturating_sub(200).max(lo);
-                            let _ = self.send(UiCommand::Capture(CaptureCmd::SetExposureUs(next)));
-                        }
-                        RaptorButton::ZoomIn | RaptorButton::ZoomOut => {}
                     }
+                    (RaptorButton::BrightnessUp, 1) => Some(cfg.brightness_up),
+                    (RaptorButton::BrightnessDown, 1) => Some(cfg.brightness_down),
+                    (RaptorButton::ZoomIn, 1) => Some(cfg.zoom_in),
+                    (RaptorButton::ZoomOut, 1) => Some(cfg.zoom_out),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    self.execute_button_action(act, cfg);
                 }
             }
         }
@@ -1481,7 +1628,8 @@ impl LiveScannerBackend {
         let scanning = self.state.device.session_state == ScanSessionState::Scanning;
         self.state.device.exposure_hint =
             classify_exposure_hint(gray8, width, height, self.state.device.scan_mode, scanning);
-        if !self.state.device.auto_exposure {
+        let one_shot = self.pending_auto_expose_once;
+        if !one_shot && !self.state.device.auto_exposure {
             return;
         }
         let Some(sess) = &self.session else {
@@ -1497,21 +1645,42 @@ impl LiveScannerBackend {
             ae_nir_max_us: self.state.device.capabilities.ae_nir_max_us,
             gain_range: self.state.device.capabilities.gain_range,
         };
-        let Some(upd) = self
-            .auto_exposure
-            .evaluate(gray8, width, height, input, Instant::now())
-        else {
+        let upd = if one_shot {
+            self.pending_auto_expose_once = false;
+            AutoExposureController::meter_one_shot(gray8, width, height, input)
+        } else {
+            self.auto_exposure
+                .evaluate(gray8, width, height, input, Instant::now())
+        };
+        let Some(upd) = upd else {
             return;
         };
         let mut exp_changed = false;
-        if upd.exposure_us != self.state.device.exposure_us
+        if (one_shot || upd.exposure_us != self.state.device.exposure_us)
             && sess.set_exposure_us(upd.exposure_us).is_ok()
         {
             self.state.device.exposure_us = upd.exposure_us;
             exp_changed = true;
         }
-        if upd.gain != self.state.device.gain && sess.set_gain(upd.gain).is_ok() {
+        if (one_shot || upd.gain != self.state.device.gain) && sess.set_gain(upd.gain).is_ok() {
             self.state.device.gain = upd.gain;
+        }
+        if one_shot {
+            let denom = (1_000_000.0 / upd.exposure_us.max(1) as f64)
+                .round()
+                .max(1.0) as u32;
+            let iso = ((upd.gain as f64 / self.state.device.capabilities.gain_range.0.max(1) as f64)
+                * 100.0)
+                .round() as u32;
+            push_log(
+                &mut self.state,
+                &mut self.events,
+                LogLevel::Info,
+                format!(
+                    "One-shot auto-exposure locked: 1/{denom} s ({} µs), ISO {iso}",
+                    upd.exposure_us
+                ),
+            );
         }
         if exp_changed {
             // Only pause preview/fusion on exposure writes (gain transitions cleanly without
@@ -1649,8 +1818,17 @@ impl LiveScannerBackend {
                                     .as_ref()
                                     .map_or(p[2], |c| c.scanner_forward_distance_mm(p))
                                     - front_offset_mm;
+                                let image_uv = blobs
+                                    .get(m.left)
+                                    .map(|b| {
+                                        [
+                                            (b.u / width.max(1) as f64) as f32,
+                                            (b.v / height.max(1) as f64) as f32,
+                                        ]
+                                    })
+                                    .unwrap_or([0.5, 0.5]);
                                 DetectedMarker {
-                                    image_uv: [0.5, 0.5],
+                                    image_uv,
                                     position_mm: [
                                         world[0] as f32,
                                         world[1] as f32,
@@ -1753,6 +1931,19 @@ impl LiveScannerBackend {
                         )
                     };
                     if let Some(m) = accepted {
+                        if relocalizing {
+                            push_log(
+                                &mut self.state,
+                                &mut self.events,
+                                LogLevel::Info,
+                                format!(
+                                    "Tracking relocalized ({} / {} visible markers matched, RMS {:.2} mm)",
+                                    m.matched_known,
+                                    markers_3d.len(),
+                                    m.rms_mm
+                                ),
+                            );
+                        }
                         if was_empty && !self.marker_map_preloaded {
                             // Lock world +Y to the exact gravity vector at frame-0 when the scan
                             // seeds (not an earlier desk/arming pose) with identity scan_start_rot
@@ -1781,6 +1972,24 @@ impl LiveScannerBackend {
                                 ),
                             );
                         }
+                    } else if relocalizing
+                        && timestamp_us.saturating_sub(self.last_reloc_diag_us) >= 2_000_000
+                    {
+                        self.last_reloc_diag_us = timestamp_us;
+                        let n3 = diameters_mm.iter().filter(|&&d| d < 4.5).count();
+                        let n6 = diameters_mm.len() - n3;
+                        push_log(
+                            &mut self.state,
+                            &mut self.events,
+                            LogLevel::Info,
+                            format!(
+                                "Reloc searching: visible={} (3mm={n3}, 6mm={n6}), map={}, pending={}, gravity_prior={}",
+                                markers_3d.len(),
+                                self.marker_map.len(),
+                                self.reloc.pending(),
+                                gravity_prior.is_some(),
+                            ),
+                        );
                     }
                 } else if self.state.device.session_state == ScanSessionState::Paused
                     && self.is_armed_preview
@@ -2161,12 +2370,17 @@ impl LiveScannerBackend {
             self.consecutive_reg_failures = self.consecutive_reg_failures.saturating_add(1);
             let acquiring_markers = self.state.device.tracking_mode == TrackingMode::Marker
                 && self.marker_map.is_empty();
-            let lost_threshold = if acquiring_markers { 10 } else { 8 };
+            let lost_threshold = if acquiring_markers { 10 } else { 15 };
             let prev_health = self.state.device.tracking_health;
             self.state.device.tracking_health = if self.consecutive_reg_failures >= lost_threshold {
                 self.current_marker_pose = None;
                 self.registration.clear_pose();
-                self.marker_map.clear_pending();
+                // Do NOT clear pending markers while acquiring the initial seed map — otherwise
+                // once `consecutive_reg_failures >= lost_threshold` every subsequent frame wipes
+                // `pending` after count=1 and the scan can never seed until restarted!
+                if !acquiring_markers {
+                    self.marker_map.clear_pending();
+                }
                 self.visible_marker_indices.clear();
                 self.sync_persistent_markers_to_state();
                 self.state.laser_lines.clear();
@@ -3039,10 +3253,32 @@ impl ScannerBackend for LiveScannerBackend {
                     }
                     self.state.device.led_level = clamped;
                 }
+                CaptureCmd::SetWhiteLedLevel(l) => {
+                    let clamped = l.min(4);
+                    if let Some(sess) = &self.session {
+                        sess.set_white_led_level(clamped)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    self.state.device.white_led_level = clamped;
+                }
                 CaptureCmd::SetAutoExposure(en) => {
                     self.state.device.auto_exposure = en;
                     if en {
                         self.auto_exposure.reset();
+                    }
+                }
+                CaptureCmd::AutoExposeOnce => {
+                    self.state.device.auto_exposure = false;
+                    self.auto_exposure.reset();
+                    if self.session.is_some() {
+                        self.pending_auto_expose_once = true;
+                    } else {
+                        push_log(
+                            &mut self.state,
+                            &mut self.events,
+                            LogLevel::Info,
+                            "Arm scanner first to run one-shot auto-exposure",
+                        );
                     }
                 }
                 CaptureCmd::SetExposureUs(us) => {
@@ -3090,6 +3326,20 @@ impl ScannerBackend for LiveScannerBackend {
                             }
                         }
                     }
+                }
+                CaptureCmd::SetDetectionTuning(mut tuning) => {
+                    tuning.marker_threshold_min = tuning.marker_threshold_min.clamp(16, 220);
+                    tuning.marker_threshold_offset = tuning.marker_threshold_offset.clamp(4, 80);
+                    tuning.laser_threshold_min = tuning.laser_threshold_min.clamp(8, 120);
+                    tuning.laser_threshold_offset = tuning.laser_threshold_offset.clamp(4, 40);
+                    tuning.live_voxel_mm = tuning.live_voxel_mm.clamp(0.2, 2.0);
+                    self.state.device.tuning = tuning;
+                    self.apply_detection_tuning(tuning);
+                }
+                CaptureCmd::SetButtonConfig(mut cfg) => {
+                    cfg.exposure_step_us = cfg.exposure_step_us.clamp(50, 1000);
+                    cfg.double_press_ms = cfg.double_press_ms.clamp(250, 1000);
+                    self.state.device.button_config = cfg;
                 }
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,

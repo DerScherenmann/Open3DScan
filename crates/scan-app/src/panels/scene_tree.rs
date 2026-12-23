@@ -3,9 +3,10 @@
 //! and vector Focus / Rename / Delete actions.
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
-use scan_api::{SceneCmd, SceneNodeId, SceneNodeKind, UiCommand};
+use scan_api::{ExportFormat, ProjectCmd, SceneCmd, SceneNodeId, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
+use super::file_dialog::{AsyncFileDialog, format_meta, sanitize_filename};
 use crate::icons::Icon;
 use crate::theme::{
     ACCENT_ACTIVE_BG, ACCENT_CYAN, BORDER_SUBTLE, STATUS_BLUE, STATUS_GREEN, STATUS_RED,
@@ -16,10 +17,23 @@ use crate::ui_kit::{card, format_count, icon_button, section_title};
 #[derive(Default)]
 pub struct SceneTreePanel {
     renaming: Option<(SceneNodeId, String)>,
+    export_dialog: AsyncFileDialog<(SceneNodeId, ExportFormat)>,
 }
 
 impl SceneTreePanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+        if let Some(res) = self.export_dialog.poll(ui.ctx())
+            && let Some(path) = res.path
+        {
+            let (target, format) = res.payload;
+            ctx.commands
+                .push(UiCommand::Project(ProjectCmd::ExportNode {
+                    target,
+                    format,
+                    path,
+                }));
+        }
+
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_title(ui, "Scene Outliner");
@@ -172,7 +186,9 @@ impl SceneTreePanel {
                                                 .truncate()
                                                 .sense(egui::Sense::click()),
                                             )
-                                            .on_hover_text("Click to select & isolate this scan");
+                                            .on_hover_text(
+                                                "Click to select & isolate · Right-click for actions",
+                                            );
                                         if name_resp.clicked() {
                                             ctx.commands.push(UiCommand::Scene(
                                                 SceneCmd::SelectNode(Some(node.id)),
@@ -189,6 +205,116 @@ impl SceneTreePanel {
                                             }
                                             *ctx.fit_node = Some(node.id);
                                         }
+                                        let is_mesh = node.kind == SceneNodeKind::Mesh;
+                                        let node_id = node.id;
+                                        let node_name = node.name.clone();
+                                        let node_visible = node.visible;
+                                        let node_kind = node.kind;
+                                        let dialog_busy = self.export_dialog.is_open();
+                                        name_resp.context_menu(|ui| {
+                                            ui.label(
+                                                RichText::new(&node_name)
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.separator();
+
+                                            let export_options = [
+                                                (ExportFormat::Stl, "Export as STL…", is_mesh),
+                                                (ExportFormat::Ply, "Export as PLY…", true),
+                                                (ExportFormat::Obj, "Export as OBJ…", is_mesh),
+                                                (ExportFormat::Glb, "Export as GLB…", is_mesh),
+                                                (
+                                                    ExportFormat::DxfCrossSection,
+                                                    "Export as DXF…",
+                                                    true,
+                                                ),
+                                            ];
+                                            for (fmt, label, allowed) in export_options {
+                                                if ui
+                                                    .add_enabled(
+                                                        allowed && !dialog_busy,
+                                                        egui::Button::new(label),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let (ext, filter_label) = format_meta(fmt);
+                                                    let suggested = format!(
+                                                        "{}.{ext}",
+                                                        sanitize_filename(&node_name)
+                                                    );
+                                                    self.export_dialog.pick_save(
+                                                        format!(
+                                                            "Export {node_name} ({filter_label})"
+                                                        ),
+                                                        &suggested,
+                                                        ext,
+                                                        filter_label,
+                                                        (node_id, fmt),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
+
+                                            ui.separator();
+                                            if ui.button("Select & Isolate").clicked() {
+                                                ctx.commands.push(UiCommand::Scene(
+                                                    SceneCmd::SelectNode(Some(node_id)),
+                                                ));
+                                                for other in &ctx.snap.scene {
+                                                    if other.kind == node_kind {
+                                                        ctx.commands.push(UiCommand::Scene(
+                                                            SceneCmd::SetNodeVisible(
+                                                                other.id,
+                                                                other.id == node_id,
+                                                            ),
+                                                        ));
+                                                    }
+                                                }
+                                                *ctx.fit_node = Some(node_id);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(if node_visible { "Hide" } else { "Show" })
+                                                .clicked()
+                                            {
+                                                ctx.commands.push(UiCommand::Scene(
+                                                    SceneCmd::SetNodeVisible(
+                                                        node_id,
+                                                        !node_visible,
+                                                    ),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if ui.button("Show All").clicked() {
+                                                for other in &ctx.snap.scene {
+                                                    ctx.commands.push(UiCommand::Scene(
+                                                        SceneCmd::SetNodeVisible(other.id, true),
+                                                    ));
+                                                }
+                                                ui.close();
+                                            }
+                                            if ui.button("Frame Camera").clicked() {
+                                                *ctx.fit_node = Some(node_id);
+                                                ui.close();
+                                            }
+
+                                            ui.separator();
+                                            if ui.button("Rename").clicked() {
+                                                self.renaming = Some((node_id, node_name.clone()));
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(RichText::new("Delete").color(STATUS_RED))
+                                                .clicked()
+                                            {
+                                                ctx.commands.push(UiCommand::Scene(
+                                                    SceneCmd::DeleteNode(node_id),
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
                                     }
 
                                     // Right-aligned action icons + compact count
