@@ -119,7 +119,7 @@ impl MarkerDetector for CpuMarkerDetector {
         cfg: &MarkerConfig,
     ) -> Vec<[f64; 3]> {
         if cfg.use_nir_detector {
-            triangulate_nir_markers(ir1_blobs, ir2_blobs, cal)
+            triangulate_nir_markers(ir1_blobs, ir2_blobs, cal, cfg.z_min_mm, cfg.z_max_mm)
         } else {
             triangulate_stereo_markers(
                 ir1_blobs,
@@ -144,7 +144,7 @@ impl MarkerDetector for CpuMarkerDetector {
     ) -> Vec<TrackedStereoMatch> {
         if cfg.use_nir_detector {
             triangulate_nir_markers_sized_tracked(
-                ir1_blobs, ir1_ids, ir2_blobs, ir2_ids, prior, cal,
+                ir1_blobs, ir1_ids, ir2_blobs, ir2_ids, prior, cal, cfg.z_min_mm, cfg.z_max_mm,
             )
         } else {
             triangulate_stereo_markers_sized_indexed(
