@@ -16,14 +16,15 @@ use scan_cal::board::{
 use scan_cal::orbbec_flash;
 use scan_cal::texture::sample_rgb_for_ir1_points;
 use scan_cal::triangulate::{
-    extract_vertical_stripes_adaptive, stereo_speckle_to_points, triangulate_laser_frame,
-    triangulate_stereo_laser,
+    SpeckleMatchGates, extract_vertical_stripes_adaptive, stereo_speckle_to_points,
+    triangulate_laser_frame, triangulate_stereo_laser,
 };
 use scan_driver::hid::RaptorButton;
 use scan_driver::orbbec_xu::{
-    OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_IR_LED_ENABLE, PROP_LASER_EXPOSURE, WorkMode,
+    OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_EMITTER_DRIVE_MIN,
+    PROP_LASER_EXPOSURE, WorkMode,
 };
-use scan_driver::texture::capture_pulsed_rgb_keyframe;
+use scan_driver::texture::capture_rgb_keyframe;
 use scan_driver::v4l2::V4l2Camera;
 use scan_driver::xu::XuHandle;
 use scan_driver::{CameraRole, DiscoveredScanner, ScannerRegistry, SessionConfig, SessionPacket};
@@ -256,7 +257,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
             scan_mode: ScanMode::BlueLaser7Line,
             enable_blue_markers: true,
             enable_white_leds: false,
-            exposure_us: 1200,
+            exposure_us: 2403,
             laser_power: 4,
         },
         "2" | "laser-geo" | "laser-markerless" => TuiScanCfg {
@@ -264,7 +265,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
             scan_mode: ScanMode::BlueLaser7Line,
             enable_blue_markers: false,
             enable_white_leds: false,
-            exposure_us: 1200,
+            exposure_us: 2403,
             laser_power: 4,
         },
         "3" | "laser-color" | "color" => {
@@ -273,8 +274,11 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                 mode: WorkMode::LaserLines,
                 scan_mode: ScanMode::BlueLaser7Line,
                 enable_blue_markers: true,
-                enable_white_leds: false,
-                exposure_us: 1200,
+                // Color mapping streams the RGB camera for ambient-light keyframes.
+                // A white flood pulse is NOT possible: prop 157 writes after the
+                // sync config permanently collapse laser output (sweep 2026-12-08).
+                enable_white_leds: true,
+                exposure_us: 2403,
                 laser_power: 4,
             }
         }
@@ -283,7 +287,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
             scan_mode: ScanMode::NirStructuredLight,
             enable_blue_markers: false,
             enable_white_leds: false,
-            exposure_us: 1200,
+            exposure_us: 2403,
             laser_power: 4,
         },
         "5" | "nir-binned" | "binned" => TuiScanCfg {
@@ -291,7 +295,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
             scan_mode: ScanMode::NirBinned,
             enable_blue_markers: false,
             enable_white_leds: false,
-            exposure_us: 1200,
+            exposure_us: 2403,
             laser_power: 4,
         },
         other => {
@@ -407,7 +411,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                         &tracker,
                     );
                     let colors =
-                        capture_optional_colors(color_mapping, &dev, &xu_client, cal, &raw_points);
+                        capture_optional_colors(color_mapping, &dev, cal, &raw_points);
                     return post_scan_workflow(&out_prefix, &raw_points, colors.as_deref());
                 }
                 b's' | b'S' | b'p' | b'P' | b' ' => {
@@ -418,7 +422,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                     let _ = session.set_emitters_active(scanning);
                 }
                 b'[' => {
-                    cfg.exposure_us = cfg.exposure_us.saturating_sub(200).max(200);
+                    cfg.exposure_us = cfg.exposure_us.saturating_sub(200).max(PROP_EMITTER_DRIVE_MIN);
                     let _ = xu_client.set_int(PROP_LASER_EXPOSURE, cfg.exposure_us as i32);
                 }
                 b']' => {
@@ -440,7 +444,13 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                 }
                 b'w' | b'W' => {
                     cfg.enable_white_leds = !cfg.enable_white_leds;
-                    let _ = xu_client.set_int(PROP_IR_LED_ENABLE, i32::from(cfg.enable_white_leds));
+                    // No XU write: prop 157 after the sync config permanently
+                    // collapses laser output (sweep 2026-12-08, L2/T2q). The flag
+                    // only gates RGB keyframe capture (ambient light).
+                    last_button_msg = format!(
+                        "White LEDs: {} (ambient RGB keyframes; 157 writes disabled)",
+                        if cfg.enable_white_leds { "on" } else { "off" }
+                    );
                 }
                 _ => {}
             }
@@ -514,7 +524,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                             format!("Brightness + (#{}) -> {} us", ev.sequence, cfg.exposure_us);
                     }
                     RaptorButton::BrightnessDown => {
-                        cfg.exposure_us = cfg.exposure_us.saturating_sub(200).max(200);
+                        cfg.exposure_us = cfg.exposure_us.saturating_sub(200).max(PROP_EMITTER_DRIVE_MIN);
                         let _ = xu_client.set_int(PROP_LASER_EXPOSURE, cfg.exposure_us as i32);
                         last_button_msg =
                             format!("Brightness - (#{}) -> {} us", ev.sequence, cfg.exposure_us);
@@ -576,6 +586,8 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                                         &blobs,
                                         &last_ir2_blobs,
                                         cal,
+                                        150.0,
+                                        650.0,
                                     )
                                 };
                                 let tol = 2.5;
@@ -627,6 +639,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
                                 if width <= 960 { 12 } else { 20 },
                                 150.,
                                 650.,
+                                SpeckleMatchGates::default(),
                             )
                         } else {
                             Vec::new()
@@ -790,7 +803,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
         raw_points.len(),
         &tracker,
     );
-    let colors = capture_optional_colors(color_mapping, &dev, &xu_client, cal, &raw_points);
+    let colors = capture_optional_colors(color_mapping, &dev, cal, &raw_points);
     if auto_start {
         return save_raw_cloud_only(&out_prefix, &raw_points, colors.as_deref());
     }
@@ -852,7 +865,6 @@ fn print_scan_summary(
 fn capture_optional_colors(
     enabled: bool,
     dev: &DiscoveredScanner,
-    xu_client: &OrbbecXuClient<'_>,
     cal: &scan_cal::ScannerCalibration,
     raw_points: &[[f32; 3]],
 ) -> Option<Vec<[u8; 3]>> {
@@ -861,7 +873,7 @@ fn capture_optional_colors(
     }
     let rgb_node = dev.camera(CameraRole::Rgb)?;
     let rgb_cam = V4l2Camera::open(&rgb_node.dev_path).ok()?;
-    match capture_pulsed_rgb_keyframe(xu_client, &rgb_cam, 1280, 800, false) {
+    match capture_rgb_keyframe(&rgb_cam, 1280, 800) {
         Ok(kf) => {
             let pts64: Vec<[f64; 3]> = raw_points
                 .iter()

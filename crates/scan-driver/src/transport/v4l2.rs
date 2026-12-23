@@ -304,7 +304,24 @@ impl V4l2Camera {
 
         let _ = unsafe { ioctl(fd, VIDIOC_STREAMOFF, &mut stream_type) };
         cleanup_mmap(&mappings);
+        // Release the buffers so this fd can be re-configured/re-streamed; leaving
+        // them allocated makes a subsequent S_FMT/REQBUFS return EBUSY.
+        self.release_capture_buffers();
         Ok(frames)
+    }
+
+    /// Release all mmap capture buffers so the fd can stream again: while
+    /// buffers are still allocated, `S_FMT`/`REQBUFS` return `EBUSY`.
+    fn release_capture_buffers(&self) {
+        let mut req = V4l2RequestBuffers {
+            count: 0,
+            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            memory: V4L2_MEMORY_MMAP,
+            capabilities: 0,
+            flags: 0,
+            reserved: [0; 3],
+        };
+        let _ = unsafe { ioctl(self.file.as_raw_fd(), VIDIOC_REQBUFS, &mut req) };
     }
 
     /// Continuous zero-churn V4L2 mmap streaming loop until `stop` becomes `true`.
