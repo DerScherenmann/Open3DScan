@@ -1078,9 +1078,7 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     }
                     _ => None,
                 };
-                if let Some((residual, key)) = matched
-                    && residual <= 1.0
-                {
+                if let Some((residual, key)) = matched {
                     match best {
                         None => best = Some((residual, plane.index, p, key)),
                         Some((best_res, _, _, _)) if residual < best_res => {
@@ -1095,7 +1093,8 @@ pub fn triangulate_stereo_laser_masked_labeled(
                 }
             }
             if let Some((score, plane_index, point, key)) = best
-                && second_score - score > 1.0
+                && score <= 0.9
+                && second_score - score > 0.8
             {
                 matches.push((
                     key,

@@ -24,7 +24,7 @@ use crate::traits::{
 use crate::transport::hid::{ButtonEvent, HidImu, ImuSample};
 use crate::transport::orbbec_xu::{
     OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_BUTTON_LED, PROP_EMITTER_ENABLE, PROP_IR_LED_ENABLE,
-    PROP_LASER_ENABLE, PROP_LASER_EXPOSURE, PROP_LASER_STREAM_SYNC, PROP_LASER_STROBE,
+    PROP_LASER_ENABLE, PROP_LASER_ENABLE_V14, PROP_LASER_EXPOSURE, PROP_LASER_STREAM_SYNC, PROP_LASER_STROBE,
     PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE, PROP_SYNC_CONFIG, PROP_VERSION_INFO,
     PROP_WHITE_LED_LEVEL, RingLedState, WorkMode,
 };
@@ -494,6 +494,8 @@ impl OrbbecSession {
             (PROP_IR_LED_ENABLE, i32::from(enable_white_leds)),
             (PROP_BLUE_LASER_MODE, i32::from(enable_blue_markers)),
             (PROP_LASER_EXPOSURE, cfg.exposure_us as i32),
+            (2022, 8),
+            (2024, 2),
             (PROP_WHITE_LED_LEVEL, i32::from(enable_white_leds)),
         ] {
             client.set_int(prop, value)?;
@@ -784,6 +786,7 @@ impl ScannerSession for OrbbecSession {
                 (PROP_LASER_STREAM_SYNC, i32::from(active)),
                 (PROP_EMITTER_ENABLE, i32::from(active)),
                 (PROP_LASER_ENABLE, i32::from(laser)),
+                (PROP_LASER_ENABLE_V14, i32::from(laser)),
                 (PROP_LASER_STROBE, i32::from(laser)),
                 // Keep prop 183 = 0 so the ring LED stays static (1 enables fast flashing)
                 (PROP_BUTTON_LED, 0),
@@ -797,6 +800,11 @@ impl ScannerSession for OrbbecSession {
                 ),
             ] {
                 if let Err(e) = client.set_int(prop, value) {
+                    if (prop == PROP_LASER_ENABLE || prop == PROP_LASER_ENABLE_V14)
+                        && e.to_string().contains("status=0x0002")
+                    {
+                        continue;
+                    }
                     client.stop_emitters();
                     return Err(e);
                 }
@@ -821,7 +829,12 @@ impl ScannerSession for OrbbecSession {
 
     fn set_laser_enabled(&self, enabled: bool) -> io::Result<()> {
         self.with_xu(|c| {
-            c.set_int(PROP_LASER_ENABLE, i32::from(enabled))?;
+            if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled)) {
+                if !e.to_string().contains("status=0x0002") {
+                    return Err(e);
+                }
+            }
+            let _ = c.set_int(PROP_LASER_ENABLE_V14, i32::from(enabled));
             c.set_int(PROP_BLUE_LASER_MODE, i32::from(enabled))
         })
     }

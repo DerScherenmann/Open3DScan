@@ -39,6 +39,8 @@ pub const OP_FINISH_RAW_READ: u16 = 0x001f;
 pub const PROP_EMITTER_ENABLE: u32 = 3;
 pub const PROP_SYNC_CONFIG: u32 = 5;
 pub const PROP_LASER_STROBE: u32 = 151;
+/// FW 1.4.8 blue laser diode enable (used by CrealityScan when prop 239 is unsupported).
+pub const PROP_LASER_ENABLE_V14: u32 = 152;
 pub const PROP_IR_LED_ENABLE: u32 = 157;
 pub const PROP_BLUE_LASER_MODE: u32 = 158;
 /// Status ring LED color/pattern (`prop 164`, verified on live CR-Scan Raptor hardware):
@@ -366,6 +368,7 @@ impl<'a> OrbbecXuClient<'a> {
         for prop in [
             PROP_LASER_STREAM_SYNC,
             PROP_LASER_STROBE,
+            PROP_LASER_ENABLE_V14,
             PROP_BLUE_LASER_MODE,
             PROP_IR_LED_ENABLE,
             PROP_LASER_ENABLE,
@@ -375,7 +378,11 @@ impl<'a> OrbbecXuClient<'a> {
             PROP_BUTTON_LED,
         ] {
             if let Err(e) = self.set_int(prop, 0) {
-                failure.get_or_insert(e);
+                if !((prop == PROP_LASER_ENABLE || prop == PROP_LASER_ENABLE_V14)
+                    && e.to_string().contains("status=0x0002"))
+                {
+                    failure.get_or_insert(e);
+                }
             }
         }
         failure.map_or(Ok(()), Err)
