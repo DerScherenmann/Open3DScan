@@ -63,6 +63,41 @@ mod tests {
     }
 
     #[test]
+    fn narrow_feature_card_keeps_long_names_inside_and_opens_details() {
+        let ctx = egui::Context::default();
+        let title = "Bezugsebene mit einem sehr langen Namen für die Werkstückaufnahme";
+        let render = |events| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(228., 550.))),
+                events,
+                ..Default::default()
+            }, |ui| {
+                card(ui, |ui| {
+                    tree_header(ui, "Projektbaum", 1);
+                    egui::CollapsingHeader::new("Ebenen (1)").default_open(true).show(ui, |ui| {
+                        crate::viewport::measurements::Element::Plane(1).row(ui, 0, false, true, title, |ui| {
+                            ui.label("Messdetails");
+                        });
+                    });
+                });
+                assert!(ui.min_rect().width() <= 228.5, "{:?}", ui.min_rect());
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let pos = render(vec![]).into_iter().find(|(t, _)| t == title).unwrap().1;
+        for pressed in [true, false] {
+            render(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert!(render(vec![]).iter().any(|(t, _)| t == "Messdetails"));
+    }
+
+    #[test]
     fn features_and_mesh_filters_do_not_cross_trees() {
         let mut snap = AppStateSnapshot::default();
         for id in [1, 2] {
@@ -94,6 +129,9 @@ mod tests {
         };
         let features = render(true,true);
         let english = render(true,false);
+        assert!(features.contains("PROJEKTBAUM 1"), "{features}");
+        assert!(english.contains("PROJECT TREE 1"), "{english}");
+        assert!(features.contains("PLN") && english.contains("PLN"));
         assert!(english.contains("Deviation") && english.contains("Bores") && !english.contains("Abweichung"));
         assert!(features.contains("Abweichung") && features.contains("mm"),"{features}");
         assert!(features.contains("Auflage") && features.contains("Bohrungen"));
@@ -110,6 +148,83 @@ pub struct SceneTreePanel {
     export_request: Option<(u64, SceneNodeId)>,
 }
 
+fn tree_header(ui: &mut egui::Ui, title: &str, count: usize) {
+    ui.horizontal(|ui| {
+        section_title(ui, title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            Frame::new()
+                .fill(WELL_BG)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(7, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(count.to_string())
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+        });
+    });
+}
+
+fn type_badge(ui: &mut egui::Ui, badge: &str, badge_col: Color32) {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            badge_col.r(),
+            badge_col.g(),
+            badge_col.b(),
+            28,
+        ))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(badge)
+                    .monospace()
+                    .size(9.5)
+                    .strong()
+                    .color(badge_col),
+            );
+        });
+}
+
+pub(crate) fn feature_row(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    title: &str,
+    badge: (&str, Color32),
+    eye: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(), id, false,
+    );
+    let open = state.is_open();
+    let mut clicked = false;
+    let mut header = state.show_header(ui, |ui| {
+        Frame::new()
+            .fill(if open { ACCENT_ACTIVE_BG } else { Color32::TRANSPARENT })
+            .stroke(Stroke::new(1.0, if open { ACCENT_CYAN.gamma_multiply(0.5) } else { Color32::TRANSPARENT }))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    eye(ui);
+                    type_badge(ui, badge.0, badge.1);
+                    clicked = ui.add(egui::Label::new(RichText::new(title).color(TEXT_PRIMARY))
+                        .truncate().sense(egui::Sense::click()))
+                        .on_hover_text(title).clicked();
+                });
+            });
+    });
+    if clicked { header.toggle(); }
+    header.body(body);
+}
+
 impl SceneTreePanel {
     pub(crate) fn take_export_request(&mut self, snap: &AppStateSnapshot) -> bool {
         self.export_request.take().is_some_and(|(epoch, id)| {
@@ -120,24 +235,7 @@ impl SceneTreePanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
         let tr = |de_text, en_text| if de { de_text } else { en_text };
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_title(ui, if de { "Szene" } else { "Scene" });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    Frame::new()
-                        .fill(WELL_BG)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(7, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{}", ctx.snap.scene.len()))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                });
-            });
+            tree_header(ui, tr("Szene", "Scene"), ctx.snap.scene.len());
 
             if ctx.snap.scene.is_empty() {
                 ui.add_space(4.0);
@@ -230,24 +328,7 @@ impl SceneTreePanel {
                                         SceneNodeKind::FittedPrimitive => ("PRM", STATUS_YELLOW),
                                         SceneNodeKind::CrossSection => ("2D", STATUS_YELLOW),
                                     };
-                                    Frame::new()
-                                        .fill(Color32::from_rgba_unmultiplied(
-                                            badge_col.r(),
-                                            badge_col.g(),
-                                            badge_col.b(),
-                                            28,
-                                        ))
-                                        .corner_radius(CornerRadius::same(3))
-                                        .inner_margin(Margin::symmetric(4, 1))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(badge)
-                                                    .monospace()
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(badge_col),
-                                            );
-                                        });
+                                    type_badge(ui, badge, badge_col);
 
                                     // Name or inline rename input
                                     let name_width = (ui.available_width() - 112.0).max(38.0);

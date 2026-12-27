@@ -625,7 +625,6 @@ impl eframe::App for RaptorStudioApp {
                         }
                     });
 
-                    self.object_tabs(ui, &snap, &mut commands, narrow);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 

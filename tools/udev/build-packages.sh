@@ -13,7 +13,7 @@ policy=org.open3dscan.setup.policy
 install -Dm755 "$helper" "$work/deb/usr/libexec/open3dscan-setup"
 install -Dm644 "tools/udev/$policy" "$work/deb/usr/share/polkit-1/actions/$policy"
 mkdir -p "$work/deb/DEBIAN"
-printf '%s\n' 'Package: open3dscan-setup' 'Version: 0.1.0-1' "Architecture: $(dpkg --print-architecture)" 'Maintainer: Open3DScan maintainers <maintainers@open3dscan.invalid>' 'Depends: pkexec | policykit-1, udev, libc6 (>= 2.34), libgcc-s1' 'Description: Fixed-action Raptor setup helper and Polkit authorization policy' > "$work/deb/DEBIAN/control"
+printf '%s\n' 'Package: open3dscan-setup' 'Version: 0.11.0-1' "Architecture: $(dpkg --print-architecture)" 'Maintainer: Open3DScan maintainers <maintainers@open3dscan.invalid>' 'Depends: pkexec | policykit-1, udev, libc6 (>= 2.34), libgcc-s1' 'Description: Fixed-action Raptor setup helper and Polkit authorization policy' > "$work/deb/DEBIAN/control"
 dpkg-deb --root-owner-group -Zxz --build "$work/deb" "$work/setup.deb"
 mkdir -p "$work/SOURCES"
 cp "$helper" "tools/udev/$policy" "$work/SOURCES/"

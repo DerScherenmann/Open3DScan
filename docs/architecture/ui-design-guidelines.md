@@ -6,13 +6,13 @@ The rules below apply to all workspaces in [the application shell](../../crates/
 
 ## 1. Header: three levels of scope
 
-![Open3DScan Studio in German: object tabs above the Studio anchor, category tabs, search, grouped actions and favorites](images/studio-header.png)
+![Open3DScan Studio in German: global controls above the Studio anchor, category tabs, search, grouped actions and favorites](images/studio-header.png)
 
 *Edit with a mock point cloud. The bright symbol at the top identifies the app. The larger symbol and Studio arrow below it switch workspaces. They are not two buttons for the same action.*
 
 | Level | Scope and contents | What must stay stable |
 | --- | --- | --- |
-| 1 · Application | Settings, Open3DScan identity, open/save, scene-object tabs and global controls. | Changing category must not change the active object or move the global controls. |
+| 1 · Application | Settings, Open3DScan identity, open/save and global controls. | Changing category must not change the active object or move the global controls. |
 | 2 · Workspace | One workspace anchor spans both lower rows. To its right, one selected category on the left; global tool search on the far right. | Category changes replace workflow groups, not search or the anchor. |
 | 3 · Operation | Core tools first, then secondary groups. Pinned commands appear in their own workflow group. Only utilities without a group use the right-hand favorites area. | Pinning may resize the regions, but hovering must not. Never wrap the action strip into a second row. |
 
@@ -20,7 +20,7 @@ The rules below apply to all workspaces in [the application shell](../../crates/
 
 | Element | Reference geometry | Implementation rule |
 | --- | --- | --- |
-| Global bar | 36 high | The Studio bar does not repeat the seven-step pipeline. Scene tabs request 146 × 24; truncate long names, show the full name on hover, scroll horizontally. Use project epoch and node ID, not text, as identity. |
+| Global bar | 36 high | The Studio bar does not repeat the seven-step pipeline. List objects in the left scene tree only, not as tabs in the global bar. Keep explicit tool source pickers independent. |
 | Mode anchor | 104 × 112 | One hit area, logo above the active workspace name. Menu: Scan, Studio, Export and the guarded calibration wizard. Separate the entire anchor with a full-height rule. |
 | Category and action rows | 32 + 80, ratio 1:2.5 | The horizontal divider starts to the right of the anchor. Search reserves 162 × 24, 12 from the right edge. Do not pack tabs against search to fill empty space. |
 | Group | `max(tile count, 1) × 104 + 14` wide | No equal-width columns. Inset the vertical group separators by 7 at both ends. Keep the footer accessible even for an empty favorites list. |
@@ -30,7 +30,7 @@ The rules below apply to all workspaces in [the application shell](../../crates/
 
 Use a subtle horizontal line for nested scope, a crisp line for major boundaries and inset lines between peer groups. **Do not add a card, gradient or shadow per tile.** Allocate geometry before painting state. Hover, active, focus, disabled reasons and stars must never change padding, icon size or text bounds.
 
-The minimum application viewport is 960 × 620. Below 1130 available points, collapse secondary global labels before sacrificing object tabs. Below 460 points of *tab-region* width, use icon-only tabs with full localized hover names. These thresholds refer to different rectangles. The workflow strip and favorites scroll independently; favorites take at most 43% of the action strip. Keep the anchor, search and footer targets reachable even when every tool is pinned.
+The minimum application viewport is 960 × 620. Below 1130 available points, collapse secondary global labels. Below 460 points of *tab-region* width, use icon-only tabs with full localized hover names. These thresholds refer to different rectangles. The workflow strip and favorites scroll independently; favorites take at most 43% of the action strip. Keep the anchor, search and footer targets reachable even when every tool is pinned.
 
 ## 2. Category and command placement
 
@@ -78,7 +78,7 @@ Solid requires one connected oriented shell without boundary, pinched vertices, 
 | Left sidebar | 316 wide, range 268–420 | Keep the scene tree above the inspector in Studio and Export. In Scan, prioritize transport over the collapsible scene tree. In docked mode place only the active inspector underneath, not a stack of all tools. With no operation, prompt for a tool. |
 | Floating inspector | Default 334 × 410, minimum 255 × 160 | One movable, non-modal `studio.operation` window. Keep its identity across title, tool and language changes. Leave viewport picking usable. Do not also render docked controls. |
 | Center | Remaining space | Vulkan viewport, camera controls, selection overlays and operation previews. |
-| Optional right panel | 296 wide, range 250–400 | Camera and distance HUD in Scan; feature tree outside Scan. Keep widths and scrolling independent. |
+| Optional right panel | 296 wide, range 250–400 | Camera and distance HUD in Scan; [feature tree](images/studio-trees.png) outside Scan. Match the left card, title, total count, group spacing, visibility controls and type badges. Place the deviation legend below measured and detected features. Keep widths and scrolling independent. |
 | Bottom | Status 26; console 150, range 90–340 | Keep transient status separate from scrollable diagnostics and job details. |
 
 ### Shared tool fields (docked and floating)

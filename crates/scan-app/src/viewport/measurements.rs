@@ -36,7 +36,13 @@ impl Element {
         let key = self.key(epoch);
         let on = !stale && self.shown(ui.ctx(), epoch);
         ui.push_id(key, |ui| {
-            ui.horizontal_top(|ui| {
+            let badge = match self {
+                Self::Plane(_) => ("PLN", ACCENT_CYAN),
+                Self::Wall(_) => ("CYL", crate::theme::STATUS_GREEN),
+                Self::Auto(..) => ("AUTO", crate::theme::STATUS_BLUE),
+            };
+            let id = ui.make_persistent_id("details");
+            crate::panels::scene_tree::feature_row(ui, id, &title.into(), badge, |ui| {
                 ui.add_enabled_ui(!stale, |ui| {
                     if icon_button(
                         ui,
@@ -54,12 +60,7 @@ impl Element {
                         ui.ctx().data_mut(|d| d.insert_temp(key, !on));
                     }
                 });
-                ui.vertical(|ui| {
-                    egui::CollapsingHeader::new(title.into())
-                        .id_salt(key)
-                        .show(ui, body);
-                });
-            })
+            }, body);
         });
     }
 }

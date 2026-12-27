@@ -22,15 +22,19 @@ pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut 
     let cylinder = tr("Zylinder", "Cylinder");
     let points = tr("Messpunkte", "points");
     ui.push_id(("features", snap.project_epoch), |ui| {
-        CollapsingHeader::new(tr("Projektbaum · Features", "Project tree · Features")).default_open(true).show(ui, |ui| {
+        super::card(ui, |ui| {
             let count = |plane| snap.feature_maps.iter().flat_map(|m| &m.regions)
                 .filter(|r| matches!(r.shape,scan_api::FeatureShape::Plane {..}) == plane).count();
             let planes = snap.datums.len()+count(true);
             let cylinders = snap.cylinder_measurements.len()+count(false);
-            if planes+cylinders>0 {legend(ui,snap.project_epoch,de);}
+            let primitives = snap.scene.iter().filter(|n| n.kind == SceneNodeKind::FittedPrimitive);
+            let other = primitives.clone().count();
+            super::tree_header(ui, tr("Projektbaum", "Project tree"), planes + cylinders + other);
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 3.0;
             CollapsingHeader::new(format!("{} ({planes})",tr("Ebenen","Planes")))
                 .id_salt("planes").default_open(true).show(ui, |ui| {
-                if planes == 0 { ui.small(tr("Keine Bezugsebenen","No datum planes")); }
+                if planes == 0 { ui.label(egui::RichText::new(tr("Keine Bezugsebenen", "No datum planes")).size(11.5).color(super::TEXT_MUTED)); }
                 detected(ui,snap,commands,true,de);
                 for d in &snap.datums {
                     let label=if d.needs_recompute {format!("{} · {stale}",d.name)} else {d.name.clone()};
@@ -46,7 +50,7 @@ pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut 
             });
             CollapsingHeader::new(format!("{} ({cylinders})",tr("Bohrungen / Zylinder","Bores / cylinders")))
                 .id_salt("walls").default_open(true).show(ui, |ui| {
-                if cylinders == 0 { ui.small(tr("Keine Zylindermessungen","No cylinder measurements")); }
+                if cylinders == 0 { ui.label(egui::RichText::new(tr("Keine Zylindermessungen", "No cylinder measurements")).size(11.5).color(super::TEXT_MUTED)); }
                 detected(ui,snap,commands,false,de);
                 for (i,m) in snap.cylinder_measurements.iter().enumerate() {
                     let diameter = 2. * m.radius_mm;
@@ -68,18 +72,37 @@ pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut 
                     });
                 }
             });
-            if snap.scene.iter().any(|n| n.kind == SceneNodeKind::FittedPrimitive) {
-                CollapsingHeader::new(tr("Weitere Formelemente","Other features")).default_open(true).show(ui, |ui| {
-                    for n in snap.scene.iter().filter(|n| n.kind == SceneNodeKind::FittedPrimitive) {
-                        ui.horizontal_top(|ui| {
-                            let icon = if n.visible {crate::icons::Icon::Eye} else {crate::icons::Icon::EyeOff};
-                            if super::icon_button(ui,icon,if n.visible {super::ACCENT_CYAN} else {super::TEXT_MUTED},tr("Sichtbarkeit umschalten","Toggle visibility")).clicked() {
-                                commands.push(UiCommand::Scene(SceneCmd::SetNodeVisible(n.id, !n.visible)));
-                            }
-                            CollapsingHeader::new(&n.name).id_salt(n.id.0).show(ui, |ui| source_button(ui, snap, n.id, commands,de));
-                        });
-                    }
-                });
+            if other > 0 {
+                CollapsingHeader::new(format!("{} ({other})", tr("Weitere Formelemente", "Other features")))
+                    .id_salt("primitives").default_open(true).show(ui, |ui| {
+                        for n in primitives {
+                            ui.push_id(n.id, |ui| {
+                                let mut toggle = false;
+                                super::feature_row(ui, ui.make_persistent_id("details"), &n.name,
+                                    ("PRM", super::STATUS_YELLOW), |ui| {
+                                        let icon = if n.visible { super::Icon::Eye } else { super::Icon::EyeOff };
+                                        toggle = super::icon_button(ui, icon,
+                                            if n.visible { super::ACCENT_CYAN } else { super::TEXT_DISABLED },
+                                            tr("Sichtbarkeit umschalten", "Toggle visibility")).clicked();
+                                    }, |ui| source_button(ui, snap, n.id, commands, de));
+                                if toggle {
+                                    commands.push(UiCommand::Scene(SceneCmd::SetNodeVisible(n.id, !n.visible)));
+                                }
+                            });
+                        }
+                    });
+            }
+            if planes + cylinders > 0 {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(super::WELL_BG)
+                    .stroke(egui::Stroke::new(1.0, super::BORDER_SUBTLE))
+                    .corner_radius(5)
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        legend(ui, snap.project_epoch, de);
+                    });
             }
         });
     });

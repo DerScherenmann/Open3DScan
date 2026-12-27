@@ -1787,7 +1787,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open3dscan-setup"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "libc",
 ]
@@ -2195,11 +2195,11 @@ dependencies = [
 
 [[package]]
 name = "scan-api"
-version = "0.1.0"
+version = "0.11.0"
 
 [[package]]
 name = "scan-app"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "scan-backend"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "flate2",
  "pollster",
@@ -2238,11 +2238,11 @@ dependencies = [
 
 [[package]]
 name = "scan-cal"
-version = "0.1.0"
+version = "0.11.0"
 
 [[package]]
 name = "scan-cli"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "scan-api",
  "scan-cal",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "scan-compute"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "scan-driver"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "scan-api",
  "scan-cal",
@@ -2277,18 +2277,18 @@ dependencies = [
 
 [[package]]
 name = "scan-geom"
-version = "0.1.0"
+version = "0.11.0"
 
 [[package]]
 name = "scan-io"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "scan-slam"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "rustc-hash 2.1.4",
  "scan-cal",

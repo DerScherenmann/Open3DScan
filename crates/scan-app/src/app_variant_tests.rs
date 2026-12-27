@@ -94,8 +94,19 @@ fn studio_tabs_and_favorites_keep_their_position_on_hover() {
     ] {
         app.stage = stage;
         let positions = |frame: Vec<(String, Pos2)>| {
+            for object in ["Result 11", "Result 12"] {
+                assert!(
+                    !frame.iter().any(|(t, p)| t.contains(object) && p.y < 36.0),
+                    "{object} duplicated in the global bar"
+                );
+                assert!(
+                    frame.iter().any(|(t, p)| t.contains(object) && p.y > 148.0 && p.x < 420.0),
+                    "{object} missing from the scene tree"
+                );
+            }
             [
                 "Open3DScan",
+                "Speichern",
                 "Cloud",
                 "Ausrichten",
                 "Netz",

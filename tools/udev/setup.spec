@@ -1,5 +1,5 @@
 Name: open3dscan-setup
-Version: 0.1.0
+Version: 0.11.0
 Release: 1
 Summary: Device-specific Polkit helper for Open3DScan
 License: Apache-2.0 OR MIT

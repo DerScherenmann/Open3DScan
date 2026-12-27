@@ -33,38 +33,6 @@ impl RaptorStudioApp {
     fn text(&self, (de, en): (&'static str, &'static str)) -> &'static str {
         self.settings.tr(de, en)
     }
-    pub(super) fn object_tabs(
-        &self,
-        ui: &mut Ui,
-        s: &AppStateSnapshot,
-        commands: &mut Vec<UiCommand>,
-        narrow: bool,
-    ) {
-        let width = (ui.available_width() - if narrow { 86. } else { 440. }).max(90.);
-        ui.allocate_ui(vec2(width, 26.), |ui| {
-            ScrollArea::horizontal()
-                .id_salt("objects")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for n in &s.scene {
-                            let active = s.active_node == Some(n.id);
-                            let tab = ui
-                                .push_id((s.project_epoch, n.id), |ui| {
-                                    ui.add_sized(
-                                        [146., 24.],
-                                        Button::new(&n.name).truncate().selected(active),
-                                    )
-                                })
-                                .inner;
-                            if tab.on_hover_text(&n.name).clicked() {
-                                commands.push(UiCommand::Scene(SceneCmd::SelectNode(Some(n.id))))
-                            }
-                        }
-                    });
-                });
-        });
-    }
     pub(super) fn scan_section(&self) -> Tool {
         self.ribbon.scan_tool.unwrap_or(Tool::CaptureMode)
     }
