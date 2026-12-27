@@ -266,6 +266,7 @@ impl Settings {
                         self.scanners.show(ui,snap,commands,de);
                     },
                     Page::Hardware=>self.setup.show(ui,snap,commands,de),
+                    Page::Storage=>ssd_options(ui, &mut self.draft),
                     Page::Performance=>{
                         ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
                         capture_options(ui, &mut self.draft.capture, de);
@@ -313,7 +314,7 @@ impl Settings {
             if self.page == Page::Scanner {
                 ui.small(t("Lokal pro Gerät", "Local to each device"));
             }
-            if matches!(self.page, Page::Look | Page::Gpu | Page::Performance | Page::Language)
+            if matches!(self.page, Page::Look | Page::Gpu | Page::Performance | Page::Storage | Page::Language)
                 && ui.button(t("Standardwerte", "Defaults")).clicked()
             {
                 let defaults = Preferences::default();
@@ -324,6 +325,10 @@ impl Settings {
                         self.draft.scale = defaults.scale;
                         self.draft.compact = defaults.compact;
                         self.draft.floating_tools = defaults.floating_tools;
+                    }
+                    Page::Storage => {
+                        self.draft.ssd_mode = defaults.ssd_mode;
+                        self.draft.ssd_gib = defaults.ssd_gib;
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
@@ -382,6 +387,51 @@ impl Settings {
         close
     }
 }
+
+fn ssd_options(ui: &mut Ui, draft: &mut Preferences) {
+    use crate::preferences::{SSD_GIB_RANGE, SsdMode};
+
+    let de = draft.language == Language::Deutsch;
+    let t = |a: &'static str, b: &'static str| if de { a } else { b };
+    ui.strong(t("SSD-Auslagerung & Wiederherstellung", "SSD offload & recovery"));
+    ui.label(t(
+        "Änderungen gelten nach dem Neustart von Open3DScan.",
+        "Changes take effect after restarting Open3DScan.",
+    ));
+    if let Some(mib) = std::env::var("OPEN3DSCAN_SSD_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let note = t("hat Vorrang vor dieser Einstellung.", "overrides this setting.");
+        ui.colored_label(STATUS_YELLOW, format!("OPEN3DSCAN_SSD_MIB={mib} {note}"));
+    }
+    ui.add_space(10.);
+    ui.radio_value(&mut draft.ssd_mode, SsdMode::Auto, t("Automatisch", "Automatic"));
+    ui.weak(t(
+        "Nutzt den verfügbaren Speicherplatz bis auf 8 GiB Sicherheitsreserve.",
+        "Uses available space but keeps 8 GiB free as a safety reserve.",
+    ));
+    ui.add_space(8.);
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(&mut draft.ssd_mode, SsdMode::Fixed, t("Feste Obergrenze", "Fixed limit"));
+        ui.add_enabled(
+            draft.ssd_mode == SsdMode::Fixed,
+            egui::DragValue::new(&mut draft.ssd_gib).range(SSD_GIB_RANGE).suffix(" GiB"),
+        )
+        .on_hover_text(t("Zum Eingeben klicken (1–65536 GiB)", "Click to enter a value (1–65536 GiB)"));
+    });
+    ui.weak(t(
+        "Vorhandene Sicherungen zählen mit. Auch hier gilt die Reserve von 8 GiB.",
+        "Existing backups count toward this limit. The 8 GiB reserve still applies.",
+    ));
+    ui.add_space(8.);
+    ui.radio_value(&mut draft.ssd_mode, SsdMode::Disabled, t("Deaktiviert", "Disabled"));
+    ui.weak(t(
+        "Keine neuen Schreibvorgänge für die Auslagerung oder Wiederherstellung. Vorhandene Sicherungen bleiben lesbar.",
+        "No new offload or recovery writes. Existing backups remain readable.",
+    ));
+}
+
 pub(crate) fn capture_options(ui: &mut Ui, profile: &mut scan_backend::CaptureProfile, de: bool) {
     use scan_backend::CaptureProfile;
     let t = |a: &'static str, b: &'static str| if de { a } else { b };

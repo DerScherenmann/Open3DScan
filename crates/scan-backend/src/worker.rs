@@ -90,11 +90,19 @@ impl WorkerBackend {
         Self::spawn(LiveScannerBackend::for_dashboard)
     }
 
+    pub fn for_dashboard_with_storage(limit_mib: Option<u64>) -> Self {
+        Self::spawn_with_storage(LiveScannerBackend::for_dashboard, limit_mib)
+    }
+
     pub fn new() -> Self {
         Self::spawn(LiveScannerBackend::new)
     }
 
     fn spawn(make_backend: impl FnOnce() -> LiveScannerBackend + Send + 'static) -> Self {
+        Self::spawn_with_storage(make_backend, Some(16384))
+    }
+
+    fn spawn_with_storage(make_backend: impl FnOnce() -> LiveScannerBackend + Send + 'static, _limit_mib: Option<u64>) -> Self {
         let (tx, requests) = mpsc::sync_channel(128);
         let (snapshots, rx) = mpsc::sync_channel(1);
         let preview_cam = Arc::new(AtomicU8::new(0));
@@ -105,6 +113,11 @@ impl WorkerBackend {
         let worker_preview_cam = Arc::clone(&preview_cam);
         let worker = std::thread::spawn(move || {
             let mut backend = make_backend();
+            #[cfg(not(test))]
+            if let Err(e) = scan_slam::ssd::initialize_with_limit(_limit_mib) {
+                backend.report_error(format!("SSD recovery disabled: {e}"));
+            }
+            let mut recovery = crate::live::recovery::Recovery::default();
             backend.capture_stop = stop_worker.clone();
             backend.async_capture_finish = true;
             backend.set_preview_camera_handle(worker_preview_cam);
@@ -130,10 +143,12 @@ impl WorkerBackend {
                 if matches!(request, Some(Request::Stop)) || stop_worker.1.load(Ordering::Acquire) {
                     break;
                 }
-                if stop_worker.take_pending()
-                    && let Err(error) = backend.send(UiCommand::Capture(CaptureCmd::StopScan))
-                {
-                    backend.report_error(error);
+                if stop_worker.take_pending() {
+                    let stop = UiCommand::Capture(CaptureCmd::StopScan);
+                    recovery.note(&stop);
+                    if let Err(error) = backend.send(stop) {
+                        backend.report_error(error);
+                    }
                 }
                 if let Some(Request::Command(c, queued, operation)) = request.as_ref() {
                     if matches!(c, UiCommand::Capture(CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::ToggleScan | CaptureCmd::ListenForStart(_)))
@@ -148,6 +163,9 @@ impl WorkerBackend {
                     let start = Instant::now();
                     let result = backend.send(c.clone());
                     trim.note(c);
+                    if result.is_ok() {
+                        recovery.note(c);
+                    }
                     if result.is_ok()
                         && matches!(
                             c,
@@ -177,10 +195,12 @@ impl WorkerBackend {
                 }
                 let now = Instant::now();
                 backend.tick((now - last).as_secs_f32());
+                recovery.tick_journal(&mut backend, now);
                 last = now;
                 if matches!(request, Some(Request::Snapshot)) {
                     let start = Instant::now();
                     let state = backend.snapshot();
+                    recovery.poll(&mut backend, &state);
                     if trim.take_due(&state) {
                         trim::release();
                     }

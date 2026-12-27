@@ -26,6 +26,7 @@ mod t2_sensor_stream_tests;
 #[cfg(feature = "experimental-t14")]
 pub mod derived_fusion;
 mod sources;
+mod undo_disk;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -141,6 +142,7 @@ pub fn handle_edit_cmd(
 
 #[derive(Clone)]
 pub(crate) struct SceneSnapshot {
+    cold: undo_disk::Assets,
     originals: originals::Originals,
     timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     label: String,
@@ -207,6 +209,7 @@ pub struct SceneStore {
     /// is not implemented yet: the mode is stored, persisted and displayed only.
     pub mesh_resolution: ResolutionMode,
     pub next_id: u64,
+    undo_disk: undo_disk::Worker,
     undo_stack: Vec<SceneSnapshot>,
     redo_stack: Vec<SceneSnapshot>,
 }
@@ -370,6 +373,7 @@ impl SceneStore {
         label: impl Into<String>,
     ) -> SceneSnapshot {
         SceneSnapshot {
+            cold: undo_disk::Assets::default(),
             originals: self.originals.clone(),
             timelines: self.timelines.clone(),
             label: label.into(),
@@ -405,6 +409,7 @@ impl SceneStore {
         }
         self.redo_stack.clear();
         self.sync_history_flags(state);
+        self.poll_undo_disk();
     }
 
     fn clear_smoothing_preview(&mut self, state: &mut AppStateSnapshot) {
@@ -470,27 +475,39 @@ impl SceneStore {
     }
 
     pub fn undo(&mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
-            return false;
+        let prev = match undo_disk::pop(&mut self.undo_stack) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return false,
+            Err(e) => {
+                push_log(state, events, LogLevel::Error, format!("Cannot undo: {e}"));
+                return false;
+            }
         };
         let label = prev.label.clone();
         let current = self.capture_snapshot(state, label.clone());
         self.redo_stack.push(current);
         self.restore_snapshot(prev, state, events);
         self.sync_history_flags(state);
+        self.poll_undo_disk();
         push_log(state, events, LogLevel::Info, format!("Undid: {label}"));
         true
     }
 
     pub fn redo(&mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
-            return false;
+        let next = match undo_disk::pop(&mut self.redo_stack) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return false,
+            Err(e) => {
+                push_log(state, events, LogLevel::Error, format!("Cannot redo: {e}"));
+                return false;
+            }
         };
         let label = next.label.clone();
         let current = self.capture_snapshot(state, label.clone());
         self.undo_stack.push(current);
         self.restore_snapshot(next, state, events);
         self.sync_history_flags(state);
+        self.poll_undo_disk();
         push_log(state, events, LogLevel::Info, format!("Redid: {label}"));
         true
     }

@@ -39,7 +39,7 @@ fn binding(id: &ScannerId, cal: &ScannerCalibration) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn markers_from(holes: &[MarkerHole]) -> Vec<DetectedMarker> {
+pub(super) fn markers_from(holes: &[MarkerHole]) -> Vec<DetectedMarker> {
     holes
         .iter()
         .map(|m| DetectedMarker {

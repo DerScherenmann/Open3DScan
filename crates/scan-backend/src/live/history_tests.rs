@@ -236,6 +236,8 @@ fn density_balance_real_project() {
 #[test]
 #[ignore = "SCAN_BLUE_RAW and SCAN_BLUE_START_US: calibrated seven-line recording with visible markers"]
 fn timeline_real_recording() {
+    let ssd = std::env::var_os("OPEN3DSCAN_SSD_DIR").is_some();
+    if ssd { scan_slam::ssd::initialize().unwrap(); }
     let mut b = LiveScannerBackend::offline();
     let plus = std::env::var_os("SCAN_LASER_PLUS").is_some();
     let mut elapsed = Vec::new();
@@ -342,6 +344,17 @@ fn timeline_real_recording() {
             b.store.clouds[&id].markers.len()
         );
         assert!(t.frames > old_len && t.cursor == t.frames);
+        if ssd {
+            let journal = b.store.timelines[&id].lock().unwrap().checkpoint().unwrap().unwrap();
+            let mut recovered = LiveScannerBackend::offline();
+            recovered.send_inner(UiCommand::Project(ProjectCmd::OpenProject(journal.clone()))).unwrap();
+            let restored = recovered.snapshot().timelines[0].clone();
+            assert_eq!(restored.cursor, t.cursor);
+            assert_eq!(restored.frames, t.frames);
+            let target = recovered.state.active_node.unwrap();
+            assert_eq!(recovered.store.clouds[&target].positions, b.store.clouds[&id].positions);
+            eprintln!("SSD restored {} frames, journal bytes={}", restored.frames, journal.metadata().unwrap().len());
+        }
         assert!(t.steps.iter().all(|s| s.laser.is_some() == plus));
         if plus {
             assert!(t.steps.iter().all(|s| s.laser.unwrap().counts.iter().sum::<u32>() > 0));

@@ -8,9 +8,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod balance;
+mod journal;
 #[cfg(test)]
 mod tests;
-mod balance;
 
 pub(crate) type Shared = Arc<Mutex<Timeline>>;
 pub(crate) struct Stamp {
@@ -31,7 +32,8 @@ pub(crate) struct LaserDetail {
 
 impl LaserDetail {
     pub(crate) fn valid(&self, n: usize) -> bool {
-        self.ids.len() == n && self.ids.iter().all(|&id| id < 7)
+        self.ids.len() == n
+            && self.ids.iter().all(|&id| id < 7)
             && self.pose.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
             && self.marker_rms_mm.is_none_or(|v| (0.0..=1e6).contains(&v))
     }
@@ -70,6 +72,7 @@ pub(crate) struct Timeline {
     pub cursor: usize,
     pub geometry: [u8; 32],
     preview: std::sync::OnceLock<Arc<Vec<scan_api::ScanStep>>>,
+    journal: journal::Journal,
 }
 
 impl Timeline {
@@ -83,6 +86,7 @@ impl Timeline {
             cursor: 0,
             geometry: [0; 32],
             preview: Default::default(),
+            journal: Default::default(),
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -108,6 +112,7 @@ impl Timeline {
             laser,
         }));
         self.cursor = self.frames.len();
+        let _ = self.enqueue(false); // journal_error retains failures for the UI
     }
     pub fn preview(&self) -> Arc<Vec<scan_api::ScanStep>> {
         self.preview
@@ -154,6 +159,9 @@ impl Timeline {
         Ok(path)
     }
     pub fn rebuild(&self, cursor: usize) -> Result<TsdfVolume, String> {
+        self.rebuild_bounded(cursor, usize::MAX)
+    }
+    pub(crate) fn rebuild_bounded(&self, cursor: usize, budget: usize) -> Result<TsdfVolume, String> {
         let mut v = TsdfVolume::new(self.voxel);
         v.set_metric_noise(self.noise == NoiseFilter::Adaptive);
         for (_, f) in self.path(cursor)? {
@@ -169,6 +177,9 @@ impl Timeline {
                 self.trunc,
             )
             .map_err(|e| e.to_string())?;
+            if v.chunk_bytes() > budget {
+                return Err("Speicherbudget für Wiederherstellung überschritten".into());
+            }
         }
         Ok(v)
     }
@@ -193,63 +204,214 @@ pub(crate) fn pack(source: &[u8], t: &Timeline) -> io::Result<Vec<u8>> {
         128 * 1024,
         ZlibEncoder::new(magic.to_vec(), Compression::fast()),
     );
-    z.write_all(&t.binding)?;
-    z.write_all(&t.geometry)?;
-    z.write_all(&t.voxel.to_le_bytes())?;
-    z.write_all(&t.trunc.to_le_bytes())?;
-    z.write_all(&[match t.noise {
-        NoiseFilter::Off => 0,
-        NoiseFilter::Classic => 1,
-        NoiseFilter::Adaptive => 2,
-        NoiseFilter::Strict => 3,
-    }])?;
-    z.write_all(&(t.cursor as u32).to_le_bytes())?;
-    z.write_all(&(t.frames.len() as u32).to_le_bytes())?;
+    Header::from(t).write(&mut z)?;
     for f in &t.frames {
-        if f.points.len() > 1_000_000
-            || f.markers.len() > 65535
-            || f.rays.len() != f.points.len()
-            || f.colors.as_ref().is_some_and(|c| c.len() != f.points.len())
-        {
-            return Err(bad());
-        }
-        z.write_all(&(f.parent as u32).to_le_bytes())?;
-        z.write_all(&f.timestamp.to_le_bytes())?;
-        z.write_all(&[u8::from(f.prune), u8::from(f.colors.is_some())])?;
-        z.write_all(&(f.points.len() as u32).to_le_bytes())?;
-        z.write_all(&(f.markers.len() as u16).to_le_bytes())?;
-        for v in f.points.iter().chain(&f.rays).flatten() {
-            z.write_all(&v.to_le_bytes())?;
-        }
-        if let Some(colors) = &f.colors {
-            z.write_all(colors.as_flattened())?;
-        }
-        if extended {
-            z.write_all(&[u8::from(f.laser.is_some())])?;
-            if let Some(d) = &f.laser {
-                if !d.valid(f.points.len()) { return Err(bad()); }
-                for v in d.pose { z.write_all(&v.to_le_bytes())?; }
-                z.write_all(&[u8::from(d.marker_rms_mm.is_some())])?;
-                if let Some(v) = d.marker_rms_mm { z.write_all(&v.to_le_bytes())?; }
-                z.write_all(&d.ids)?;
-            }
-        }
-        for m in &f.markers {
-            for v in m
-                .center_mm
-                .into_iter()
-                .chain(m.normal)
-                .chain([m.inner_diameter_mm])
-            {
-                z.write_all(&v.to_le_bytes())?;
-            }
-        }
+        write_frame(&mut z, f, extended)?;
     }
     z.write_all(&(source.len() as u64).to_le_bytes())?;
     z.write_all(source)?;
     let mut out = z.into_inner().map_err(|e| e.into_error())?.finish()?;
     out.extend_from_slice(if extended { b"ENDTIME2" } else { b"ENDTIME1" });
     Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    binding: [u8; 32],
+    geometry: [u8; 32],
+    voxel: f32,
+    trunc: f32,
+    noise: NoiseFilter,
+    cursor: usize,
+    count: usize,
+}
+
+impl From<&Timeline> for Header {
+    fn from(t: &Timeline) -> Self {
+        Self {
+            binding: t.binding,
+            geometry: t.geometry,
+            voxel: t.voxel,
+            trunc: t.trunc,
+            noise: t.noise,
+            cursor: t.cursor,
+            count: t.frames.len(),
+        }
+    }
+}
+
+impl Header {
+    fn write(self, z: &mut impl Write) -> io::Result<()> {
+        let t = self;
+        z.write_all(&t.binding)?;
+        z.write_all(&t.geometry)?;
+        z.write_all(&t.voxel.to_le_bytes())?;
+        z.write_all(&t.trunc.to_le_bytes())?;
+        z.write_all(&[match t.noise {
+            NoiseFilter::Off => 0,
+            NoiseFilter::Classic => 1,
+            NoiseFilter::Adaptive => 2,
+            NoiseFilter::Strict => 3,
+        }])?;
+        z.write_all(&(t.cursor as u32).to_le_bytes())?;
+        z.write_all(&(t.count as u32).to_le_bytes())?;
+        Ok(())
+    }
+
+    fn read(mut r: &mut impl Read) -> io::Result<Self> {
+        let binding = bytes(&mut r)?;
+        let geometry = bytes(&mut r)?;
+        let voxel = f32::from_le_bytes(bytes(&mut r)?);
+        let trunc = f32::from_le_bytes(bytes(&mut r)?);
+        if !(0.02..=2.).contains(&voxel) || !(0.5..=8.).contains(&trunc) {
+            return Err(bad());
+        }
+        let noise = match bytes::<1>(&mut r)?[0] {
+            0 => NoiseFilter::Off,
+            1 => NoiseFilter::Classic,
+            2 => NoiseFilter::Adaptive,
+            3 => NoiseFilter::Strict,
+            _ => return Err(bad()),
+        };
+        let cursor = u32::from_le_bytes(bytes(&mut r)?) as usize;
+        let count = u32::from_le_bytes(bytes(&mut r)?) as usize;
+        if count > MAX_FRAMES || cursor > count || (count != 0 && cursor == 0) {
+            return Err(bad());
+        }
+        Ok(Self {
+            binding,
+            geometry,
+            voxel,
+            trunc,
+            noise,
+            cursor,
+            count,
+        })
+    }
+}
+
+fn write_frame(z: &mut impl Write, f: &Frame, extended: bool) -> io::Result<()> {
+    if f.points.len() > 1_000_000
+        || f.markers.len() > 65535
+        || f.rays.len() != f.points.len()
+        || f.colors.as_ref().is_some_and(|c| c.len() != f.points.len())
+    {
+        return Err(bad());
+    }
+    z.write_all(&(f.parent as u32).to_le_bytes())?;
+    z.write_all(&f.timestamp.to_le_bytes())?;
+    z.write_all(&[u8::from(f.prune), u8::from(f.colors.is_some())])?;
+    z.write_all(&(f.points.len() as u32).to_le_bytes())?;
+    z.write_all(&(f.markers.len() as u16).to_le_bytes())?;
+    for v in f.points.iter().chain(&f.rays).flatten() {
+        z.write_all(&v.to_le_bytes())?;
+    }
+    if let Some(colors) = &f.colors {
+        z.write_all(colors.as_flattened())?;
+    }
+    if extended {
+        z.write_all(&[u8::from(f.laser.is_some())])?;
+        if let Some(d) = &f.laser {
+            if !d.valid(f.points.len()) {
+                return Err(bad());
+            }
+            for v in d.pose {
+                z.write_all(&v.to_le_bytes())?;
+            }
+            z.write_all(&[u8::from(d.marker_rms_mm.is_some())])?;
+            if let Some(v) = d.marker_rms_mm {
+                z.write_all(&v.to_le_bytes())?;
+            }
+            z.write_all(&d.ids)?;
+        }
+    }
+    for m in &f.markers {
+        for v in m
+            .center_mm
+            .into_iter()
+            .chain(m.normal)
+            .chain([m.inner_diameter_mm])
+        {
+            z.write_all(&v.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_frame(mut r: &mut impl Read, i: usize, extended: bool) -> io::Result<Frame> {
+    let parent = u32::from_le_bytes(bytes(&mut r)?) as usize;
+    if parent > i || (i != 0 && parent == 0) {
+        return Err(bad());
+    }
+    let timestamp = i64::from_le_bytes(bytes(&mut r)?);
+    let prune = flag(&mut r)?;
+    let colored = flag(&mut r)?;
+    let n = u32::from_le_bytes(bytes(&mut r)?) as usize;
+    let m = u16::from_le_bytes(bytes(&mut r)?) as usize;
+    if n == 0 || n > 1_000_000 {
+        return Err(bad());
+    }
+    let points = (0..n)
+        .map(|_| xyz(&mut r))
+        .collect::<io::Result<Vec<_>>>()?;
+    let rays = (0..n)
+        .map(|_| xyz(&mut r))
+        .collect::<io::Result<Vec<_>>>()?;
+    let colors = if colored {
+        let mut v = vec![[0; 3]; n];
+        r.read_exact(v.as_flattened_mut())?;
+        Some(v)
+    } else {
+        None
+    };
+    let laser = if extended && flag(&mut r)? {
+        let mut pose = [0.; 12];
+        for v in &mut pose {
+            *v = scalar(&mut r)?;
+        }
+        let marker_rms_mm = if flag(&mut r)? {
+            Some(scalar(&mut r)?)
+        } else {
+            None
+        };
+        let mut ids = vec![0; n];
+        r.read_exact(&mut ids)?;
+        let d = LaserDetail {
+            pose,
+            marker_rms_mm,
+            ids,
+        };
+        if !d.valid(n) {
+            return Err(bad());
+        }
+        Some(Box::new(d))
+    } else {
+        None
+    };
+    let mut markers = Vec::new();
+    for _ in 0..m {
+        let center_mm = xyz(&mut r)?;
+        let normal = xyz(&mut r)?;
+        let inner_diameter_mm = scalar(&mut r)?;
+        if !(0.5..=20.).contains(&inner_diameter_mm) {
+            return Err(bad());
+        }
+        markers.push(MarkerHole {
+            center_mm,
+            normal,
+            inner_diameter_mm,
+        });
+    }
+    Ok(Frame {
+        parent,
+        timestamp,
+        prune,
+        points,
+        rays,
+        colors,
+        markers,
+        laser,
+    })
 }
 
 fn bytes<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
@@ -282,78 +444,19 @@ pub(crate) fn unpack(data: &[u8]) -> io::Result<(Vec<u8>, Timeline)> {
         .and_then(|b| b.strip_suffix(if extended { b"ENDTIME2" } else { b"ENDTIME1" }))
         .ok_or_else(bad)?;
     let mut r = io::BufReader::new(ZlibDecoder::new(payload).take(MAX_SOURCE * 2));
-    let binding = bytes(&mut r)?;
-    let geometry = bytes(&mut r)?;
-    let voxel = f32::from_le_bytes(bytes(&mut r)?);
-    let trunc = f32::from_le_bytes(bytes(&mut r)?);
-    if !(0.02..=2.).contains(&voxel) || !(0.5..=8.).contains(&trunc) {
-        return Err(bad());
-    }
-    let noise = match bytes::<1>(&mut r)?[0] {
-        0 => NoiseFilter::Off,
-        1 => NoiseFilter::Classic,
-        2 => NoiseFilter::Adaptive,
-        3 => NoiseFilter::Strict,
-        _ => return Err(bad()),
-    };
-    let cursor = u32::from_le_bytes(bytes(&mut r)?) as usize;
-    let count = u32::from_le_bytes(bytes(&mut r)?) as usize;
-    if count > MAX_FRAMES || cursor > count || (count != 0 && cursor == 0) {
-        return Err(bad());
-    }
+    let Header {
+        binding,
+        geometry,
+        voxel,
+        trunc,
+        noise,
+        cursor,
+        count,
+    } = Header::read(&mut r)?;
     let mut t = Timeline::new(voxel, trunc, binding, noise);
     t.geometry = geometry;
     for i in 0..count {
-        t.cursor = u32::from_le_bytes(bytes(&mut r)?) as usize;
-        if t.cursor > i || (i != 0 && t.cursor == 0) {
-            return Err(bad());
-        }
-        let timestamp = i64::from_le_bytes(bytes(&mut r)?);
-        let prune = flag(&mut r)?;
-        let colored = flag(&mut r)?;
-        let n = u32::from_le_bytes(bytes(&mut r)?) as usize;
-        let m = u16::from_le_bytes(bytes(&mut r)?) as usize;
-        if n == 0 || n > 1_000_000 {
-            return Err(bad());
-        }
-        let points = (0..n)
-            .map(|_| xyz(&mut r))
-            .collect::<io::Result<Vec<_>>>()?;
-        let rays = (0..n)
-            .map(|_| xyz(&mut r))
-            .collect::<io::Result<Vec<_>>>()?;
-        let colors = if colored {
-            let mut v = vec![[0; 3]; n];
-            r.read_exact(v.as_flattened_mut())?;
-            Some(v)
-        } else {
-            None
-        };
-        let laser = if extended && flag(&mut r)? {
-            let mut pose = [0.; 12];
-            for v in &mut pose { *v = scalar(&mut r)?; }
-            let marker_rms_mm = if flag(&mut r)? { Some(scalar(&mut r)?) } else { None };
-            let mut ids = vec![0; n];
-            r.read_exact(&mut ids)?;
-            let d = LaserDetail { pose, marker_rms_mm, ids };
-            if !d.valid(n) { return Err(bad()); }
-            Some(Box::new(d))
-        } else { None };
-        let mut markers = Vec::new();
-        for _ in 0..m {
-            let center_mm = xyz(&mut r)?;
-            let normal = xyz(&mut r)?;
-            let inner_diameter_mm = scalar(&mut r)?;
-            if !(0.5..=20.).contains(&inner_diameter_mm) {
-                return Err(bad());
-            }
-            markers.push(MarkerHole {
-                center_mm,
-                normal,
-                inner_diameter_mm,
-            });
-        }
-        t.push(timestamp, prune, points, rays, colors, markers, laser);
+        t.frames.push(Arc::new(read_frame(&mut r, i, extended)?));
     }
     t.cursor = cursor;
     let len = u64::from_le_bytes(bytes(&mut r)?);

@@ -8,6 +8,7 @@
 //!   (when supported by the driver's capabilities).
 
 pub(crate) mod history;
+pub(crate) mod recovery;
 #[cfg(test)]
 mod history_tests;
 
@@ -169,6 +170,7 @@ pub struct LiveScannerBackend {
     state: AppStateSnapshot,
     events: Vec<BackendEvent>,
     store: SceneStore,
+    pub(crate) checkpoint_after_stop: bool,
     registry: ScannerRegistry,
     discovered: Vec<DiscoveredScanner>,
     device: Option<DiscoveredScanner>,
@@ -355,6 +357,7 @@ impl LiveScannerBackend {
             state: AppStateSnapshot::default(),
             events: Vec::new(),
             store: SceneStore::new(),
+            checkpoint_after_stop: false,
             registry: ScannerRegistry::with_builtin_drivers(),
             discovered: Vec::new(),
             device: None,
@@ -2503,7 +2506,13 @@ impl LiveScannerBackend {
                     return Err("Aufnahme oder Oberfläche wird noch abgeschlossen".into());
                 }
                 let epoch=self.state.project_epoch;
-                handle_project_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
+                if let scan_api::ProjectCmd::OpenProject(path) = &cmd
+                    && path.extension().is_some_and(|ext| ext == "o3dt")
+                {
+                    self.restore_journal(path)?;
+                } else {
+                    handle_project_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
+                }
                 if self.state.project_epoch!=epoch {
                     self.active_scan_node=None;
                     self.clear_tracking_aids();
@@ -2700,6 +2709,10 @@ impl LiveScannerBackend {
                             cells,
                         });
                     self.apply_surface(mesh);
+                    if self.session.is_none() {
+                        self.checkpoint_after_stop = true;
+                        self.sync_scan_journal(id);
+                    }
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {

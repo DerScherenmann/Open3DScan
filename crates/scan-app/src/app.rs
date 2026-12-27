@@ -74,6 +74,7 @@ enum ProjectDialogMode {
 }
 
 struct ProjectDialog {
+    recovery: Vec<PathBuf>,
     mode: ProjectDialogMode,
     path: String,
     epoch: u64,
@@ -401,6 +402,18 @@ impl RaptorStudioApp {
             return;
         }
         self.project_dialog = Some(ProjectDialog {
+            recovery: if mode == ProjectDialogMode::Open {
+                let mut entries: Vec<_> = scan_slam::ssd::recovery_directory()
+                    .and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten()
+                    .filter_map(|entry| {
+                        let entry = entry.ok()?;
+                        let path = entry.path();
+                        if !matches!(path.extension()?.to_str()?, "o3dp" | "o3dt") || !entry.file_type().ok()?.is_file() { return None; }
+                        Some((entry.metadata().ok()?.modified().ok()?, path))
+                    }).collect();
+                entries.sort_unstable_by(|a,b| b.cmp(a));
+                entries.into_iter().map(|(_,path)| path).collect()
+            } else { Vec::new() },
             suggested_full_path: default_path.clone(),
             suggested_compact_path: {
                 let mut path = PathBuf::from(&default_path);
@@ -460,6 +473,21 @@ impl RaptorStudioApp {
                     }
                 } else {
                     ui.label(tr("Gespeichertes .raptor-proj-Projekt öffnen.", "Open a saved .raptor-proj project."));
+                    if !dlg.recovery.is_empty() {
+                        ui.separator();
+                        ui.strong(tr("Wiederherstellung · Neueste zuerst", "Recovery · Newest first"));
+                        ui.small(tr("Sicherung auswählen und als neues Projekt speichern.", "Choose a backup, then save as a new project."));
+                        egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                            for path in &dlg.recovery {
+                                let kind = if path.extension().is_some_and(|s| s == "o3dt") { tr("Scan", "Scan") } else { tr("Projekt", "Project") };
+                                let label = format!("{kind} · {}", path.file_name().unwrap_or_default().to_string_lossy());
+                                if ui.selectable_label(std::path::Path::new(&dlg.path) == path, label).on_hover_text(path.display().to_string()).clicked() {
+                                    dlg.path = path.display().to_string();
+                                    dlg.path_edited = true;
+                                }
+                            }
+                        });
+                    }
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1039,6 +1067,7 @@ fn native_project_file_dialog(save: bool, current: &str) -> Option<String> {
         zenity.arg(format!("--filename={}", current.trim()));
     }
     zenity.arg("--file-filter=Raptor Project (*.raptor-proj) | *.raptor-proj");
+    if !save { zenity.arg("--file-filter=Open3DScan Recovery | *.o3dp *.o3dt"); }
     zenity.arg("--file-filter=All files | *");
     if let Ok(out) = zenity.output()
         && out.status.success()
@@ -1060,7 +1089,7 @@ fn native_project_file_dialog(save: bool, current: &str) -> Option<String> {
     } else {
         current.trim()
     });
-    kdialog.arg("*.raptor-proj|Raptor Project");
+    kdialog.arg(if save { "*.raptor-proj|Raptor Project" } else { "*.raptor-proj *.o3dp *.o3dt|Open3DScan" });
     if let Ok(out) = kdialog.output()
         && out.status.success()
     {
