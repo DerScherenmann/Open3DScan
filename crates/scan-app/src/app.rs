@@ -57,7 +57,7 @@ fn transport(cmd: &UiCommand) -> bool {
     matches!(cmd, UiCommand::Capture(
         CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::PauseScan
         | CaptureCmd::ToggleScan | CaptureCmd::StopScan | CaptureCmd::SeekScan { .. }
-        | CaptureCmd::ToggleRawRecording(_)
+        | CaptureCmd::ToggleRawRecording(_) | CaptureCmd::ListenForStart(_)
     ))
 }
 
@@ -294,7 +294,8 @@ impl RaptorStudioApp {
         commands: &mut Vec<UiCommand>,
         fit_node: &mut Option<scan_api::SceneNodeId>,
     ) {
-        if ctx.egui_wants_keyboard_input() {
+        // The popup processes Escape later in this frame, after global shortcuts.
+        if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let has_cloud = snap
@@ -809,8 +810,8 @@ impl eframe::App for RaptorStudioApp {
         }
 
         // 4. Left Studio Sidebar: Anchored Scene Outliner (top) + Scrollable Stage Inspector (bottom)
-        use ribbon::catalog::Tool::{FusionCloud, Generate, Reconstruct};
-        let whole_cloud = matches!(self.inspected_tool(), Some(FusionCloud | Generate | Reconstruct));
+        use ribbon::catalog::Tool::{FusionCloud, Generate, Reconstruct, SmoothFusion};
+        let whole_cloud = matches!(self.inspected_tool(), Some(FusionCloud | Generate | Reconstruct | SmoothFusion));
         let sidebar_frame = Frame::new()
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -889,13 +890,20 @@ impl eframe::App for RaptorStudioApp {
         // 6. Full-Bleed Center 3D Vulkan Viewport
         self.viewport.german = self.settings.saved.language == crate::preferences::Language::Deutsch;
         let tool = self.inspected_tool();
-        self.viewport.whole_cloud_tool = matches!(tool, Some(FusionCloud | Generate | Reconstruct));
+        self.viewport.whole_cloud_tool = matches!(tool, Some(FusionCloud | Generate | Reconstruct | SmoothFusion));
         let viewport_commands = commands.len();
         let show_selection_tools = self.stage != WorkflowStage::Scan;
         // Only replace the display buffer, never the source used by commands.
-        if tool != Some(FusionCloud) || !self.edit_panel.show_fusion(&snap) {
+        self.viewport.offline_preview = match tool {
+            Some(SmoothFusion) => self.mesh_panel.smoothing_source(&snap),
+            Some(FusionCloud) => self.edit_panel.fusion_source(&snap),
+            _ => None,
+        }.filter(|&source| Some(source) != snap.active_node || selected_points == 0);
+        if self.viewport.offline_preview.is_none() || tool != Some(FusionCloud) || !self.edit_panel.show_fusion(&snap) {
             snap.fusion_preview = None;
-        } else {
+        }
+        if self.viewport.offline_preview.is_some() {
+            if tool == Some(SmoothFusion) { self.mesh_panel.show_smoothing(&mut snap); }
             snap.selection_tool = SelectionTool::None;
         }
         if !show_selection_tools { self.scan_panel.preview_timeline(&mut snap); }
@@ -934,6 +942,12 @@ impl eframe::App for RaptorStudioApp {
             self.settings.begin_scanners();
         }
         self.settings.show(ui.ctx(), &snap, &mut commands);
+        if self.stage != WorkflowStage::Scan || self.settings.open || self.wizard.open {
+            commands.retain(|c| !matches!(c, UiCommand::Capture(CaptureCmd::ListenForStart(_))));
+            if snap.device.idle_start_seconds > 0 {
+                commands.push(UiCommand::Capture(CaptureCmd::CancelStartListener));
+            }
+        }
         if self.settings.take_calibration_imported() {
             self.scan_panel.calibrations.invalidate();
         }

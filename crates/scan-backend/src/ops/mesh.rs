@@ -10,6 +10,11 @@ pub(super) mod archive_codec;
 mod safety;
 mod components;
 mod holes;
+pub(super) mod fusion;
+#[cfg(test)]
+mod solid_tests;
+#[cfg(test)]
+pub(super) mod fusion_tests;
 #[cfg(feature = "experimental-t14")]
 mod measured;
 
@@ -265,8 +270,8 @@ pub(crate) fn dispatch_mesh_job(
     let (cmd, hole_limit) = match cmd {
         MeshCmd::PartMesh { source, goals, topology, method, max_perimeter_mm, solid, .. } => {
             offline(state.project_epoch)?;
-            if state.active_node != Some(source) || state.recording_raw
-                || !state.scene.iter().any(|n| n.id == source && n.visible && !n.locked && n.kind == SceneNodeKind::PointCloud)
+            if !store.input_allowed(state, source) || state.recording_raw
+                || !state.scene.iter().any(|n| n.id == source && !n.locked && n.kind == SceneNodeKind::PointCloud)
                 || store.clouds.get(&source).is_none_or(|c| c.selected.contains(&true)) {
                 return Err("Sichtbare Punktwolke ohne Teilauswahl wählen".into());
             }
@@ -290,6 +295,51 @@ pub(crate) fn dispatch_mesh_job(
         other => (other,None),
     };
     let cmd = match cmd {
+        MeshCmd::SmoothFusion { .. } | MeshCmd::SolidCopy { .. } if state.recording_raw => {
+            return Err("RAW-Aufnahme vor der Offline-Verarbeitung beenden".into());
+        }
+        MeshCmd::SmoothFusion { source, project_epoch, recipe, action } => {
+            offline(project_epoch)?;
+            return fusion::handle(store, state, events, source, recipe, action);
+        }
+        MeshCmd::SolidCopy { target, project_epoch, grid_mm, base_mm, trim_mm, keep, gap_mm, preserve, pca, end_arc } => {
+            offline(project_epoch)?;
+            let mut node = state.scene.iter().find(|n| n.id == target && !n.locked && n.visible
+                && n.kind == SceneNodeKind::Mesh && state.active_node == Some(target))
+                .ok_or("Sichtbares, entsperrtes Netz auswählen")?.clone();
+            store.next_id.checked_add(1).ok_or("Node ID capacity exhausted")?;
+            let source = store.meshes.get(&target).ok_or("Netz fehlt")?;
+            let mut faces = source.indices.clone();
+            if let Some(quads) = &source.quad_indices {
+                for &[a,b,c,d] in quads { faces.extend([[a,b,c],[a,c,d]]); }
+            }
+            let settings = scan_geom::solid_copy::Settings { grid_mm, base_mm, trim_mm, keep, gap_mm, preserve, pca, end_arc };
+            let ((positions,indices),report) = scan_geom::solid_copy::reconstruct(&source.positions,&faces,&settings)?;
+            node.vertex_count = positions.len();
+            node.triangle_count = indices.len();
+            node.bounds_mm = compute_bounds(&positions);
+            let mesh = Arc::new(MeshBuffer {
+                normals: scan_geom::recompute_normals(&positions,&indices),
+                uvs: compute_planar_uvs(&positions), colors_rgba: vec![[164,190,204,255];positions.len()],
+                positions, indices, revision: 1, ..Default::default()
+            });
+            let before = store.capture_snapshot(state, "Körper als Kopie");
+            let id = store.alloc_id();
+            node.id = id;
+            node.name = format!("{} · Körper {} (rekonstruiert)",node.name,id.0);
+            store.meshes.insert(id,mesh);
+            state.scene.iter_mut().find(|n| n.id == target).unwrap().visible = false;
+            state.scene.push(node);
+            state.active_node = Some(id);
+            state.selected_archived_variant = None;
+            state.selected_archive_detail = None;
+            state.shading_mode = ShadingMode::Solid;
+            store.push_undo(before,state);
+            events.push(BackendEvent::NodeUpdated(target));
+            events.push(BackendEvent::NodeCreated(id));
+            push_log(state,events,LogLevel::Info,format!("Körper {} · {report}",id.0));
+            return Ok(());
+        }
         MeshCmd::RepairCopy { target, project_epoch } => {
             offline(project_epoch)?;
             let mut node = state.scene.iter().find(|n| n.id == target && !n.locked && n.visible
@@ -379,6 +429,7 @@ pub(crate) fn dispatch_mesh_job(
         MeshCmd::FusionApply(r) => return super::fusion::apply(store, state, events, r, None),
         MeshCmd::FusionModel(r, rev) => return super::fusion::apply(store, state, events, r, Some(rev)),
         MeshCmd::WithHoleLimit { .. } | MeshCmd::PartMesh { .. } => unreachable!(),
+        MeshCmd::SmoothFusion { .. } | MeshCmd::SolidCopy { .. } => unreachable!(),
         MeshCmd::RepairCopy { .. } | MeshCmd::Precision { .. } | MeshCmd::FeatureMesh { .. } | MeshCmd::DetectFeatures { .. } | MeshCmd::RemoveFeatures { .. } => unreachable!(),
         MeshCmd::DetachPrecision { project_epoch, index, expected } => {
             if state.project_epoch != project_epoch || state.precision_history.get(index) != Some(&expected) {
@@ -580,8 +631,8 @@ pub(crate) fn dispatch_mesh_job(
                 .transpose()
                 .map_err(|e| format!("Decode frozen retained sources failed: {e}"))?;
             let retained_sources = frozen_decoded.as_deref().unwrap_or(&[]);
-            let rich_retained = !retained_sources.is_empty()
-                && retained_sources.iter().all(|source| source.original);
+            use super::sources::ArchiveInput;
+            let archive_input = ArchiveInput::classify(retained_sources);
             let fusion = super::fusion::recipe(store, source);
             let src = if let Some(record) = fusion {
                 let (mesh, voxel) = super::fusion::extract(retained_sources, record, slam_topology(topology_api))?;
@@ -877,7 +928,7 @@ pub(crate) fn dispatch_mesh_job(
                 deviation_observed_count: dev_sorted.len(),
                 deviation_unknown_count: vcount - dev_sorted.len(),
                 source_name,
-                used_retained_volume: used_retained && rich_retained,
+                used_retained_volume: used_retained && archive_input == Some(ArchiveInput::Original),
                 method: method_api,
                 topology: topology_api,
                 voxel_mm,
@@ -901,7 +952,7 @@ pub(crate) fn dispatch_mesh_job(
             // Rich retained-source variants are owned by their result mesh so
             // deleting the source cannot discard a surviving archive. Point
             // fallback remains honestly legacy/unarchived.
-            let detail = if rich_retained {
+            let detail = if let Some(input) = archive_input {
                 let frozen_sources: Arc<[u8]> =
                     Arc::from(frozen_sources.ok_or("Archive candidate has no retained snapshot")?);
                 let parameters = archive_codec::parameters(
@@ -917,8 +968,8 @@ pub(crate) fn dispatch_mesh_job(
                     version: 2,
                     result_node_id: mesh_id.0,
                     source_node_id: source.0,
-                    source_revision: None,
-                    algorithm_version: "goal-mesh-retained/1".into(),
+                    source_revision: store.clouds.get(&source).map(|cloud| cloud.revision),
+                    algorithm_version: input.algorithm().into(),
                     input_sha256: digest(&frozen_sources),
                     parameter_sha256: digest(&parameters),
                     result_sha256: scan_io::variant_result::ResultMesh {
@@ -1028,7 +1079,7 @@ pub(crate) fn dispatch_mesh_job(
                     if used_retained && sources.iter().all(|s| s.original) {
                         "TSDF-Volume"
                     } else if used_retained {
-                        "TSDF + importierte Punktwolke (ohne Scan-Historie)"
+                        "Abgeleitetes TSDF oder Mischquelle (keine Originalmessreferenz)"
                     } else {
                         "Punktwolke"
                     },

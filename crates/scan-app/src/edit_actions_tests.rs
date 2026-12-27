@@ -1,8 +1,30 @@
 use super::*;
 use scan_io::project::{ProjectNode, ProjectNodeKind, RaptorProject};
 
-const CLOUD: &str = "Ausreißer (defekt)";
+const CLOUD: &str = "Ausreißer";
 const MESH: &str = "Ganzes Netz glätten";
+
+#[test]
+fn regression_escape_only_closes_topmost_preset_popup() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    let ctx = egui::Context::default();
+    let mut app = mesh_test_app(&snap);
+    for floating in [false, true] {
+        app.settings.saved.floating_tools = floating;
+        app.execute_tool(ribbon::catalog::Tool::Smooth, &snap, &mut vec![], &mut None);
+        app_frame(&mut app, &ctx);
+        app_frame(&mut app, &ctx);
+        press(&mut app, &ctx, "Neue Vorlage");
+        assert!(egui::Popup::is_any_open(&ctx));
+        dashboard_key(&mut app, &ctx, Key::Escape);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(app.inspected_tool(), Some(ribbon::catalog::Tool::Smooth));
+        dashboard_key(&mut app, &ctx, Key::Escape);
+        assert!(app.inspected_tool().is_none());
+    }
+}
 
 #[test]
 fn surface_inspector_exposes_search_and_direction_before_dimensions() {
@@ -64,6 +86,55 @@ fn small_mesh_inspector_keeps_rounding_and_confirmation_visible() {
         assert!(visible.iter().any(|s| s == label), "missing {label}: {visible:?}");
     }
     assert!(!visible.iter().any(|s| s == "Lasso"));
+}
+
+#[test]
+fn mesh_copy_tiles_open_separate_bilingual_inspectors() {
+    use ribbon::catalog::Tool;
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_cloud_revision = Some(42);
+    let ctx = egui::Context::default();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let state = Arc::new(Mutex::new(snap.clone()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())), WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Mesh;
+    assert!(app.missing(Tool::SolidCopy, &snap).is_some());
+    press(&mut app, &ctx, "Fusion glätten");
+    assert_eq!(app.inspected_tool(), Some(Tool::SmoothFusion));
+    assert!(control.lock().unwrap().edits.is_empty());
+    app.settings.saved.language = crate::preferences::Language::English;
+    press(&mut app, &ctx, "Preview smoothing");
+    assert!(matches!(control.lock().unwrap().edits.as_slice(), [UiCommand::Mesh(
+        MeshCmd::SmoothFusion { action: FusionAction::Preview, source: SceneNodeId(11), .. }
+    )]));
+    snap.active_node = Some(snap.scene[1].id);
+    snap.active_cloud_revision = None;
+    snap.active_job = Some(JobProgress { label: "Preview".into(), fraction: None });
+    *state.lock().unwrap() = snap.clone();
+    app_frame(&mut app, &ctx);
+    assert!(app.inspected_tool().is_none());
+    assert_eq!(control.lock().unwrap().edits.len(), 1);
+    snap.active_job = None;
+    *state.lock().unwrap() = snap.clone();
+    app_frame(&mut app, &ctx);
+    assert!(matches!(control.lock().unwrap().edits.last(), Some(UiCommand::Mesh(
+        MeshCmd::SmoothFusion { action: FusionAction::Discard, source: SceneNodeId(11), .. }
+    ))));
+    assert!(app.missing(Tool::SmoothFusion, &snap).is_some());
+    press(&mut app, &ctx, "Watertight copy");
+    assert_eq!(app.inspected_tool(), Some(Tool::SolidCopy));
+    assert!(app_frame(&mut app, &ctx).contains("Create base"));
+    app.settings.saved.language = crate::preferences::Language::Deutsch;
+    press(&mut app, &ctx, "OK");
+    assert!(matches!(control.lock().unwrap().edits.last(), Some(UiCommand::Mesh(
+        MeshCmd::SolidCopy { target: SceneNodeId(12), project_epoch: 7, .. }
+    ))));
 }
 
 #[test]
@@ -345,6 +416,11 @@ fn edit_reasons_and_exact_commands() {
         let count = control.lock().unwrap().edits.len();
         press(&mut app, &ctx, label);
         assert_eq!(control.lock().unwrap().edits.len(), count);
+        if label == CLOUD {
+            press(&mut app, &ctx, "Treffer löschen");
+            assert_eq!(control.lock().unwrap().edits.len(), count, "unchecked outlier removal");
+            press(&mut app, &ctx, "Treffer geprüft");
+        }
         press(
             &mut app,
             &ctx,
@@ -444,7 +520,7 @@ fn edit_mesh_only_respects_presets_and_does_not_retarget_a_held_click() {
     ));
 }
 
-fn press(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
+pub(super) fn press(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
     let shapes = app_frame_events(app, ctx, vec![]);
     let pos = shapes
         .iter()
@@ -897,6 +973,9 @@ fn edit_click_changes_only_selected_geometry() {
             assert_eq!(b.0, a.0 + u64::from(label == CLOUD && i + 1 == id as usize));
         }
         let before = preview;
+        if label == CLOUD {
+            press(&mut app, &ctx, "Treffer geprüft");
+        }
         press(
             &mut app,
             &ctx,

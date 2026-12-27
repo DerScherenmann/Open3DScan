@@ -59,7 +59,7 @@ tools! {
  Clear Shell Immediate Reset "Aufheben" "Clear" "Punktauswahl aufheben" "Clear point selection";
  DeletePoints Edit Operation Trash "Punkte löschen" "Delete points" "Ausgewählte Punkte entfernen" "Remove selected points";
  DeleteMarkers Edit Operation Trash "Marker löschen" "Delete markers" "Ausgewählte Marker entfernen" "Remove selected markers";
- Outliers Edit Operation LaserLines "Ausreißer (defekt)" "Outliers (broken)" "Defekt: Der Filter kann statt Ausreißern nur Endpunkte markieren. Prüfe die Auswahl vor dem Löschen." "Broken: The filter may select only endpoints instead of outliers. Check the selection before deleting points.";
+ Outliers Edit Operation LaserLines "Ausreißer" "Outliers" "Statistischer Abstandsfilter. Prüfe vor dem Löschen besonders Endpunkte und dünne Strukturen." "Statistical distance filter. Check endpoints and thin structures before deleting matches.";
  Balance Edit Operation Grid "Messdichte ausgleichen" "Balance density" "Wiederholungen bei Stillstand begrenzen und eine separate Punktwolke erstellen" "Limit repeated measurements at standstill and create a separate point cloud";
  Floor Edit Interactive Align "Boden entfernen" "Remove floor" "Bodenebene bestimmen und entfernen" "Detect and remove the floor plane";
  Islands Edit Operation Grid "Inseln" "Islands" "Isolierte Bereiche nach Größe filtern" "Filter isolated components by size";
@@ -71,6 +71,8 @@ tools! {
  Multi Align Guided Follow "Multi-Scan" "Multi-scan" "Scans paarweise ausrichten und verbinden" "Align and merge scan pairs";
  Register Align Guided Refresh "Registrieren" "Register" "Scans automatisch registrieren" "Automatically register scans";
  Merge Align Guided Mesh "Vereinen" "Merge" "Ausgerichtete Scans zusammenführen" "Merge aligned scans";
+ SmoothFusion Mesh Guided SmoothFusion "Fusion glätten" "Smooth fusion" "Gespeichertes Originalvolumen vor der Vernetzung glätten und als Kopie übernehmen" "Preview smoothing of the original fusion volume before meshing and save a copy";
+ SolidCopy Mesh Operation SolidCopy "Wasserdichte Kopie" "Watertight copy" "Aus dem gewählten Netz einen geprüften Körper erzeugen. Öffnungen können geschlossen werden." "Build a checked solid from the selected mesh. Openings may be closed.";
  Generate Mesh Operation Mesh "Vernetzen" "Build mesh" "Kanten verrunden, Löcher schließen oder einen Volumenkörper erzeugen" "Round edges, close holes or build a solid";
  Precision Mesh Guided Focus "Präzision" "Precision" "Präzisionsrekonstruktion öffnen" "Open precision reconstruction";
  Reconstruct Mesh Operation LaserLines "Rekonstruktion" "Reconstruct" "Erweiterte Rekonstruktion einstellen" "Configure advanced reconstruction";
@@ -93,8 +95,8 @@ tools! {
  Section Metrology Operation LaserLines "Querschnitt" "Section" "Schnitt mit Achse und Versatz aus dem Inspektor erstellen" "Slice using inspector axis and offset";
  Fit Shell Immediate Focus "Einpassen" "Fit view" "Aktives Objekt im Bild zentrieren" "Frame the active object";
  FitCylinder Metrology Operation Metrology "Zylinder fitten" "Fit cylinder" "Zylinder an die Geometrie anpassen" "Fit a cylinder to the object";
- Datum Metrology Operation Align "Bezug 3-2-1" "Datum 3-2-1" "Bezugssystem ausrichten" "Align to datum";
- Heatmap Metrology Operation Texture "Farbkarte" "Heatmap" "Abweichung zur Referenz anzeigen" "Map deviations from a reference";
+ Datum Metrology Operation Align "Bezug 3-2-1" "Datum 3-2-1" "Nicht verfügbar: Gemessene Bezüge erforderlich" "Unavailable: measured datums required";
+ Heatmap Metrology Operation Texture "Farbkarte" "Heatmap" "Abstand zum nächsten Referenzpunkt oder Netzeckpunkt in mm, ohne Vorzeichen" "Unsigned distance to the nearest reference point or mesh vertex in mm";
  ImportCad Metrology Operation FolderOpen "CAD importieren" "Import CAD" "STEP-Referenz importieren" "Import STEP reference";
  Reports Metrology Guided FolderOpen "Messberichte" "Reports" "Zylindermessungen anzeigen" "Inspect cylinder measurements";
  Grid Shell Toggle Grid "Raster" "Grid" "Bodenraster umschalten" "Toggle floor grid";
@@ -176,8 +178,8 @@ pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
             ),
         ],
         Mesh => &[
-            Group(("Aufbau", "Build"), &[Generate, Precision], &[Reconstruct]),
-            Group(("Reparatur", "Repair"), &[Fill, Manual], &[]),
+            Group(("Aufbau", "Build"), &[Generate, Precision, SmoothFusion], &[Reconstruct]),
+            Group(("Reparatur", "Repair"), &[Fill, Manual, SolidCopy], &[]),
             Group(
                 ("Oberfläche", "Surface"),
                 &[Smooth, Decimate, Paint],

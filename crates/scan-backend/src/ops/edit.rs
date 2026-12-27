@@ -577,6 +577,7 @@ pub(super) fn handle_point_edit_cmd(
         EditCmd::AlignToCoordSystem { .. }
         | EditCmd::AlignScans { .. }
         | EditCmd::AlignPairByPoints { .. }
+        | EditCmd::MergeCloudInputs { .. }
         | EditCmd::MergeScans { .. } => unreachable!("routed to align module"),
     }
     Ok(())

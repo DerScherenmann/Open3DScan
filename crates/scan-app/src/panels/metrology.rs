@@ -35,6 +35,10 @@ impl Default for MetrologyPanel {
     }
 }
 
+fn heatmap_geometry(node: &SceneNode) -> bool {
+    node.vertex_count > 0 && matches!(node.kind, SceneNodeKind::PointCloud | SceneNodeKind::Mesh)
+}
+
 fn geometry_target(snap: &AppStateSnapshot) -> Option<SceneNodeId> {
     if snap.active_job.is_some() {
         return None;
@@ -160,7 +164,7 @@ impl MetrologyPanel {
         }
         snap.scene
             .iter()
-            .find(|node| node.id == id && Some(id) != snap.active_node)
+            .find(|node| node.id == id && Some(id) != snap.active_node && heatmap_geometry(node))
     }
 
     pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
@@ -185,9 +189,11 @@ impl MetrologyPanel {
                 };
                 UiCommand::Metrology(MetrologyCmd::FitPrimitive { target, kind })
             }
-            Tool::Datum => UiCommand::Metrology(MetrologyCmd::DatumAlign321 { target }),
             Tool::Section => self.slice(target),
             Tool::Heatmap => {
+                if !ctx.snap.scene.iter().any(|n| n.id == target && heatmap_geometry(n)) {
+                    return false;
+                }
                 let Some(reference) = self.reference_node(ctx.snap) else {
                     return false;
                 };
@@ -275,26 +281,28 @@ impl MetrologyPanel {
                     &mut self.reference,
                     tr("Referenz wählen …", "Choose a reference …"),
                     snap.project_epoch,
-                    snap.scene.iter().filter(|n| Some(n.id) != snap.active_node),
+                    snap.scene.iter().filter(|n| Some(n.id) != snap.active_node && heatmap_geometry(n)),
                 );
-                if self.reference.is_none() {
-                    fields::validation(
-                        ui,
-                        tr(
-                            "Ein zweites Objekt als Referenz wählen.",
-                            "Choose a different object as the reference.",
-                        ),
-                    );
+                if !snap.scene.iter().any(|n| Some(n.id) == snap.active_node && heatmap_geometry(n)) {
+                    fields::validation(ui, tr(
+                        "Nicht leere Punktwolke oder nicht leeres Netz aktivieren.",
+                        "Activate a non-empty cloud or mesh.",
+                    ));
+                } else if self.reference_node(snap).is_none() {
+                    fields::validation(ui, tr(
+                        "Eine andere Punktwolke oder ein anderes Netz als Referenz wählen.",
+                        "Choose another cloud or mesh as the reference.",
+                    ));
                 }
-                ui.weak(tr(
-"Derzeit zeigt die Karte Abstände zur Ebene Y = 0 statt zum Referenzobjekt.",
-"The map currently shows distances to the Y = 0 plane rather than the reference object.",
-));
+                ui.label(tr(
+                    "Abstand zum nächsten Referenzpunkt bzw. Netzknoten in mm, ohne Vorzeichen. Kein Abstand zur Oberfläche. Objekte vorher ausrichten.",
+                    "Unsigned distance to the nearest reference point or mesh vertex in mm, not to the surface. Align both objects first.",
+                ));
             }
             Tool::Datum => {
-                ui.label(tr(
-                    "Aktives Objekt nach dem 3-2-1-Bezugssystem ausrichten.",
-                    "Align the active object to the 3-2-1 datum frame.",
+                fields::validation(ui, tr(
+                    "3-2-1 nicht verfügbar: Gemessene Bezüge können noch nicht gewählt werden.",
+                    "3-2-1 unavailable: measured datums cannot be selected yet.",
                 ));
             }
             Tool::Sphere | Tool::FitCylinder | Tool::Cone => {

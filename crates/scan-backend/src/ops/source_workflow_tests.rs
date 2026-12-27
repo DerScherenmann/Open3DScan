@@ -1180,13 +1180,16 @@ fn archive_integrity_metrology_datum_rejects_historical_transform() {
     assert!(error.contains("Archived variant"));
     assert_eq!(format!("{state:?}"), before);
     assert!(events.is_empty());
-    handle_metrology_cmd(
+    let error = handle_metrology_cmd(
         &mut store,
         &mut state,
         &mut events,
         scan_api::MetrologyCmd::DatumAlign321 { target: source },
     )
-    .unwrap();
+    .expect_err("an editable source still requires measured datums");
+    assert!(error.contains("measured datum"));
+    assert_eq!(format!("{state:?}"), before);
+    assert!(events.is_empty());
 }
 
 #[test]
@@ -1224,8 +1227,19 @@ fn archive_integrity_failed_save_and_export_preserve_existing_destinations() {
 }
 
 fn plane(store: &mut SceneStore, state: &mut AppStateSnapshot) -> SceneNodeId {
+    plane_with_ripple(store, state, 0.0)
+}
+
+fn plane_with_ripple(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    amplitude: f64,
+) -> SceneNodeId {
     let pts: Vec<[f64; 3]> = (-12..=12)
-        .flat_map(|x| (-12..=12).map(move |y| [x as f64, y as f64, 0.25]))
+        .flat_map(|x| {
+            let z = 0.25 + if x % 3 == 0 { amplitude } else { -amplitude };
+            (-12..=12).map(move |y| [x as f64, y as f64, z])
+        })
         .collect();
     let mut vol = TsdfVolume::new(1.0);
     for _ in 0..5 {
@@ -2354,6 +2368,186 @@ fn deviation_uses_inverse_reference_pose_and_preserves_nonzero_distance() {
         d[1].is_nan(),
         "unobserved reference is unknown, not zero deviation"
     );
+}
+
+fn assert_pose_conflict(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    origin: SceneNodeId,
+    inputs: [SceneNodeId; 2],
+) {
+    let mut events = Vec::new();
+    let scene = |s: &AppStateSnapshot| {
+        s.scene
+            .iter()
+            .map(|n| (n.id, n.visible))
+            .collect::<Vec<_>>()
+    };
+    let before = scene(state);
+    let active = state.active_node;
+    let counts = |s: &SceneStore| {
+        (
+            s.next_id,
+            s.clouds.len(),
+            s.merged_sources.len(),
+            s.originals.len(),
+            s.undo_stack.len(),
+            s.redo_stack.len(),
+        )
+    };
+    let previous = counts(store);
+    for command in [
+        EditCmd::MergeScans {
+            sources: inputs.to_vec(),
+            voxel_mm: 1.0,
+        },
+        EditCmd::MergeCloudInputs {
+            project_epoch: state.project_epoch,
+            sources: inputs
+                .iter()
+                .map(|&id| (id, store.clouds[&id].revision))
+                .collect(),
+            voxel_mm: 1.0,
+        },
+    ] {
+        let err = handle_edit_cmd(store, state, &mut events, command).unwrap_err();
+        assert!(
+            err.contains(&format!("Messung #{}", origin.0))
+                && inputs.iter().all(|id| err.contains(&format!("#{}", id.0)))
+                && err.contains("unterschiedliche Posen")
+                && err.contains("nur eine Variante"),
+            "{err}"
+        );
+    }
+    assert!(events.is_empty());
+    assert_eq!(counts(store), previous);
+    assert_eq!(state.active_node, active);
+    assert_eq!(scene(state), before);
+}
+
+#[test]
+fn merge_rejects_conflicting_poses_of_direct_clone_atomically() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let a = plane(&mut store, &mut state);
+    store.retain_original(&mut state, a, true);
+    store.clone_original(&mut state, &mut events, a, 0).unwrap();
+    let branch = state.active_node.unwrap();
+    assert!(!state.scene[0].visible);
+    apply_pose_to_node(
+        &mut store,
+        &mut state,
+        &mut events,
+        branch,
+        &Pose3 {
+            t: [2.0, 0.0, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_pose_conflict(&mut store, &mut state, a, [branch, a]);
+}
+
+#[test]
+fn merge_rejects_conflicting_poses_in_nested_sources_after_reload() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let a = plane(&mut store, &mut state);
+    let b = plane(&mut store, &mut state);
+    let c = plane(&mut store, &mut state);
+    let mut branches = Vec::new();
+    for other in [b, c] {
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::MergeScans {
+                sources: vec![a, other, a],
+                voxel_mm: 1.0,
+            },
+        )
+        .unwrap();
+        let branch = state.active_node.unwrap();
+        assert_eq!(store.sources_for(branch).len(), 2);
+        branches.push(branch);
+    }
+    apply_pose_to_node(
+        &mut store,
+        &mut state,
+        &mut events,
+        branches[1],
+        &Pose3 {
+            r: [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store.delete_node(a, &mut state, &mut events);
+    let path = std::env::temp_dir().join(format!("merge-pose-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    let mut fresh = SceneStore::new();
+    let mut opened = AppStateSnapshot::default();
+    handle_project_cmd(
+        &mut fresh,
+        &mut opened,
+        &mut events,
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_pose_conflict(&mut fresh, &mut opened, a, [branches[0], branches[1]]);
+}
+
+#[test]
+fn merge_rejects_conflicting_poses_of_smoothed_descendant() {
+    use scan_api::FusionAction;
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let source = plane_with_ripple(&mut store, &mut state, 0.07);
+    state.active_node = Some(source);
+    let smooth = |action| MeshCmd::SmoothFusion {
+        source,
+        project_epoch: 0,
+        recipe: Default::default(),
+        action,
+    };
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        smooth(FusionAction::Preview),
+    )
+    .unwrap();
+    let rev = state.smoothing_preview.as_ref().unwrap().cloud.revision;
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        smooth(FusionAction::Apply(rev)),
+    )
+    .unwrap();
+    let copy = state.active_node.unwrap();
+    apply_pose_to_node(
+        &mut store,
+        &mut state,
+        &mut events,
+        copy,
+        &Pose3 {
+            t: [0., 0., 1.],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_pose_conflict(&mut store, &mut state, source, [source, copy]);
 }
 
 #[test]

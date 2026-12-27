@@ -55,7 +55,7 @@ pub(super) fn owners(points: &[[f32; 3]], normals: &[[f32; 3]], r: f32, v: f32) 
 }
 fn validate(s: &SceneStore, a: &AppStateSnapshot, r: Request) -> Result<usize, String> {
     if a.project_epoch != r.epoch
-        || a.active_node != Some(r.source)
+        || !s.input_allowed(a, r.source)
         || a.recording_raw
         || a.active_job.is_some()
         || s.clouds
@@ -87,7 +87,6 @@ fn validate(s: &SceneStore, a: &AppStateSnapshot, r: Request) -> Result<usize, S
         .position(|n| {
             n.id == r.source
                 && n.kind == SceneNodeKind::PointCloud
-                && n.visible
                 && !n.locked
                 && !a
                     .archived_variants
@@ -182,7 +181,7 @@ pub(super) fn preview(
     let mut volume = TsdfVolume::new(v.effective_mm);
     let mut frames = vec![];
     let budget = scan_api::memory::MemoryReading::read()
-        .map(|m| (m.budget(m.rss_mib, None, 20) as usize).saturating_mul(1 << 20))
+        .map(|m| (m.budget(None, 20) as usize).saturating_mul(1 << 20))
         .unwrap_or(1 << 30);
     let mut weighting = scan_slam::FusionWeighting::UNIFORM;
     if r.robust {
@@ -349,7 +348,10 @@ pub(super) fn preview(
         pose,
         support,
         owners,
-        original: true,
+        // An oriented import has no measured frame history. Its derived field is
+        // still extractable, but must not be archived as an original scan.
+        original: timeline.is_some(),
+        smoothing: None,
     };
     s.pending_fusion = Some(Pending {
         input,
@@ -383,6 +385,11 @@ pub(super) fn recipe(s: &SceneStore, id: SceneNodeId) -> Option<&[u8]> {
         .iter()
         .find(|b| owner(b) == Some(id))
         .map(AsRef::as_ref)
+}
+pub(super) fn from_import(record: &[u8]) -> bool {
+    // FUSION01: magic, owner, support, filter, field origin, then history JSON.
+    record.get(27..).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .is_some_and(|h| h["cursor"].as_u64() == Some(0) && h.get("binding").is_some_and(|v| v.is_null()))
 }
 pub(super) fn support(b: &[u8]) -> Result<u16, String> {
     let x = b.get(16..18).ok_or("Fusion unvollständig")?;
@@ -530,7 +537,8 @@ pub(super) fn extract(
     let [s] = src else {
         return Err("Fusionsrevision fehlt".into());
     };
-    if b.get(19..27) != Some(s.origin.0.to_le_bytes().as_slice()) || !s.original {
+    if b.get(19..27) != Some(s.origin.0.to_le_bytes().as_slice())
+        || (!s.original && (s.smoothing.is_some() || !from_import(b))) {
         return Err("Falsche Fusionsrevision".into());
     }
     surface(s, b, topology)

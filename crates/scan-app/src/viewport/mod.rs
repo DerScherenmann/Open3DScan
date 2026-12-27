@@ -35,6 +35,8 @@ pub struct ViewportWidget {
     pub(crate) request_delete: bool,
     pub(crate) german: bool,
     pub(crate) whole_cloud_tool: bool,
+    /// Isolate the staged result (or its original for comparison) without editing the tree.
+    pub(crate) offline_preview: Option<scan_api::SceneNodeId>,
     pub show_grid: bool,
     pub show_markers: bool,
     pub show_laser_lines: bool,
@@ -62,6 +64,7 @@ impl ViewportWidget {
             request_delete: false,
             german: false,
             whole_cloud_tool: false,
+            offline_preview: None,
             show_grid: true,
             show_markers: true,
             show_laser_lines: true,

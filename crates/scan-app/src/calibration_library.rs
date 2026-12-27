@@ -136,10 +136,11 @@ impl Library {
             Err(e) => self.error = Some(e),
         }
     }
-    pub fn picker(&mut self, ui: &mut egui::Ui, s: &AppStateSnapshot, cmd: &mut Vec<UiCommand>) {
+    pub fn picker(&mut self, ui: &mut egui::Ui, s: &AppStateSnapshot, cmd: &mut Vec<UiCommand>, de: bool) {
+        let factory = if de { "Werk" } else { "Factory" };
         let d = &s.device;
         if d.scan_mode != ScanMode::BlueLaser7Line || !unique(s) {
-            ui.small("Kalibrierung · Werk");
+            ui.small(if de { "Kalibrierung · Werk" } else { "Calibration · Factory" });
             self.invalidate();
             return;
         }
@@ -147,23 +148,23 @@ impl Library {
         let mut value = self.active.clone();
         let mut reset = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Kalibrierung");
+            ui.label(if de { "Kalibrierung" } else { "Calibration" });
             ui.add_enabled_ui(
                 d.session_state == ScanSessionState::Ready && !d.laser_enabled,
                 |ui| {
                     egui::ComboBox::from_id_salt("scan_cal")
                         .width(145.)
                         .selected_text(if self.error.is_some() {
-                            "Prüfen".to_owned()
+                            (if de { "Prüfen" } else { "Check" }).to_owned()
                         } else if let Some((id, v)) =
                             self.versions.iter().find(|p| Some(&p.0) == value.as_ref())
                         {
                             stamp::label(id, v.created_unix_s)
                         } else {
-                            "Werk".to_owned()
+                            factory.to_owned()
                         })
                         .show_ui(ui, |ui| {
-                            reset = ui.selectable_value(&mut value, None, "Werk").clicked()
+                            reset = ui.selectable_value(&mut value, None, factory).clicked()
                                 && self.error.is_some();
                             for (id, v) in &self.versions {
                                 ui.selectable_value(

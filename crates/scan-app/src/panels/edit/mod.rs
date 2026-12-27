@@ -40,6 +40,19 @@ pub(crate) fn localized_target(
     kind: SceneNodeKind,
     de: bool,
 ) -> Result<&scan_api::SceneNode, String> {
+    let node = copy_target(snap, kind, de)?;
+    if snap.archived_variants.iter().any(|v| v.result_node == node.id) {
+        return Err(tr(de, "Netz archiviert – bearbeitbares Netz auswählen.", "Archived mesh – select an editable mesh.").into());
+    }
+    Ok(node)
+}
+
+/// Derived copies may read archived meshes, but never edit them in place.
+pub(crate) fn copy_target(
+    snap: &scan_api::AppStateSnapshot,
+    kind: SceneNodeKind,
+    de: bool,
+) -> Result<&scan_api::SceneNode, String> {
     if let Some(job) = &snap.active_job {
         return Err(format!("{}: {}", tr(de, "Bitte warten", "Please wait"), job.label));
     }
@@ -62,9 +75,6 @@ pub(crate) fn localized_target(
         }
         .into());
     }
-    if snap.archived_variants.iter().any(|v| v.result_node == id) {
-        return Err(tr(de, "Netz archiviert – bearbeitbares Netz auswählen.", "Archived mesh – select an editable mesh.").into());
-    }
     if node.locked {
         return Err(tr(de, "Objekt gesperrt – zuerst entsperren.", "Unlock the object first.").into());
     }
@@ -78,6 +88,23 @@ pub(crate) fn localized_target(
         return Err(tr(de, "Netz enthält keine Dreiecke.", "Mesh has no triangles.").into());
     }
     Ok(node)
+}
+
+pub(crate) fn offline_ready(s: &scan_api::AppStateSnapshot, info: scan_api::CloudSourceInfo) -> bool {
+    s.active_job.is_none() && s.cloud_sources.contains(&info) && !info.has_selection
+        && s.scene.iter().any(|n| n.id == info.node && n.vertex_count >= 3)
+        && preview_source(s, info.node, info.revision)
+}
+
+/// Match the preview against its own source, never the active mesh or another cloud.
+pub(crate) fn preview_source(s: &scan_api::AppStateSnapshot, id: scan_api::SceneNodeId, revision: u64) -> bool {
+    if crate::app::capture_active(s) { return false; }
+    if s.cloud_sources.is_empty() {
+        return s.active_node == Some(id) && s.active_cloud_revision == Some(revision)
+            && s.scene.iter().any(|n| n.id == id && n.visible && !n.locked && n.kind == SceneNodeKind::PointCloud);
+    }
+    s.scene.iter().any(|n| n.id == id && !n.locked && n.kind == SceneNodeKind::PointCloud)
+        && s.cloud_sources.iter().any(|i| i.node == id && i.revision == revision && !i.has_selection)
 }
 
 pub(crate) fn balance_timeline(s: &scan_api::AppStateSnapshot) -> Option<&scan_api::ScanTimeline> {
@@ -96,13 +123,21 @@ fn number(value: &Value, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
 }
 
 impl EditPanel {
+    pub(crate) fn fusion_ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool, input: scan_api::CloudSourceInfo) {
+        self.fusion.ui(ui, ctx, de, Some(input));
+    }
+
+    pub(crate) fn fusion_source(&self, snap: &scan_api::AppStateSnapshot) -> Option<scan_api::SceneNodeId> {
+        self.fusion.source(snap)
+    }
+
     pub(crate) fn show_fusion(&self, snap: &scan_api::AppStateSnapshot) -> bool {
         self.fusion.visible(snap)
     }
 
     pub(crate) fn needs_subcloud(tool: Tool) -> bool {
         use Tool::*;
-        matches!(tool, Generate | Reconstruct | Features | Precision | Deviation
+        matches!(tool, SmoothFusion | Generate | Reconstruct | Features | Precision | Deviation
             | Coordinates | Transform | Base | Multi | Register | Merge
             | Cylinder | FitCylinder | Plane | Sphere | Cone | Section | Datum | Heatmap)
     }
@@ -189,7 +224,7 @@ impl EditPanel {
         de: bool,
     ) {
         if tool == Tool::FusionCloud {
-            return self.fusion.ui(ui, ctx, de);
+            return self.fusion.ui(ui, ctx, de, None);
         }
         let Ok(node) = action_target(ctx.snap, SceneNodeKind::PointCloud) else {
             ui.label(tr(

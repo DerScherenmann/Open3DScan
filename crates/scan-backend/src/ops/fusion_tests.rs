@@ -131,7 +131,11 @@ fn mesh(s: &mut SceneStore, a: &mut AppStateSnapshot, id: SceneNodeId) -> Arc<Me
             method: None,
         },
     );
-    assert!(a.mesh_report.as_ref().unwrap().used_retained_volume);
+    let derived_import = fusion::recipe(s, id).is_some_and(fusion::from_import);
+    assert_eq!(a.mesh_report.as_ref().unwrap().used_retained_volume, !derived_import);
+    if derived_import {
+        assert!(a.selected_archive_detail.is_none());
+    }
     s.meshes[&a.active_node.unwrap()].clone()
 }
 #[test]
@@ -238,6 +242,39 @@ fn fusion_guard_scope_and_stale_preview() {
     assert!(a.fusion_preview.is_none());
     assert!(s.redo(&mut a, &mut vec![]));
     assert_eq!(a.scene.len(), 2);
+}
+
+#[test]
+fn bound_import_fusion_does_not_claim_scan_origin() {
+    use scan_api::{CloudSourceKind, UiCommand};
+    let (mut s, mut a, mut r) = fixture(4);
+    s.timelines.clear();
+    s.volumes.clear();
+    let input = Arc::make_mut(s.clouds.get_mut(&r.source).unwrap());
+    input.normals = vec![[0., 0., 1.]; input.positions.len()];
+    r.cursor = 0;
+    a.active_node = None;
+    a.scene[0].visible = false;
+    let bound = |cmd| UiCommand::WithCloudSource {
+        source: r.source, project_epoch: r.epoch, revision: r.revision,
+        command: Box::new(UiCommand::Mesh(cmd)),
+    };
+    s.run_cloud_input(&mut a, &mut vec![], bound(MeshCmd::FusionPreview(r, Default::default()))).unwrap();
+    assert!(a.active_node.is_none() && !a.scene[0].visible);
+    s.run_cloud_input(&mut a, &mut vec![], bound(MeshCmd::FusionApply(r))).unwrap();
+    let derived = s.cloud_inputs(&a)[1];
+    assert_eq!(derived.kind, CloudSourceKind::Derived);
+    assert!(!mesh(&mut s, &mut a, derived.node).indices.is_empty());
+    // Legacy FUSION01 wrote original=true even for cursor-zero single surfaces.
+    s.originals.remove(&derived.node);
+    Arc::make_mut(s.merged_sources.get_mut(&derived.node).unwrap())[0].original = true;
+    s.retain_original(&mut a, derived.node, false);
+    let path = std::env::temp_dir().join(format!("legacy-oriented-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(&mut s, &mut a, &mut vec![], ProjectCmd::SaveProject(path.clone())).unwrap();
+    handle_project_cmd(&mut s, &mut a, &mut vec![], ProjectCmd::OpenProject(path.clone())).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(s.cloud_inputs(&a)[1].kind, CloudSourceKind::Derived);
+    assert!(!mesh(&mut s, &mut a, derived.node).indices.is_empty());
 }
 
 #[test]

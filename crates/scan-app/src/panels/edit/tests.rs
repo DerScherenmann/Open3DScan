@@ -6,7 +6,7 @@ use serde_json::json;
 fn roi_object_tools_never_silently_run_on_full_cloud() {
     let panel = EditPanel::default();
     let snap = scan_api::AppStateSnapshot { active_cloud_revision: Some(5), ..Default::default() };
-    for tool in [Tool::Generate, Tool::Reconstruct, Tool::Features, Tool::Precision,
+    for tool in [Tool::SmoothFusion, Tool::Generate, Tool::Reconstruct, Tool::Features, Tool::Precision,
         Tool::Coordinates, Tool::Transform, Tool::Base, Tool::Multi, Tool::Register, Tool::Merge,
         Tool::Cylinder, Tool::FitCylinder, Tool::Plane, Tool::Sphere, Tool::Cone,
         Tool::Section, Tool::Datum, Tool::Heatmap, Tool::Deviation] {

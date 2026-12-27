@@ -21,7 +21,7 @@ impl Timeline {
         let mut volume = TsdfVolume::new(self.voxel);
         volume.set_metric_noise(self.noise == scan_api::NoiseFilter::Adaptive);
         let budget = scan_api::memory::MemoryReading::read()
-            .map(|m| (m.budget(m.rss_mib, None, 20) as usize).saturating_mul(1 << 20))
+            .map(|m| (m.budget(None, 20) as usize).saturating_mul(1 << 20))
             .unwrap_or(usize::MAX);
         let pitch = f64::from(self.voxel);
         let radius2 = (0.7 * pitch).powi(2);

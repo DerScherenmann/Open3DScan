@@ -215,25 +215,23 @@ impl HoleTool {
             return;
         }
         ui.separator();
-        ui.horizontal_wrapped(|ui| {
+        ui.scope(|ui| {
+            // Leave room for the editable value, including units, on each track.
+            ui.spacing_mut().slider_width = (ui.available_width() - 92.).max(40.);
+            let limit = ui.label(if de { "Max. Lochumfang" } else { "Max. perimeter" });
             let limit_changed = ui
-                .add(
-                    egui::Slider::new(&mut self.max_mm, 2.0..=2000.0)
-                        .logarithmic(true)
-                        .suffix(" mm")
-                        .text(if de {"Max. Lochumfang"} else {"Max. perimeter"}),
-                )
+                .add(egui::Slider::new(&mut self.max_mm, 2.0..=2000.0)
+                    .logarithmic(true)
+                    .suffix(" mm"))
+                .labelled_by(limit.id)
                 .changed();
             let mut percent = self.curvature * 100.0;
-            let follow_changed = ui
-                .add_enabled(
-                    self.selected.is_some(),
-                    egui::Slider::new(&mut percent, 0.0..=100.0)
-                        .text(if de {"Krümmung folgen"} else {"Follow curvature"})
-                        .suffix(" %")
-                        .integer(),
-                )
-                .changed();
+            let follow_changed = ui.add_enabled_ui(self.selected.is_some(), |ui| {
+                let follow = ui.label(if de { "Krümmung folgen" } else { "Follow curvature" });
+                ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix(" %").integer())
+                    .labelled_by(follow.id)
+                    .changed()
+            }).inner;
             if follow_changed {
                 self.curvature = percent / 100.0;
             }
@@ -370,6 +368,24 @@ fn nearer(candidate: (f32, f32, usize), old: (f32, f32, usize)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui114_hole_sliders_fit_narrow_inspector_before_picking() {
+        for de in [true, false] {
+            let mut tool = HoleTool { active: true, max_mm: 2000., ..Default::default() };
+            let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+                ui.set_width(215.);
+                tool.controls(ui, None, de);
+                assert!(ui.min_rect().width() <= 216., "{:?}", ui.min_rect());
+            });
+            out.textures_delta.clear();
+            let labels = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(labels.contains(&if de { "Krümmung folgen" } else { "Follow curvature" }));
+        }
+    }
 
     #[test]
     fn projected_rim_click_is_filtered_and_only_apply_dispatches_the_preview() {

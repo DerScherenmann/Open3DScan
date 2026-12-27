@@ -139,8 +139,8 @@ pub fn remove_plane(
 ///
 /// For each point, computes the mean Euclidean distance to its `nb_neighbors` nearest
 /// neighbors using an adaptive 3D spatial hash grid. Points whose mean distance exceeds
-/// `global_mean + std_ratio * global_std` — or that have fewer than `nb_neighbors`
-/// neighbors within the local search horizon — are discarded.
+/// `global_mean + std_ratio * global_std` are candidates for removal. A scan edge
+/// with three neighbors inside the typical mean distance still has local support.
 pub fn remove_statistical_outliers(
     points: &[[f64; 3]],
     nb_neighbors: usize,
@@ -170,7 +170,9 @@ pub fn remove_statistical_outliers(
     ];
     ext.sort_by(|a, b| a.total_cmp(b));
     let area = (ext[1] * ext[2]).max(1e-6);
-    let spacing = (area / n as f64).sqrt();
+    // A single scan line has zero bounding-box area. Its endpoints need a
+    // one-sided search horizon large enough to reach k samples, not half of k.
+    let spacing = (area / n as f64).sqrt().max(ext[2] / n as f64 * k as f64 / 9.0);
     let cell = (spacing * 3.0).clamp(0.5, 50.0);
     let inv_cell = 1.0 / cell;
 
@@ -185,7 +187,7 @@ pub fn remove_statistical_outliers(
         grid.entry(key).or_default().push(idx);
     }
 
-    let mut mean_dists: Vec<Option<f64>> = vec![None; n];
+    let mut distances = vec![(f64::INFINITY, f64::INFINITY); n];
     let mut d2_buf: Vec<f64> = Vec::with_capacity(64);
     let mut valid_sum = 0.0f64;
     let mut valid_count = 0usize;
@@ -223,9 +225,13 @@ pub fn remove_statistical_outliers(
         if d2_buf.len() >= k {
             d2_buf.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b));
             let mean_d = d2_buf[..k].iter().map(|&d2| d2.sqrt()).sum::<f64>() / k as f64;
-            mean_dists[idx] = Some(mean_d);
+            distances[idx].0 = mean_d;
             valid_sum += mean_d;
             valid_count += 1;
+        }
+        if k >= 3 && d2_buf.len() >= 3 {
+            let count = k.min(d2_buf.len());
+            distances[idx].1 = *d2_buf[..count].select_nth_unstable_by(2, f64::total_cmp).1;
         }
     }
 
@@ -233,10 +239,10 @@ pub fn remove_statistical_outliers(
         return (0..n).collect();
     }
     let global_mean = valid_sum / valid_count as f64;
-    let variance = mean_dists
+    let variance = distances
         .iter()
-        .flatten()
-        .map(|&d| {
+        .filter(|(d, _)| d.is_finite())
+        .map(|&(d, _)| {
             let diff = d - global_mean;
             diff * diff
         })
@@ -245,8 +251,8 @@ pub fn remove_statistical_outliers(
     let threshold = global_mean + std_ratio * variance.sqrt();
 
     let mut keep = Vec::with_capacity(n);
-    for (idx, md) in mean_dists.into_iter().enumerate() {
-        if md.is_some_and(|d| d <= threshold) {
+    for (idx, (mean, third_squared)) in distances.into_iter().enumerate() {
+        if mean <= threshold || third_squared <= global_mean * global_mean {
             keep.push(idx);
         }
     }
@@ -471,6 +477,17 @@ mod tests {
         );
         q[0] = f32::NAN;
         assert!(supported_inliers(&p, 16, 2., Some(&q)).is_err());
+    }
+
+    #[test]
+    fn outlier_filter_keeps_supported_endpoints_but_rejects_isolated_noise() {
+        for spacing in [0.1, 1.0] {
+            let mut line: Vec<_> = (0..100).map(|i| [i as f64 * spacing, 0., 0.]).collect();
+            let all = (0..100).collect::<Vec<_>>();
+            assert_eq!(supported_inliers(&line, 16, 2., None).unwrap(), all);
+            line.push([125. * spacing, 0., 0.]);
+            assert_eq!(supported_inliers(&line, 16, 2., None).unwrap(), all);
+        }
     }
 
     #[test]

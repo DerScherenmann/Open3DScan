@@ -1,6 +1,62 @@
 use scan_geom::solid::{close, validate};
 
 #[test]
+#[ignore = "requires OPEN3DSCAN_SOLID_PYTHON with the offline dependencies"]
+fn offline_copy_passes_studio_solid_validation() {
+    use scan_geom::solid_copy::{Settings, reconstruct};
+    let (vertices, faces) = cube();
+    let settings = Settings {
+        grid_mm: 0.3,
+        base_mm: 0.,
+        trim_mm: 0.,
+        keep: 1.,
+        gap_mm: 12.,
+        preserve: true,
+        pca: false,
+        end_arc: false,
+    };
+    for source in [&faces[..], &faces[..10]] {
+        let ((v, f), report) = reconstruct(&vertices, source, &settings).unwrap();
+        let volume = validate(&v, &f).unwrap();
+        assert!((volume - 30.).abs() < 0.001, "{report}: {volume}");
+    }
+
+    // The local cap adds a redundant center vertex that can be removed exactly.
+    let reduced = Settings {
+        keep: 0.85,
+        ..settings
+    };
+    let ((v, f), report) = reconstruct(&vertices, &faces[..10], &reduced).unwrap();
+    assert!(report.contains("lokal ergänzt"), "{report}");
+    assert_eq!(f.len(), faces.len(), "{report}");
+    assert!((validate(&v, &f).unwrap() - 30.).abs() < 0.001, "{report}");
+}
+
+#[test]
+#[ignore = "requires OPEN3DSCAN_SOLID_PYTHON with the offline dependencies"]
+fn offline_degenerate_outlier_does_not_change_reconstruction() {
+    use scan_geom::solid_copy::{Settings, reconstruct};
+    let (mut vertices, mut faces) = cube();
+    faces.truncate(10);
+    let settings = Settings {
+        grid_mm: 0.2,
+        base_mm: 0.,
+        trim_mm: 0.2,
+        keep: 0.85,
+        gap_mm: 12.,
+        preserve: true,
+        pca: true,
+        end_arc: false,
+    };
+    let (clean, _) = reconstruct(&vertices, &faces, &settings).unwrap();
+    vertices.extend([[0., 0., -10000.], [1., 0., -10000.], [2., 0., -10000.]]);
+    faces.push([8, 9, 10]);
+    let (actual, _) = reconstruct(&vertices, &faces, &settings).unwrap();
+    assert_eq!(actual, clean);
+    assert!(reconstruct(&vertices, &faces[10..], &settings).is_err());
+}
+
+#[test]
 fn concave_u_is_capped_without_bridging_the_slot() {
     let mut p = vec![];
     let mut t = vec![];

@@ -16,6 +16,17 @@ pub(crate) struct TsdfSource {
     pub support: Vec<[f32; 3]>,
     pub owners: Vec<[f32; 3]>,
     pub original: bool,
+    pub smoothing: Option<Smoothing>,
+}
+
+/// Immutable per-field history; IDs are historical, not live scene links.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Smoothing {
+    pub source: SceneNodeId,
+    pub revision: u64,
+    pub parent_origin: SceneNodeId,
+    pub input_sha256: [u8; 32],
+    pub recipe: scan_api::FusionRecipe,
 }
 
 pub(crate) fn point_key(p: [f32; 3]) -> [u32; 3] {
@@ -25,7 +36,43 @@ pub(crate) fn voxel_key(p: [f32; 3], voxel: f32) -> [i32; 3] {
     p.map(|v| (f64::from(v) / f64::from(voxel)).floor() as i32)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArchiveInput {
+    Original,
+    Smoothed,
+    Mixed,
+}
+
+impl ArchiveInput {
+    pub(super) fn classify(fields: &[TsdfSource]) -> Option<Self> {
+        if fields.is_empty() || fields.iter().any(|f| !f.original && f.smoothing.is_none()) {
+            None
+        } else if fields.iter().all(|f| f.original) {
+            Some(Self::Original)
+        } else if fields.iter().all(|f| f.smoothing.is_some()) {
+            Some(Self::Smoothed)
+        } else {
+            Some(Self::Mixed)
+        }
+    }
+
+    pub(super) fn algorithm(self) -> &'static str {
+        match self {
+            Self::Original => "goal-mesh-retained/1",
+            Self::Smoothed => "goal-mesh-smoothed/1",
+            Self::Mixed => "goal-mesh-retained-smoothed/1",
+        }
+    }
+}
+
 impl SceneStore {
+    /// A mixed import or legacy field must not inherit another field's history.
+    pub(crate) fn is_smoothed(&self, id: SceneNodeId) -> bool {
+        self.merged_sources.get(&id).is_some_and(|fields| {
+            ArchiveInput::classify(fields) == Some(ArchiveInput::Smoothed)
+        })
+    }
+
     pub(crate) fn sources_for(&self, id: SceneNodeId) -> Vec<TsdfSource> {
         if let Some(sources) = self.merged_sources.get(&id) {
             return sources.as_ref().clone();
@@ -54,6 +101,7 @@ impl SceneStore {
             support,
             owners,
             original: true,
+            smoothing: None,
         }]
     }
 
@@ -104,6 +152,7 @@ pub(super) fn subset_bindings(
                 support,
                 owners,
                 original: s.original,
+                smoothing: s.smoothing,
             }
         })
         .collect()

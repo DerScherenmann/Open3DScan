@@ -45,9 +45,10 @@ impl ViewportWidget {
         });
         let selected_count = self.selected_point_count(snap.project_epoch, active_cloud_id, backend);
 
-        let pick_mode = interaction.single_pick_mode;
-        let hole_mode = interaction.hole_tool.active;
-        let selection_active = show_selection_tools
+        let preview = snap.timeline_preview.is_some();
+        let pick_mode = if preview { SinglePickMode::None } else { interaction.single_pick_mode };
+        let hole_mode = !preview && interaction.hole_tool.active;
+        let selection_active = show_selection_tools && !preview
             && snap.selection_tool != SelectionTool::None
             && pick_mode == SinglePickMode::None && !hole_mode;
         let shift_held = ui.input(|i| i.modifiers.shift);
@@ -122,7 +123,7 @@ impl ViewportWidget {
         let mut nodes_to_render = Vec::new();
         let mut scene_markers: Vec<DetectedMarker> = Vec::new();
         for node in &snap.scene {
-            if !node.visible {
+            if !self.offline_preview.map_or(node.visible, |source| node.id == source) {
                 continue;
             }
             let model = if let Some((pid, pmat)) = interaction.preview_transform
@@ -193,7 +194,7 @@ impl ViewportWidget {
         );
 
         let painter = ui.painter_at(rect);
-        if show_selection_tools && !hole_mode && !is_live_scan && snap.fusion_preview.is_none()
+        if show_selection_tools && !preview && !hole_mode && !is_live_scan && snap.fusion_preview.is_none()
             && interaction.feature_overlay.is_none() && interaction.precision_overlay.is_none() {
             super::measurements::draw(&painter,rect,&self.main_pane.camera,backend,snap,interaction,&nodes_to_render);
         }

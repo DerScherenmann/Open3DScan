@@ -10,6 +10,7 @@ pub mod live_adaptive;
 #[path = "tsdf/live_adaptive_tests.rs"]
 mod live_adaptive_tests;
 mod metric_noise;
+pub mod smoothing;
 mod subset;
 #[cfg(test)]
 #[path = "tsdf/subset_tests.rs"]

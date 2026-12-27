@@ -414,6 +414,7 @@ pub struct DeviceStatus {
     pub tracking_mode: TrackingMode,
     pub color_mapping: bool,
     pub session_state: ScanSessionState,
+    pub idle_start_seconds: u64,
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
@@ -502,6 +503,7 @@ impl Default for DeviceStatus {
             tracking_mode: TrackingMode::Marker,
             color_mapping: false,
             session_state: ScanSessionState::Disconnected,
+            idle_start_seconds: 0,
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,
@@ -1098,14 +1100,29 @@ pub struct ProjectSizes {
     pub compact_bytes: u64,
 }
 
+/// Availability of retained fields, not a claim about raw camera data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudSourceKind { Original, Smoothed, Imported, Mixed, Derived }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudSourceInfo {
+    pub node: SceneNodeId,
+    pub revision: u64,
+    pub kind: CloudSourceKind,
+    pub oriented_import: bool,
+    pub has_selection: bool,
+}
+
 /// Complete read-only UI state snapshot polled each frame by `egui`.
 #[derive(Debug, Clone, Default)]
 pub struct AppStateSnapshot {
     /// Includes selection changes. Valid only for the active working cloud.
     pub active_cloud_revision: Option<u64>,
     pub fusion_preview: Option<std::sync::Arc<FusionPreview>>,
+    pub smoothing_preview: Option<SmoothingPreview>,
     pub active_oriented_import: bool,
     pub project_sizes: Option<ProjectSizes>,
+    pub cloud_sources: Vec<CloudSourceInfo>,
     pub cloud_originals: Vec<CloudOriginalInfo>,
     pub timelines: Vec<ScanTimeline>,
     /// Local display only. Never used for saving, editing or further integration.
@@ -1604,4 +1621,42 @@ pub struct MeshSafetyAttempt {
     pub invalid: usize,
     pub degenerate: usize,
     pub parameter: f32,
+}
+
+/// Single offline step on retained measured TSDF samples, not a meshing preset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionRecipe {
+    pub flat: f32,
+    pub round: f32,
+    pub edge: f32,
+    pub detail: f32,
+    pub anchor: f32,
+    pub limit_mm: f32,
+}
+
+impl Default for FusionRecipe {
+    fn default() -> Self {
+        Self { flat: 0.65, round: 0.35, edge: 0.9, detail: 0.75, anchor: 0.7, limit_mm: 0.05 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionAction {
+    Preview,
+    Apply(u64),
+    Discard,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmoothingPreview {
+    pub source: SceneNodeId,
+    pub project_epoch: u64,
+    pub source_revision: u64,
+    pub recipe: FusionRecipe,
+    /// False colors show displacement in mm; never write them as scan colors.
+    pub cloud: std::sync::Arc<PointCloudBuffer>,
+    pub changed_voxels: usize,
+    pub supported: usize,
+    pub peak_mm: f32,
+    pub rms_mm: f32,
 }

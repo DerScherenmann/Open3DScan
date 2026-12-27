@@ -64,6 +64,53 @@ pub(crate) fn write_original_sources(
     write_bindings(sources, Some(current), out)
 }
 
+// SCNSRC01 provenance tags: 0 unknown/import, 1 original, 2 smoothing v1.
+// A new tag (not an optional trailer) makes old readers fail closed.
+impl Smoothing {
+    fn validate(&self) -> io::Result<()> {
+        let f = self.recipe;
+        if self.source.0 == 0 || self.parent_origin.0 == 0 || self.input_sha256 == [0; 32]
+            || ![f.flat, f.round, f.edge, f.detail, f.anchor].iter().all(|v| (0.0..=1.).contains(v))
+            || !(0.001..=1.).contains(&f.limit_mm)
+        {
+            return Err(invalid("invalid smoothing provenance"));
+        }
+        Ok(())
+    }
+
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.validate()?;
+        for id in [self.source.0, self.revision, self.parent_origin.0] {
+            out.write_all(&id.to_le_bytes())?;
+        }
+        out.write_all(&self.input_sha256)?;
+        let f = self.recipe;
+        for value in [f.flat, f.round, f.edge, f.detail, f.anchor, f.limit_mm] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut impl Read) -> io::Result<Self> {
+        let record = Self {
+            source: SceneNodeId(u64::from_le_bytes(bytes(r)?)),
+            revision: u64::from_le_bytes(bytes(r)?),
+            parent_origin: SceneNodeId(u64::from_le_bytes(bytes(r)?)),
+            input_sha256: bytes(r)?,
+            recipe: scan_api::FusionRecipe {
+                flat: f32::from_le_bytes(bytes(r)?),
+                round: f32::from_le_bytes(bytes(r)?),
+                edge: f32::from_le_bytes(bytes(r)?),
+                detail: f32::from_le_bytes(bytes(r)?),
+                anchor: f32::from_le_bytes(bytes(r)?),
+                limit_mm: f32::from_le_bytes(bytes(r)?),
+            },
+        };
+        record.validate()?;
+        Ok(record)
+    }
+}
+
 fn write_bindings(sources: &[TsdfSource], current: Option<&[TsdfSource]>, mut out: impl Write) -> io::Result<()> {
     out.write_all(&(sources.len() as u32).to_le_bytes())?;
     for s in sources {
@@ -71,7 +118,14 @@ fn write_bindings(sources: &[TsdfSource], current: Option<&[TsdfSource]>, mut ou
             return Err(invalid("source support length mismatch"));
         }
         out.write_all(&s.origin.0.to_le_bytes())?;
-        out.write_all(&[u8::from(s.original)])?;
+        match (s.original, s.smoothing) {
+            (true, Some(_)) => return Err(invalid("original field with smoothing history")),
+            (false, Some(history)) => {
+                out.write_all(&[2])?;
+                history.write(&mut out)?;
+            }
+            (_, None) => out.write_all(&[u8::from(s.original)])?,
+        }
         for f in s.pose.r.iter().flatten().chain(&s.pose.t) {
             out.write_all(&f.to_le_bytes())?;
         }
@@ -130,10 +184,12 @@ fn read_bindings(mut r: io::Take<impl Read>, current: Option<&[TsdfSource]>) -> 
     let mut sources = Vec::new();
     for _ in 0..count {
         let origin = SceneNodeId(u64::from_le_bytes(bytes(&mut r)?));
-        let original = bytes::<1>(&mut r)?[0];
-        if original > 1 {
-            return Err(invalid("invalid source provenance"));
-        }
+        let (original, smoothing) = match bytes::<1>(&mut r)?[0] {
+            0 => (false, None),
+            1 => (true, None),
+            2 => (false, Some(Smoothing::read(&mut r)?)),
+            _ => return Err(invalid("invalid source provenance")),
+        };
         let mut pose = Pose3::identity();
         for f in pose.r.iter_mut().flatten().chain(&mut pose.t) {
             *f = f64::from_le_bytes(bytes(&mut r)?);
@@ -184,7 +240,8 @@ fn read_bindings(mut r: io::Take<impl Read>, current: Option<&[TsdfSource]>) -> 
                 Arc::new(Mutex::new(TsdfVolume::read_snapshot(&mut r)?))
             } else {
                 usize::try_from(index).ok().and_then(|i| current.get(i))
-                    .filter(|s| s.origin == origin).ok_or_else(|| invalid("invalid source reference"))?.volume.clone()
+                    .filter(|s| s.origin == origin && s.original == original && s.smoothing == smoothing)
+                    .ok_or_else(|| invalid("invalid source reference"))?.volume.clone()
             };
             volume.lock().unwrap().set_metric_noise(noise == 1);
             volume
@@ -193,7 +250,8 @@ fn read_bindings(mut r: io::Take<impl Read>, current: Option<&[TsdfSource]>) -> 
         };
         sources.push(TsdfSource {
             origin,
-            original: original != 0,
+            original,
+            smoothing,
             pose,
             support,
             owners,
@@ -227,6 +285,7 @@ mod tests {
             support: vec![[1.0, 2.0, 3.0]],
             owners: vec![[5.0, 7.0, 9.0]],
             original: true,
+            smoothing: None,
         };
 
         let raw = encode_sources(std::slice::from_ref(&source)).unwrap();
@@ -267,6 +326,7 @@ mod tests {
             support: vec![],
             owners: vec![],
             original: true,
+            smoothing: None,
         };
         let bytes = encode_sources(&[source]).unwrap();
         assert!(
@@ -285,6 +345,7 @@ mod tests {
             support: vec![[1.0, 2.0, 3.0]],
             owners: vec![[1.0, 2.0, 3.0]],
             original: true,
+            smoothing: None,
         };
         volume.lock().unwrap().integrate_points(
             &[[1.0, 2.0, 3.0]],

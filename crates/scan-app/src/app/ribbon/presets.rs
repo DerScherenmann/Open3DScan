@@ -16,7 +16,18 @@ struct Library {
 impl Library {
     fn read(path: &Path) -> io::Result<Items> {
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut items: Items = serde_json::from_slice(&bytes)?;
+                // Normalize old recipes before comparing a loaded draft with its name.
+                if let Some(group) = items.get_mut(Tool::Cylinder.key()) {
+                    for recipe in group.values_mut().filter_map(Value::as_object_mut) {
+                        recipe.entry("search").or_insert_with(|| {
+                            serde_json::json!({"multi":false,"automatic":0})
+                        });
+                    }
+                }
+                Ok(items)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Items::new()),
             Err(err) => Err(err),
         }
@@ -29,6 +40,13 @@ impl Library {
         Self { path, items }
     }
     fn change(&mut self, tool: &str, name: &str, data: Option<Value>) -> io::Result<()> {
+        // Validate the captured dialog payload, not the current (possibly changed) draft.
+        if tool == Tool::SolidCopy.key()
+            && let Some(values) = &data
+            && !crate::panels::mesh::MeshPanel::default().restore(Tool::SolidCopy, values)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let path = self.path.as_ref().ok_or(io::ErrorKind::NotFound)?;
         fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         // Atomic saves replace the JSON inode. Keep the sidecar stable across renames.
@@ -105,7 +123,17 @@ impl Presets {
             self.selected = None;
         }
     }
-    pub fn ui(&mut self, ui: &mut Ui, t: Tool, current: &Value, de: bool) -> Option<Value> {
+    pub fn offer_invalid_removal(&mut self, message: &str) {
+        if let Some(name) = self.selected.take() {
+            self.dialog = Some(Dialog {
+                name,
+                create: None,
+                focus: false,
+                error: Some(message.into()),
+            });
+        }
+    }
+    pub fn ui(&mut self, ui: &mut Ui, t: Tool, current: &Value, de: bool, valid: bool) -> Option<Value> {
         let tr = |a, b| if de { a } else { b };
         self.sync(t, current);
         let new = tr("Neue Vorlage", "New preset");
@@ -144,10 +172,10 @@ impl Presets {
                 )
             };
             if ui
-                .add_sized(
-                    [26., 24.],
-                    egui::Button::new(RichText::new(sign).strong().color(color)),
-                )
+                .add_enabled(deleting || valid,
+                    egui::Button::new(RichText::new(sign).strong().color(color))
+                        .min_size(egui::vec2(26., 24.)))
+                .on_disabled_hover_text(tr("Zuerst ungültige Werte korrigieren", "Correct invalid values first"))
                 .on_hover_text(tip)
                 .clicked()
             {
@@ -256,6 +284,44 @@ mod tests {
         presets.sync(t, &json!({"iterations":8}));
         assert_eq!(presets.selected, None);
         assert_eq!(presets.library.items[t.key()]["Original"], values);
+    }
+
+    #[test]
+    fn regression_legacy_cylinder_keeps_name_after_load() {
+        let path = std::env::temp_dir().join(format!("legacy-cylinder-{}.json", std::process::id()));
+        let old = json!({"sigma_factor":0.0,"held_radius_mm":null,"window_inset_mm":null});
+        fs::write(&path, json!({"Cylinder":{"Old":old}}).to_string()).unwrap();
+        let mut presets = Presets {
+            library: Library::load(Some(path.clone())),
+            selected: Some("Old".into()),
+            dialog: None,
+        };
+        fs::remove_file(path).unwrap();
+        let mut loaded = old;
+        loaded["search"] = json!({"multi":false,"automatic":0});
+        presets.sync(Tool::Cylinder, &loaded);
+        assert_eq!(presets.selected.as_deref(), Some("Old"));
+    }
+
+    #[test]
+    fn regression_solid_presets_must_be_reloadable() {
+        use crate::panels::mesh::MeshPanel;
+        let t = Tool::SolidCopy;
+        let mut v = MeshPanel::default().parameters(t);
+        let path = std::env::temp_dir().join(format!("solid-preset-{}.json", std::process::id()));
+        let mut lib = Library::load(Some(path.clone()));
+        for (i, (base, floor, valid)) in [(0., true, false), (0.79, true, false), (0.8, true, true), (0., false, true)].into_iter().enumerate() {
+            v["base"] = json!(base);
+            v["floor"] = json!(floor);
+            let name = i.to_string();
+            let result = lib.change(t.key(), &name, Some(v.clone()));
+            assert_eq!(result.is_ok(), valid, "{v}");
+            let saved = Library::read(&path).unwrap();
+            let data = saved.get(t.key()).and_then(|group| group.get(&name));
+            assert_eq!(data.is_some_and(|data| MeshPanel::default().restore(t, data)), valid);
+        }
+        fs::remove_file(path.with_added_extension("lock")).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

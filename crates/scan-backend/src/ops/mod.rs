@@ -1,6 +1,7 @@
 //! Shared offline geometry, editing, alignment, metrology, and project/export command handlers
 //! used by both [`super::LiveScannerBackend`] and [`super::MockScannerBackend`].
 
+mod cloud_input;
 mod align;
 mod fusion;
 #[cfg(test)] mod fusion_tests;
@@ -58,7 +59,7 @@ fn edit_undo_label(cmd: &EditCmd) -> Option<&'static str> {
         EditCmd::AlignToCoordSystem { .. } => Some("Align to Coordinate System"),
         EditCmd::AlignScans { .. } => Some("Align Scans"),
         EditCmd::AlignPairByPoints { .. } => Some("Align Pair by Points"),
-        EditCmd::MergeScans { .. } => Some("Merge Scans"),
+        EditCmd::MergeCloudInputs { .. } | EditCmd::MergeScans { .. } => Some("Merge Scans"),
     }
 }
 
@@ -69,6 +70,20 @@ pub fn handle_edit_cmd(
     events: &mut Vec<BackendEvent>,
     cmd: EditCmd,
 ) -> Result<(), String> {
+    let cmd = match cmd {
+        EditCmd::MergeCloudInputs { project_epoch, sources, voxel_mm } => {
+            if project_epoch != state.project_epoch || state.active_job.is_some() || state.recording_raw
+                || matches!(state.device.session_state, scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused)
+                || sources.iter().any(|&(id, rev)| {
+                    store.clouds.get(&id).is_none_or(|c| c.revision != rev || c.positions.is_empty())
+                        || !state.scene.iter().any(|n| n.id == id && n.kind == SceneNodeKind::PointCloud && !n.locked)
+                }) {
+                return Err("Quellen nicht verfügbar oder geändert. Auswahl erneut prüfen.".into());
+            }
+            EditCmd::MergeScans { sources: sources.into_iter().map(|(id, _)| id).collect(), voxel_mm }
+        }
+        other => other,
+    };
     let filtered = match &cmd {
         EditCmd::OnSelection { target, epoch, revision, command } => {
             if !matches!(command.as_ref(), EditCmd::AutoRemoveFloor { target: id, .. }
@@ -154,7 +169,10 @@ pub(crate) struct SceneSnapshot {
 /// Mutable scene store shared by both live and mock backends.
 #[derive(Default)]
 pub struct SceneStore {
+    // Synchronous dispatch only; never saved or included in undo.
+    bound_input: Option<SceneNodeId>,
     pending_fusion: Option<fusion::Pending>,
+    smoothing_draft: Option<mesh::fusion::Draft>,
     originals: originals::Originals,
     pub(crate) timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
@@ -379,6 +397,7 @@ impl SceneStore {
     }
 
     pub(crate) fn push_undo(&mut self, snap: SceneSnapshot, state: &mut AppStateSnapshot) {
+        self.clear_smoothing_preview(state);
         metrology::refresh(self, state);
         self.undo_stack.push(snap);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
@@ -388,7 +407,13 @@ impl SceneStore {
         self.sync_history_flags(state);
     }
 
+    fn clear_smoothing_preview(&mut self, state: &mut AppStateSnapshot) {
+        self.smoothing_draft = None;
+        state.smoothing_preview = None;
+    }
+
     pub fn clear_history(&mut self, state: &mut AppStateSnapshot) {
+        self.clear_smoothing_preview(state);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.sync_history_flags(state);
@@ -406,6 +431,7 @@ impl SceneStore {
         events: &mut Vec<BackendEvent>,
     ) {
         fusion::cancel(self, state);
+        self.clear_smoothing_preview(state);
         self.clouds = snap.clouds;
         self.originals = snap.originals;
         self.volumes = snap.volumes;
@@ -616,15 +642,6 @@ pub(crate) fn compute_planar_uvs(positions: &[[f32; 3]]) -> Vec<[f32; 2]> {
         .iter()
         .map(|p| [(p[0] - mn[0]) / sx, (p[2] - mn[2]) / sz])
         .collect()
-}
-
-pub(crate) fn pose_to_mat4(p: &Pose3) -> [[f32; 4]; 4] {
-    [
-        [p.r[0][0] as f32, p.r[1][0] as f32, p.r[2][0] as f32, 0.0],
-        [p.r[0][1] as f32, p.r[1][1] as f32, p.r[2][1] as f32, 0.0],
-        [p.r[0][2] as f32, p.r[1][2] as f32, p.r[2][2] as f32, 0.0],
-        [p.t[0] as f32, p.t[1] as f32, p.t[2] as f32, 1.0],
-    ]
 }
 
 pub(crate) fn apply_pose_to_node(

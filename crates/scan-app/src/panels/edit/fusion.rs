@@ -1,5 +1,5 @@
 //! Studio-only replay. A request owns its cancellation signal until adoption.
-use super::{PanelCtx, balance_timeline, localized_target, number, tr};
+use super::{PanelCtx, localized_target, number, tr};
 use crate::ui_kit::{fields, primary_button};
 use scan_api::{AppStateSnapshot, FusionRequest, MeshCmd, SceneNodeKind, UiCommand};
 use serde_json::{Value, json};
@@ -85,20 +85,30 @@ impl FusionTool {
     }
 
     pub(super) fn visible(&self, snap: &AppStateSnapshot) -> bool {
-        !self.compare
-            && self.pending.as_ref().is_some_and(|(r, _)| {
-                snap.active_node == Some(r.source)
-                    && snap.project_epoch == r.epoch
-                    && snap.active_cloud_revision == Some(r.revision)
-                    && balance_timeline(snap).map_or(0, |t| t.cursor) == r.cursor
-                    && snap
-                        .fusion_preview
-                        .as_ref()
-                        .is_some_and(|p| p.request == *r)
-            })
+        !self.compare && self.source(snap).is_some()
     }
 
-    pub(super) fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+    pub(super) fn source(&self, snap: &AppStateSnapshot) -> Option<scan_api::SceneNodeId> {
+        let (r, _) = self.pending.as_ref()?;
+        let cursor = snap
+            .timelines
+            .iter()
+            .find(|t| t.node == r.source && (1..=t.frames).contains(&t.cursor))
+            .map_or(0, |t| t.cursor);
+        (snap.project_epoch == r.epoch
+            && cursor == r.cursor
+            && super::preview_source(snap, r.source, r.revision)
+            && snap.fusion_preview.as_ref()?.request == *r)
+            .then_some(r.source)
+    }
+
+    pub(super) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        de: bool,
+        input: Option<scan_api::CloudSourceInfo>,
+    ) {
         let text = |d, e| tr(de, d, e);
         let s = ctx.snap;
         if let Some(job) = &s.active_job {
@@ -108,12 +118,20 @@ impl FusionTool {
             }
             return;
         }
-        let node = match localized_target(s, SceneNodeKind::PointCloud, de) {
-            Ok(node) => node,
-            Err(reason) => {
+        let (source, revision, oriented) = if let Some(info) = input {
+            if !super::offline_ready(s, info) {
                 self.cancel(ctx);
-                ui.label(reason);
                 return;
+            }
+            (info.node, Some(info.revision), info.oriented_import)
+        } else {
+            match localized_target(s, SceneNodeKind::PointCloud, de) {
+                Ok(node) => (node.id, s.active_cloud_revision, s.active_oriented_import),
+                Err(reason) => {
+                    self.cancel(ctx);
+                    ui.label(reason);
+                    return;
+                }
             }
         };
         if ctx.selected_points != 0 {
@@ -124,7 +142,10 @@ impl FusionTool {
             ));
             return;
         }
-        let timeline = balance_timeline(s);
+        let timeline = s
+            .timelines
+            .iter()
+            .find(|t| t.node == source && (1..=t.frames).contains(&t.cursor));
         let mut steps = 0;
         let mut poses = 0;
         if let Some(t) = timeline {
@@ -148,15 +169,15 @@ impl FusionTool {
                 t.voxel_mm
             ));
         } else {
-            self.cancel_if_scan(ctx);
+            self.cancel_if_scan(ctx, oriented);
             ui.strong(text("Keine Messzeitleiste", "No scan timeline"));
-            if !s.active_oriented_import {
+            if !oriented {
                 ui.label(text("Für die Neufusion einen Originalscan mit Einzelmessungen im vollständigen Projekt auswählen.", "Select an original scan with observations in a full project to replay measurements."));
                 return;
             }
             ui.label(text("Nur die importierte Oberfläche mit Normalen neu abtasten. Keine Einzelmessungen oder Kameraposen.", "Resample the oriented imported surface only. No individual observations or camera poses."));
         }
-        let Some(revision) = s.active_cloud_revision else {
+        let Some(revision) = revision else {
             self.cancel(ctx);
             return;
         };
@@ -176,7 +197,7 @@ impl FusionTool {
             .pending
             .as_ref()
             .is_some_and(|(r, _)| s.fusion_preview.as_ref().is_some_and(|p| p.request == *r));
-        self.actions(ui, ctx, steps, can_optimize, node.id, revision, de);
+        self.actions(ui, ctx, steps, can_optimize, source, revision, de);
         if !reviewing {
             fields::advanced(
                 ui,
@@ -274,7 +295,11 @@ impl FusionTool {
         let request = FusionRequest {
             source,
             epoch: s.project_epoch,
-            cursor: balance_timeline(s).map_or(0, |t| t.cursor),
+            cursor: s
+                .timelines
+                .iter()
+                .find(|t| t.node == source && (1..=t.frames).contains(&t.cursor))
+                .map_or(0, |t| t.cursor),
             revision,
             voxel: self.voxel,
             band: self.voxel * self.band_cells,
@@ -375,10 +400,8 @@ impl FusionTool {
         }
     }
 
-    fn cancel_if_scan(&mut self, ctx: &mut PanelCtx<'_>) {
-        if !ctx.snap.active_oriented_import
-            || self.pending.as_ref().is_some_and(|(r, _)| r.cursor != 0)
-        {
+    fn cancel_if_scan(&mut self, ctx: &mut PanelCtx<'_>, oriented: bool) {
+        if !oriented || self.pending.as_ref().is_some_and(|(r, _)| r.cursor != 0) {
             self.cancel(ctx);
         }
     }

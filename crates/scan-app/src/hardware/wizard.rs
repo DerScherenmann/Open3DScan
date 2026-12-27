@@ -42,7 +42,7 @@ impl Wizard {
         self.outcome = Some(self.job.take().unwrap().join().unwrap_or(Outcome::Failed));
         self.deployment = None;
         self.refresh();
-        if self.ready() && idle(snap) {commands.push(UiCommand::Capture(CaptureCmd::RefreshDevice));}
+        if self.ready() && idle(snap) {commands.push(UiCommand::Capture(CaptureCmd::RefreshPresence));}
     }
     pub fn show(&mut self, ui: &mut egui::Ui, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>, de: bool) {
         let t = |a: &'static str,b: &'static str| if de {a} else {b};
@@ -56,7 +56,7 @@ impl Wizard {
             let was_ready = self.ready();
             self.refresh();
             if idle(snap) && (manual || (!was_ready && self.ready())) {
-                commands.push(UiCommand::Capture(CaptureCmd::RefreshDevice));
+                commands.push(UiCommand::Capture(CaptureCmd::RefreshPresence));
             }
         }
         if let Some(e) = &self.error {ui.colored_label(STATUS_RED, format!("USB / sysfs: {e}"));}

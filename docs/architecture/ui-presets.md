@@ -18,6 +18,13 @@ Validate the complete payload before updating any field. Never serialize scene I
 
 When changing the library, lock the stable sidecar, reread the current file under the lock, apply the change and replace the file atomically. A rename alone does not prevent stale writers from losing other instances' additions. Surface errors rather than pretending a save succeeded.
 
+### Validation and compatibility
+
+- For a watertight copy with a floor, base thickness must be at least twice the grid pitch. Invalid drafts cannot be saved, but the dropdown must remain usable. A rejected library entry can be removed only after explicit confirmation.
+- Cylinder and plane store `search.multi` and `search.automatic` (0–16). Legacy cylinders without `search` start with one manual pick and no automatic seeds. Never store seed coordinates, target revisions or links to measurement reports. A changed pick mode clears existing seeds.
+- Escape belongs to the topmost popup first. Closing the list leaves the inspector and draft intact. Only the next Escape cancels the tool.
+- Review of outlier matches is not a preset. Changing the threshold or source revision or closing the tool invalidates that confirmation.
+
 ## Different lifetimes
 
 An inspector draft is temporary and tool-specific, even if tools share panel fields. Cancel restores the starting values; a named preset survives reopening. Existing Scan profiles use `ScanPreset` and `PresetStore` in [the Scan preset module](../../crates/scan-app/src/panels/presets.rs). Device settings remain separate. Do not interpret a profile as a workspace snapshot or use it to bypass the [Scan boundary](ui-workspaces.md).

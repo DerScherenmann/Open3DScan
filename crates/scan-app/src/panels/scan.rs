@@ -24,6 +24,13 @@ enum PrimaryScanMode {
 }
 
 mod timeline;
+#[cfg(test)]
+mod preset_tests;
+
+enum PresetError {
+    Save(std::io::Error),
+    Delete(std::io::Error),
+}
 
 pub(crate) struct ScanPanel {
     pub(crate) jump_to: Option<Tool>,
@@ -40,6 +47,7 @@ pub(crate) struct ScanPanel {
     presets: PresetStore,
     selected_preset: usize,
     new_preset_name: String,
+    preset_error: Option<PresetError>,
     pub(crate) request_settings: bool,
     last_profile_mode: Option<(Option<scan_api::ScannerId>, ScanMode, TrackingMode, bool)>,
     photo_units: bool,
@@ -323,6 +331,7 @@ impl Default for ScanPanel {
             presets: PresetStore::default(),
             selected_preset: 0,
             new_preset_name: String::new(),
+            preset_error: None,
             request_settings: false,
             last_profile_mode: None,
             photo_units: true,
@@ -525,10 +534,31 @@ impl ScanPanel {
                 {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
                 }
+                if dev.idle_start_seconds > 0 {
+                    let label = tr(de, "Starttaste deaktivieren", "Disable Start button");
+                    if ui.small_button(format!("{label} · {} s", dev.idle_start_seconds)).clicked() {
+                        ctx.commands.push(UiCommand::Capture(CaptureCmd::CancelStartListener));
+                    }
+                } else if ready && dev.connected && let Some(id) = &dev.active_scanner_id {
+                    ui.push_id((ctx.snap.project_epoch, &id.0), |ui| {
+                        let label = tr(de, "Starttaste für 60 s aktivieren", "Enable Start button for 60 s");
+                        if ui.add_enabled(!pending && ctx.snap.active_job.is_none(), egui::Button::new(label).small())
+                            .on_hover_text(tr(de,
+                                "Einmalig die beleuchtete Vorschau per Scannertaste starten. Ohne Freigabe bleibt der Scanner im Leerlauf frei.",
+                                "Allow one press of the scanner button to start the illuminated preview. Otherwise the idle scanner remains free."))
+                            .clicked()
+                        {
+                            ctx.commands.push(UiCommand::Capture(CaptureCmd::ListenForStart(id.clone())));
+                        }
+                    });
+                }
             } else {
                 ui.columns(2, |cols| {
                     if scanning {
-                        if secondary_button(&mut cols[0], "Pause", true).clicked() {
+                        if secondary_button(&mut cols[0], "Pause", true)
+                            .on_hover_text(tr(de, "Pause hält die Kameras bereit. Stopp gibt den Scanner frei.",
+                                "Pause keeps the cameras ready. Stop releases the scanner."))
+                            .clicked() {
                             ctx.commands.push(UiCommand::Capture(CaptureCmd::PauseScan));
                         }
                     } else if primary_button(
@@ -683,7 +713,7 @@ impl ScanPanel {
                             ui,
                             Icon::Refresh,
                             TEXT_MUTED,
-                            tr(de, "USB-Scanner aktualisieren", "Refresh USB scanner"),
+                            tr(de, "Firmware und Werkskalibrierung abfragen", "Read firmware and factory calibration"),
                         )
                         .clicked()
                         {
@@ -740,7 +770,7 @@ impl ScanPanel {
                     "Automatisches Geräteprofil nach Firmware",
                     "Automatic device profile based on firmware",
                 ));
-                self.calibrations.picker(ui, ctx.snap, ctx.commands);
+                self.calibrations.picker(ui, ctx.snap, ctx.commands, de);
             });
         });
         if locked(dev) {
@@ -1163,17 +1193,14 @@ impl ScanPanel {
                         tuning: dev.tuning,
                         mesh_resolution: ctx.snap.mesh_resolution,
                     };
-                    let saved_name = preset.name.clone();
-                    self.presets.save_custom(preset);
-                    if let Some(pos) = self
-                        .presets
-                        .presets
-                        .iter()
-                        .position(|p| !p.builtin && p.name == saved_name)
-                    {
-                        self.selected_preset = pos;
+                    match self.presets.save_custom(preset) {
+                        Ok(index) => {
+                            self.selected_preset = index;
+                            self.new_preset_name.clear();
+                            self.preset_error = None;
+                        }
+                        Err(error) => self.preset_error = Some(PresetError::Save(error)),
                     }
-                    self.new_preset_name.clear();
                 }
                 if is_custom
                     && ui
@@ -1185,11 +1212,29 @@ impl ScanPanel {
                         ))
                         .clicked()
                 {
-                    let del_name = current_name.clone();
-                    self.presets.delete_custom(&del_name);
-                    self.selected_preset = 0;
+                    let name = self.presets.presets[self.selected_preset].name.clone();
+                    match self.presets.delete_custom(&name) {
+                        Ok(()) => {
+                            self.selected_preset = 0;
+                            self.preset_error = None;
+                        }
+                        Err(error) => self.preset_error = Some(PresetError::Delete(error)),
+                    }
                 }
             });
+            if let Some(error) = &self.preset_error {
+                let (message, cause) = match error {
+                    PresetError::Save(e) => (
+                        tr(de, "Vorlage konnte nicht gespeichert werden", "Could not save preset"),
+                        e,
+                    ),
+                    PresetError::Delete(e) => (
+                        tr(de, "Vorlage konnte nicht gelöscht werden", "Could not delete preset"),
+                        e,
+                    ),
+                };
+                ui.colored_label(STATUS_RED, format!("{message}: {cause}"));
+            }
             ui.add_space(6.0);
             if secondary_button(
                 ui,
@@ -1470,6 +1515,15 @@ impl ScanPanel {
                     ui.selectable_value(&mut automatic, true, "Auto");
                     ui.selectable_value(&mut automatic, false, tr(de, "Manuell", "Manual"));
                 });
+                if dev.fusion_ram_auto && !automatic && dev.available_mb > 0
+                    && manual_mb == scan_api::DEFAULT_FUSION_RAM_MB
+                {
+                    let reading = scan_api::memory::MemoryReading {
+                        available_mib: dev.available_mb,
+                        rss_mib: dev.process_rss_mb,
+                    };
+                    manual_mb = reading.budget(None, reserve_pct).max(scan_api::FUSION_RAM_MIN_MB);
+                }
                 if !automatic {
                     ui.horizontal(|ui| {
                         ui.label(tr(de, "Volumenlimit", "Volume limit"));
@@ -2057,6 +2111,8 @@ mod profile_sync_tests {
                 Some(CaptureCmd::StartScan),
             ),
             (Paused, true, "Scan starten", None),
+            (Ready, false, "Starttaste für 60 s aktivieren", Some(CaptureCmd::ListenForStart(scan_api::ScannerId("test".into())))),
+            (Ready, false, "Starttaste deaktivieren · 35 s", Some(CaptureCmd::CancelStartListener)),
             (Paused, false, "Scan starten", Some(CaptureCmd::ToggleScan)),
             (Scanning, false, "Pause", Some(CaptureCmd::PauseScan)),
             (Scanning, false, "Stopp", Some(CaptureCmd::StopScan)),
@@ -2065,6 +2121,10 @@ mod profile_sync_tests {
             snap.device.session_state = state;
             snap.device.connected = true;
             snap.device.waiting_for_stereo = waiting;
+            snap.device.active_scanner_id = Some(scan_api::ScannerId("test".into()));
+            if button.starts_with("Starttaste deaktivieren") {
+                snap.device.idle_start_seconds = 35;
+            }
             let mut panel = ScanPanel::default();
             let egui = egui::Context::default();
             let frame = |panel: &mut ScanPanel, events| {

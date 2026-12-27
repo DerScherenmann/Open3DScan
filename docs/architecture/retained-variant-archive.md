@@ -13,11 +13,12 @@ unarchived, never reconstructed settings from current defaults. The earlier
 incomplete **unreleased** detail-v1/parameter-v1/report-v1 draft is not accepted as
 complete detail; new records use detail version **2**.
 
-Each all-original retained-source GoalMesh archives the exact `SCNSRC01` bytes
+GoalMesh with fully identified retained fields archives the exact `SCNSRC01` bytes
 before extraction and decodes that frozen payload for extraction **and deviation**.
 It includes volume quality, source-to-scene pose, cut/support, owners and flags.
-Source revision is explicitly optional. Point-derived and mixed-provenance paths
-remain unarchived rather than being labelled as complete retained history.
+The variant records the source cloud revision when available; missing revisions
+remain unknown. Point fallback and sets containing any imported or undocumented
+field remain unarchived, even when combined with original measurements.
 `Arc<[u8]>` shares large frozen payloads across in-memory history/Undo clones;
 those payloads never enter UI snapshots.
 
@@ -40,6 +41,36 @@ both metrology mutation routes (ComputeDeviationMap and DatumAlign321). Guards
 run before buffer, transform, report, shading or event changes. Ordinary editable
 meshes retain their existing algorithms. Rename, visibility and appearance/UV
 changes do not change the frozen geometry identity.
+
+## Smoothing provenance (SCNSRC01)
+
+After the eight-byte magic and u32 field count, each binding starts with its
+u64 origin and one provenance byte. The same binding format is used inside
+original-cloud records (without the magic). Existing tags remain byte-compatible:
+`0` means nonoriginal with unknown history (including import reconstruction and
+old filtered copies), `1` means original. Names and geometry never upgrade tag 0.
+
+Tag `2` means one measured-field smoothing pass, version 1. Before the unchanged
+pose, support/owners and volume data it inserts, in order (little-endian):
+
+- u64 source cloud ID, u64 source revision at filtering, u64 parent field origin;
+- 32-byte SHA-256 of the entire frozen input set before filtering (including any
+  compression envelope), not a hash of the displayed points;
+- six f32 values: `flat`, `round`, `edge`, `detail`, `anchor` (each 0–1) and
+  `limit_mm` (0.001–1). Nonfinite and out-of-range values are rejected.
+
+Each derived component gets a fresh origin; its historical IDs do not require
+live nodes. The input digest identifies the parent snapshot but does not embed
+it. Merges and cuts retain individual histories. Unknown tags fail closed;
+older readers reject tag 2 rather than treating it as an original scan.
+
+`goal-mesh-retained/1`, `goal-mesh-smoothed/1` and
+`goal-mesh-retained-smoothed/1` identify all-original, all-smoothed and combined
+known fields respectively. Only the first may set `used_retained_volume` (direct
+scan-time reference). Save and open check these claims against the frozen fields.
+The archive input digest covers the filtered fields **and** histories; the
+parameter digest still covers mesh settings. Deviation is measured against the
+archived input, not a reconstruction of its parents.
 
 ## Typed detail codec scope
 

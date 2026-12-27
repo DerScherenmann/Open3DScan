@@ -6,21 +6,18 @@ pub struct MemoryReading {
 }
 
 impl MemoryReading {
-    /// Total volume target, not additional space. Pass 20 for automatic
-    /// reserve. Zero means pause integration; retain existing data.
-    pub fn budget(self, baseline_rss_mib: u64, manual_mib: Option<u32>, reserve_pct: u8) -> u32 {
-        // Reconstruct the pool before scan growth, so our own allocations
-        // don't shrink the target each time we poll.
-        let growth = self.rss_mib.saturating_sub(baseline_rss_mib);
-        let pool = self.available_mib.saturating_add(growth);
-        let reserve = (u128::from(pool) * u128::from(reserve_pct.min(100))).div_ceil(100) as u64;
-        let reserve = reserve.max(4096);
-        if self.available_mib <= reserve {
-            return 0;
-        }
-        // Keep one MiB of extraction scratch for every MiB of volume.
-        let volume = (pool - reserve) / 2;
-        volume.min(u64::from(manual_mib.unwrap_or(u32::MAX))) as u32
+    /// Max usable volume memory: available RAM minus a flat percentage margin
+    /// (default 20%). `manual_mib` caps the target. Zero available pauses
+    /// integration. Deliberately no mid-scan dynamics: the value only moves
+    /// with the system's available memory, never with the scan's own RSS
+    /// growth, and it is never halved for hypothetical extraction scratch —
+    /// the adaptive field self-limits by evicting stale cells instead.
+    pub fn budget(self, manual_mib: Option<u32>, reserve_pct: u8) -> u32 {
+        let margin = (u128::from(self.available_mib)
+            * u128::from(reserve_pct.min(100)))
+        .div_ceil(100) as u64;
+        let usable = self.available_mib.saturating_sub(margin);
+        usable.min(u64::from(manual_mib.unwrap_or(u32::MAX))) as u32
     }
 
     /// None on unsupported hosts or when a required proc field is unavailable.
@@ -97,22 +94,19 @@ mod tests {
 
     #[test]
     fn protects_system_and_mesh_even_in_manual_mode() {
-        let budget = |available_mib, rss_mib, manual| {
-            MemoryReading {
-                available_mib,
-                rss_mib,
-            }
-            .budget(100, manual, 20)
+        let budget = |available_mib: u64, manual: Option<u32>, reserve_pct: u8| {
+            MemoryReading { available_mib, rss_mib: 0 }.budget(manual, reserve_pct)
         };
-        assert_eq!(budget(8192, 100, None), 2048);
-        assert_eq!(budget(8192, 100, Some(9999)), 2048);
-        assert_eq!(budget(8192, 100, Some(512)), 512);
-        assert_eq!(budget(4096, 100, Some(512)), 0);
-        assert_eq!(budget(25000, 100, None), 10000);
-        assert_eq!(budget(23000, 2100, None), 10000);
-        assert!(budget(26000, 2100, None) > 10000);
-        assert_eq!(budget(8192, 0, None), 2048);
-        assert_eq!(budget(u64::MAX, u64::MAX, None), u32::MAX);
+        // Flat margin: available minus the reserve percent, no halving, no 4 GiB floor.
+        assert_eq!(budget(8192, None, 20), 6553); // ceil(8192*0.2)=1639 margin -> 6553
+        assert_eq!(budget(8192, Some(9999), 20), 6553);
+        assert_eq!(budget(8192, Some(512), 20), 512);
+        assert_eq!(budget(100, Some(512), 20), 80);
+        assert_eq!(budget(4096, None, 20), 3276);
+        assert_eq!(budget(25000, None, 20), 20000);
+        assert_eq!(budget(25000, Some(2100), 20), 2100);
+        assert_eq!(budget(25000, None, 0), 25000);
+        assert_eq!(budget(u64::MAX, None, 20), u32::MAX);
     }
 
     #[cfg(target_os = "linux")]

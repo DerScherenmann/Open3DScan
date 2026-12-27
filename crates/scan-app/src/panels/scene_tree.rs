@@ -23,6 +23,32 @@ mod tests {
     use scan_api::*;
 
     #[test]
+    fn ui114_scene_headers_follow_language_not_object_names() {
+        let mut snap = scan_backend::MockScannerBackend::new().snapshot();
+        snap.scene[0].name = "Messung".into();
+        let mut tree = SceneTreePanel::default();
+        let ctx = egui::Context::default();
+        for (de, title) in [(true, "Punktwolken"), (false, "Point clouds")] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                tree.ui(ui, &mut PanelCtx {
+                    snap: &snap,
+                    commands: &mut vec![],
+                    fit_node: &mut None,
+                    selected_points: 0,
+                    interaction: &mut Default::default(),
+                }, de);
+            });
+            out.textures_delta.clear();
+            let labels = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(labels.iter().any(|t| t.starts_with(title)), "{labels:?}");
+            assert!(labels.contains(&"Messung"));
+        }
+    }
+
+    #[test]
     fn outliner_export_rejects_replaced_project() {
         let mut snap = scan_backend::MockScannerBackend::new().snapshot();
         let target = snap.scene[0].id;
@@ -92,6 +118,7 @@ impl SceneTreePanel {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let tr = |de_text, en_text| if de { de_text } else { en_text };
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_title(ui, if de { "Szene" } else { "Scene" });
@@ -115,7 +142,7 @@ impl SceneTreePanel {
             if ctx.snap.scene.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("No scans yet. Arm the scanner or open a project.")
+                    RichText::new(tr("Noch keine Scans. In Scan aufnehmen oder Projekt öffnen.", "No scans yet. Arm the scanner or open a project."))
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -129,17 +156,17 @@ impl SceneTreePanel {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (kind, title) in [
-                        (SceneNodeKind::PointCloud, "Punktwolken"),
-                        (SceneNodeKind::Mesh, "Vernetzungen"),
-                        (SceneNodeKind::CadReference, "CAD-Referenzen"),
-                        (SceneNodeKind::CrossSection, "Schnitte"),
-                        (SceneNodeKind::FittedPrimitive, "Formelemente"),
+                        (SceneNodeKind::PointCloud, tr("Punktwolken", "Point clouds")),
+                        (SceneNodeKind::Mesh, tr("Vernetzungen", "Meshes")),
+                        (SceneNodeKind::CadReference, tr("CAD-Referenzen", "CAD references")),
+                        (SceneNodeKind::CrossSection, tr("Schnitte", "Cross sections")),
+                        (SceneNodeKind::FittedPrimitive, tr("Formelemente", "Fitted primitives")),
                     ] {
                         let nodes = ctx.snap.scene.iter().filter(|n| n.kind == kind);
                         let count = nodes.clone().count();
                         if count == 0 { continue; }
                         egui::CollapsingHeader::new(format!("{title} ({count})"))
-                            .id_salt((ctx.snap.project_epoch, title)).default_open(true)
+                            .id_salt((ctx.snap.project_epoch, std::mem::discriminant(&kind))).default_open(true)
                             .show(ui, |ui| {
                     for node in nodes {
                         let is_active = ctx.snap.active_node == Some(node.id);
@@ -183,9 +210,9 @@ impl SceneTreePanel {
                                         eye_icon,
                                         eye_col,
                                         if node.visible {
-                                            "Hide in viewport"
+                                            tr("Im Ansichtsfenster ausblenden", "Hide in viewport")
                                         } else {
-                                            "Show in viewport"
+                                            tr("Im Ansichtsfenster anzeigen", "Show in viewport")
                                         },
                                     )
                                     .clicked()
@@ -262,7 +289,7 @@ impl SceneTreePanel {
                                                 .truncate()
                                                 .sense(egui::Sense::click()),
                                             )
-                                            .on_hover_text(format!("{}\nKlick: isolieren · Rechtsklick: Aktionen", node.name));
+                                            .on_hover_text(format!("{}\n{}", node.name, tr("Klick: isolieren · Rechtsklick: Aktionen", "Click to isolate · Right-click for actions")));
                                         if name_resp.clicked() {
                                             ctx.commands.push(UiCommand::Scene(
                                                 SceneCmd::SelectNode(Some(node.id)),
@@ -305,7 +332,7 @@ impl SceneTreePanel {
                                             }
 
                                             ui.separator();
-                                            if ui.button("Select & Isolate").clicked() {
+                                            if ui.button(tr("Auswählen und isolieren", "Select & Isolate")).clicked() {
                                                 ctx.commands.push(UiCommand::Scene(
                                                     SceneCmd::SelectNode(Some(node_id)),
                                                 ));
@@ -323,7 +350,7 @@ impl SceneTreePanel {
                                                 ui.close();
                                             }
                                             if ui
-                                                .button(if node_visible { "Hide" } else { "Show" })
+                                                .button(if node_visible { tr("Ausblenden", "Hide") } else { tr("Anzeigen", "Show") })
                                                 .clicked()
                                             {
                                                 ctx.commands.push(UiCommand::Scene(
@@ -334,7 +361,7 @@ impl SceneTreePanel {
                                                 ));
                                                 ui.close();
                                             }
-                                            if ui.button("Show All").clicked() {
+                                            if ui.button(tr("Alle anzeigen", "Show All")).clicked() {
                                                 for other in &ctx.snap.scene {
                                                     ctx.commands.push(UiCommand::Scene(
                                                         SceneCmd::SetNodeVisible(other.id, true),
@@ -342,18 +369,18 @@ impl SceneTreePanel {
                                                 }
                                                 ui.close();
                                             }
-                                            if ui.button("Frame Camera").clicked() {
+                                            if ui.button(tr("Kamera ausrichten", "Frame Camera")).clicked() {
                                                 *ctx.fit_node = Some(node_id);
                                                 ui.close();
                                             }
 
                                             ui.separator();
-                                            if ui.button("Rename").clicked() {
+                                            if ui.button(tr("Umbenennen", "Rename")).clicked() {
                                                 self.renaming = Some((node_id, node_name.clone()));
                                                 ui.close();
                                             }
                                             if ui
-                                                .button(RichText::new("Delete").color(STATUS_RED))
+                                                .button(RichText::new(tr("Löschen", "Delete")).color(STATUS_RED))
                                                 .clicked()
                                             {
                                                 ctx.commands.push(UiCommand::Scene(
@@ -373,7 +400,7 @@ impl SceneTreePanel {
                                                 ui,
                                                 Icon::Trash,
                                                 STATUS_RED,
-                                                "Delete node",
+                                                tr("Objekt löschen", "Delete node"),
                                             )
                                             .clicked()
                                             {
@@ -385,7 +412,7 @@ impl SceneTreePanel {
                                                 ui,
                                                 Icon::Rename,
                                                 TEXT_MUTED,
-                                                "Rename node",
+                                                tr("Objekt umbenennen", "Rename node"),
                                             )
                                             .clicked()
                                             {
@@ -395,7 +422,7 @@ impl SceneTreePanel {
                                                 ui,
                                                 Icon::Focus,
                                                 TEXT_MUTED,
-                                                "Frame camera on node",
+                                                tr("Kamera auf Objekt ausrichten", "Frame camera on node"),
                                             )
                                             .clicked()
                                             {
@@ -456,12 +483,12 @@ impl SceneTreePanel {
                     .inner_margin(Margin::symmetric(7, 4))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} pts · {} tris",
-                                    format_count(active.vertex_count),
-                                    format_count(active.triangle_count),
+                                    "{} {} · {} {}",
+                                    format_count(active.vertex_count), tr("Pkt.", "pts"),
+                                    format_count(active.triangle_count), tr("Dreiecke", "tris"),
                                 ))
                                 .monospace()
                                 .size(10.5)

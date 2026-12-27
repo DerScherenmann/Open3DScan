@@ -24,6 +24,9 @@ impl RaptorStudioApp {
         {
             return None;
         }
+        if matches!(t, Generate | SmoothFusion | FusionCloud) && !s.cloud_sources.is_empty() {
+            return self.cloud_unavailable(t,s);
+        }
         self.missing_for_apply(t, s)
     }
 
@@ -31,6 +34,12 @@ impl RaptorStudioApp {
         let tr = |de, en| self.settings.tr(de, en).to_owned();
         let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
         let target = |kind| crate::panels::edit::localized_target(s, kind, de);
+        if matches!(t, Generate | SmoothFusion | FusionCloud) && !s.cloud_sources.is_empty() {
+            if self.inspected_tool() != Some(t) || self.bound_cloud().is_none() {
+                return Some(tr("Quellpunktwolke wählen", "Choose a source cloud"));
+            }
+            return self.missing(t, s);
+        }
         let selected = s.scene.iter().any(|n| Some(n.id) == s.active_node);
         let mesh = || crate::hole_tool::HoleTool::target(s);
         match t {
@@ -51,7 +60,8 @@ impl RaptorStudioApp {
             Undo | Redo => (!(if t == Undo { s.can_undo } else { s.can_redo }))
                 .then(|| tr("Kein Eintrag", "No history entry")),
             Smooth => target(SceneNodeKind::Mesh).err(),
-            FusionCloud => target(SceneNodeKind::PointCloud).err(),
+            SolidCopy => crate::panels::edit::copy_target(s, SceneNodeKind::Mesh, de).err(),
+            SmoothFusion | FusionCloud => target(SceneNodeKind::PointCloud).err(),
             CloneCloud => target(SceneNodeKind::PointCloud).err().or_else(|| {
                 (!s.cloud_originals.iter().any(|o| Some(o.node) == s.active_node))
                     .then(|| tr("Kein Ausgangsstand verfügbar", "No original available"))
@@ -83,11 +93,13 @@ impl RaptorStudioApp {
             | Selection | DeletePoints | DeleteMarkers | Islands | Quality | Floor => {
                 target(SceneNodeKind::PointCloud).err()
             }
-            Base | Transform | Cylinder | Plane | Sphere | FitCylinder | Cone | Section | Datum
+            Datum => Some(self.text(Datum.item().tip).into()),
+            Base | Transform | Cylinder | Plane | Sphere | FitCylinder | Cone | Section
             | Heatmap => (!selected
                 || s.active_job.is_some()
                 || !s.scene.iter().any(|n| {
                     Some(n.id) == s.active_node
+                        && (t != Heatmap || n.vertex_count > 0)
                         && matches!(n.kind, SceneNodeKind::PointCloud | SceneNodeKind::Mesh)
                 }))
             .then(|| {

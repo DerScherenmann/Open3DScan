@@ -33,7 +33,7 @@ fn hash_tree(hash: &mut Sha256, path: &Path) {
     } else if matches!(
         path.extension().and_then(|s| s.to_str()),
         Some(
-            "rs" | "toml"
+            "rs" | "toml" | "py"
                 | "lock"
                 | "wgsl"
                 | "cpp"

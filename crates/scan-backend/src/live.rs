@@ -172,7 +172,7 @@ pub struct LiveScannerBackend {
     registry: ScannerRegistry,
     discovered: Vec<DiscoveredScanner>,
     device: Option<DiscoveredScanner>,
-    idle_hid: Option<HidImu>,
+    idle_hid: Option<(HidImu, Instant)>,
     idle_buttons_suspended: bool,
     session: Option<Box<dyn ScannerSession>>,
     calibration: Option<ScannerCalibration>,
@@ -236,6 +236,8 @@ pub struct LiveScannerBackend {
     /// inflated RMS): TSDF fusion is held back so a wrong pose cannot double-image the
     /// object in the volume.
     last_marker_fit_weak: bool,
+    /// Throttle for the adaptive-volume capacity warning (10 s).
+    last_capacity_warn: Option<std::time::Instant>,
     is_armed_preview: bool,
     stereo_after_us: i64,
     imu: ImuIntegrator,
@@ -333,7 +335,7 @@ impl LiveScannerBackend {
 
     pub fn new() -> Self {
         let mut this = Self::disconnected();
-        if let Err(error) = this.refresh_device() {
+        if let Err(error) = this.refresh_presence() {
             this.report_error(error);
         }
         this
@@ -412,6 +414,7 @@ impl LiveScannerBackend {
             last_emitter_reassert_us: 0,
             empty_laser_window: None,
             last_marker_fit_weak: false,
+            last_capacity_warn: None,
             is_armed_preview: false,
             stereo_after_us: 0,
             imu: ImuIntegrator::default(),
@@ -554,29 +557,15 @@ impl LiveScannerBackend {
         self.calibration = None;
         self.state.device.factory_calibration_text.clear();
         self.calibration_records.clear();
-        if let Some(driver) = self.registry.driver_for(&dev.info.driver_id)
-            && let Ok((cal, records)) = driver.load_calibration(&dev, self.state.device.scan_mode)
-        {
-            let cal = Self::apply_host_cal_override(
-                &dev.info.driver_id,
-                self.state.device.scan_mode,
-                cal,
-                &mut self.state,
-                &mut self.events,
-            );
-            self.calibration = Some(cal);
-            self.calibration_records = records;
-        }
 
         let msg = format!(
-            "Connected {} [{}] (FW {}, USB {} Mbps)",
+            "Detected {} [{}] (USB {} Mbps)",
             self.state.device.product_name,
             self.state.device.driver_id,
-            self.state.device.firmware_version,
             self.state.device.usb_speed_mbps
         );
         self.device = Some(dev);
-        self.open_idle_hid();
+        self.idle_hid = None;
         push_log(&mut self.state, &mut self.events, LogLevel::Info, msg);
     }
 
@@ -670,7 +659,7 @@ impl LiveScannerBackend {
         Ok(())
     }
 
-    fn refresh_device(&mut self) -> Result<(), String> {
+    fn refresh_presence(&mut self) -> Result<(), String> {
         if self.idle_buttons_suspended {
             return Err("Finish calibration before accessing the scanner".into());
         }
@@ -679,9 +668,35 @@ impl LiveScannerBackend {
         }
         let found = self
             .registry
-            .discover_all()
+            .list_attached()
             .map_err(|e| format!("USB discovery failed: {e}"))?;
         self.update_discovery(found, true);
+        Ok(())
+    }
+
+    // Keep version-dependent session setup and stream resync on the same active probe.
+    fn probe_selected(&mut self) -> Result<DiscoveredScanner, String> {
+        let selected = self.device.as_ref().ok_or("No 3D scanner connected")?;
+        let driver = self.registry.driver_for(&selected.info.driver_id).ok_or("Scanner driver missing")?;
+        let dev = driver.probe(&selected.usb).map_err(|e| format!("Scanner probe: {e}"))?;
+        self.state.device.firmware_version.clone_from(&dev.firmware_version);
+        self.state.device.hardware_version.clone_from(&dev.hardware_version);
+        self.state.device.sdk_version.clone_from(&dev.sdk_version);
+        self.device = Some(dev.clone());
+        Ok(dev)
+    }
+
+    fn refresh_device(&mut self) -> Result<(), String> {
+        self.refresh_presence()?;
+        if self.device.is_none() { return Ok(()); }
+        let dev = self.probe_selected()?;
+        let mode = self.state.device.scan_mode;
+        let driver = self.registry.driver_for(&dev.info.driver_id).ok_or("Scanner driver missing")?;
+        let (cal, records) = driver.load_calibration(&dev, mode)?;
+        self.calibration = Some(Self::apply_host_cal_override(
+            &dev.info.driver_id, mode, cal, &mut self.state, &mut self.events,
+        ));
+        self.calibration_records = records;
         Ok(())
     }
 
@@ -744,16 +759,17 @@ impl LiveScannerBackend {
         self.activate_discovered(dev);
     }
 
-    fn open_idle_hid(&mut self) {
-        if self.idle_buttons_suspended {
-            self.idle_hid = None;
-            return;
+    fn listen_for_start(&mut self, id: &ScannerId) -> Result<(), String> {
+        if self.idle_buttons_suspended || self.session.is_some() || self.emitter_shutdown_unconfirmed
+            || self.state.device.session_state != ScanSessionState::Ready
+        {
+            return Err("Scanner not ready for physical Start".into());
         }
-        self.idle_hid = self
-            .device
-            .as_ref()
-            .and_then(|d| d.hidraw_path.as_deref())
-            .and_then(|p| HidImu::open_readonly(p).ok());
+        let path = self.device.as_ref().filter(|d| &d.info.id == id)
+            .and_then(|d| d.hidraw_path.as_deref()).ok_or("Scanner Start key unavailable")?;
+        let hid = HidImu::open_readonly(path).map_err(|e| format!("Scanner Start: {e}"))?;
+        self.idle_hid = Some((hid, Instant::now() + Duration::from_secs(60)));
+        Ok(())
     }
 
     fn poll_idle_buttons(&mut self) {
@@ -762,7 +778,11 @@ impl LiveScannerBackend {
         }
         let mut trigger_arm = false;
         let mut drop_hid = false;
-        if let Some(hid) = self.idle_hid.as_mut() {
+        if let Some((hid, deadline)) = self.idle_hid.as_mut() {
+            if Instant::now() >= *deadline {
+                self.idle_hid = None;
+                return;
+            }
             let mut buf = [0u8; 256];
             for _ in 0..64 {
                 match hid.read_packet_timeout(&mut buf, 0) {
@@ -1030,36 +1050,51 @@ impl LiveScannerBackend {
     fn apply_memory_reading(&mut self, reading: Option<scan_api::memory::MemoryReading>) {
         let dev = &mut self.state.device;
         let manual = (!dev.fusion_ram_auto).then_some(dev.fusion_ram_mb);
-        let baseline = self.memory_baseline;
-        let (budget, growth) = if let Some(mem) = reading {
+        let budget = if let Some(mem) = reading {
             self.memory_seen = true;
-            if self.session.is_some() && baseline.is_none() {
+            if self.session.is_some() && self.memory_baseline.is_none() {
                 self.memory_baseline = Some(mem.rss_mib);
             }
             dev.available_mb = mem.available_mib;
             dev.process_rss_mb = mem.rss_mib;
-            let start = baseline.unwrap_or(mem.rss_mib);
-            (mem.budget(start,manual,dev.reserve_pct), mem.rss_mib.saturating_sub(start))
+            mem.budget(manual, dev.reserve_pct)
         } else {
             dev.available_mb = 0;
             dev.process_rss_mb = 0;
             if cfg!(target_os = "linux") || self.memory_seen {
-                (0, 0)
+                0
             } else {
-                (manual.unwrap_or(scan_api::DEFAULT_FUSION_RAM_MB).min(scan_api::DEFAULT_FUSION_RAM_MB), 0)
+                manual.unwrap_or(scan_api::DEFAULT_FUSION_RAM_MB).min(scan_api::DEFAULT_FUSION_RAM_MB)
             }
         };
         dev.volume_budget_mb = budget;
         if u64::from(budget) >= self.fixed_required_mib {
             self.fixed_required_mib = 0;
         }
-        dev.memory_blocked = growth >= u64::from(budget) || self.fixed_required_mib != 0;
+        let growth = match (self.memory_baseline, reading) {
+            (Some(base), Some(mem)) => mem.rss_mib.saturating_sub(base),
+            _ => 0,
+        };
+        // Adaptive mode self-limits by evicting stale cells: block only with no
+        // usable memory at all. The fixed volume has no such limiter — its real
+        // RSS growth past the budget still blocks. A vanished reading never
+        // reopens the fusion once a reading was seen (or on Linux at all).
+        dev.memory_blocked = if reading.is_some() {
+            if self.scan_used_adaptive {
+                budget == 0
+            } else {
+                growth >= u64::from(budget)
+            }
+        } else {
+            cfg!(target_os = "linux") || self.memory_seen
+        } || self.fixed_required_mib != 0;
         self.pipeline.profile.tsdf.max_voxels = scan_api::max_voxels_for_ram_mb(budget);
     }
 
     fn reset_live_fusion(&mut self, voxel_mm: f32) -> Result<(), String> {
         self.memory_baseline = None;
         self.fixed_required_mib = 0;
+        self.last_capacity_warn = None;
         self.volume_limited = false;
         self.refresh_memory();
         self.memory_baseline = (self.state.device.process_rss_mb > 0).then_some(self.state.device.process_rss_mb);
@@ -1083,16 +1118,7 @@ impl LiveScannerBackend {
     }
 
     fn arm_target(&mut self, resume:Option<history::Pending>) -> Result<(),String> {
-        let result = self.try_arm_scanner(resume);
-        // Calibration, cancellation and recording setup can all fail after HID release.
-        if result.is_err() && self.session.is_none() && self.idle_hid.is_none()
-            && !self.emitter_shutdown_unconfirmed && !self.idle_buttons_suspended {
-            self.open_idle_hid();
-        }
-        result
-    }
-
-    fn try_arm_scanner(&mut self, resume:Option<history::Pending>) -> Result<(), String> {
+        self.idle_hid = None;
         if self.idle_buttons_suspended {
             return Err("Finish calibration before accessing the scanner".into());
         }
@@ -1118,10 +1144,7 @@ impl LiveScannerBackend {
             return Ok(());
         }
 
-        let dev = self
-            .device
-            .clone()
-            .ok_or_else(|| "No 3D scanner connected".to_string())?;
+        let dev = self.probe_selected()?;
         let voxel_mm = match self.state.device.live_resolution {
             ResolutionMode::Fixed { voxel_mm } => voxel_mm,
             ResolutionMode::Adaptive { max_mm, .. } => max_mm,
@@ -1178,7 +1201,6 @@ impl LiveScannerBackend {
 
         let cfg = self.session_config(dev.info.capabilities.has_rgb, dev.info.capabilities.has_imu, true);
 
-        self.idle_hid = None;
         // Load static SPI flash calibration BEFORE starting 50 fps USB bulk streams in Blue Laser
         // modes so 16 KB of XU flash reads never contend with IR1/IR2 RLE startup.
         let is_blue_mode = matches!(
@@ -1998,7 +2020,7 @@ impl LiveScannerBackend {
         }
         // A job owns the source revision until its result is published or discarded.
         if self.mesh_jobs.busy() && !matches!(&cmd,
-            UiCommand::Capture(CaptureCmd::StopScan | CaptureCmd::SetIdleButtonsSuspended(_))
+            UiCommand::Capture(CaptureCmd::StopScan | CaptureCmd::CancelStartListener | CaptureCmd::SetIdleButtonsSuspended(_))
             | UiCommand::Scene(SceneCmd::SelectNode(_) | SceneCmd::SetNodeVisible(_, _)
                 | SceneCmd::SetSelectionTool(_) | SceneCmd::SetShadingMode(_))) {
             return Err("A mesh job is already running".into());
@@ -2011,6 +2033,7 @@ impl LiveScannerBackend {
         }
         match cmd {
             UiCommand::Capture(c) => match c {
+                CaptureCmd::RefreshPresence => self.refresh_presence()?,
                 CaptureCmd::RefreshDevice => self.refresh_device()?,
                 CaptureCmd::SelectScanner(id) => self.select_scanner(&id)?,
                 CaptureCmd::ReloadScannerProfile(id) => {
@@ -2241,13 +2264,16 @@ impl LiveScannerBackend {
                 }
                 CaptureCmd::SeekScan{node,epoch,frame} => self.seek_scan(node,epoch,frame)?,
                 CaptureCmd::BalanceScan { node, epoch, cursor, cap } => self.balance_scan(node, epoch, cursor, cap)?,
+                CaptureCmd::ListenForStart(id) => self.listen_for_start(&id)?,
+                CaptureCmd::CancelStartListener => self.idle_hid = None,
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,
                 CaptureCmd::ToggleScan => self.toggle_physical_start_pause(),
                 CaptureCmd::StopScan if self.session.is_none() && self.recorder.is_none()
                     && self.active_scan_node.is_some_and(|id|self.store.timelines.contains_key(&id))
-                    && matches!(self.state.device.session_state,ScanSessionState::Ready|ScanSessionState::Disconnected) => {}
+                    && matches!(self.state.device.session_state,ScanSessionState::Ready|ScanSessionState::Disconnected) => { self.idle_hid = None; }
                 CaptureCmd::StopScan => {
+                    self.idle_hid = None;
                     let mut result = Ok(());
                     let mut shutdown_unconfirmed = self.emitter_shutdown_unconfirmed;
                     if let Some(mut sess) = self.session.take() {
@@ -2265,7 +2291,6 @@ impl LiveScannerBackend {
                     self.finish_resume();
                     self.publish_surface();
                     self.clear_stream_preview_state();
-                    self.open_idle_hid();
                     self.state.device.detail_active = false;
                     self.state.device.session_state = if self.device.is_some() {
                         ScanSessionState::Ready
@@ -2383,8 +2408,6 @@ impl LiveScannerBackend {
                     self.idle_buttons_suspended = suspended;
                     if suspended {
                         self.idle_hid = None;
-                    } else if self.session.is_none() {
-                        self.open_idle_hid();
                     }
                 }
             },
@@ -2431,8 +2454,15 @@ impl LiveScannerBackend {
             UiCommand::Edit(cmd) => {
                 handle_edit_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
             }
+            bound @ UiCommand::WithCloudSource { .. } => {
+                if self.session.is_some() || self.resuming || self.final_surface.is_some() || self.capture_finish.is_some() {
+                    return Err("Finish capture before offline processing".into());
+                }
+                self.store.run_cloud_input(&mut self.state, &mut self.events, bound)?;
+            }
             UiCommand::Mesh(cmd) => {
-                if matches!(cmd, MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..))
+                if matches!(cmd, MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..)
+                    | MeshCmd::SmoothFusion { .. } | MeshCmd::SolidCopy { .. })
                     && (self.session.is_some() || self.final_surface.is_some() || self.capture_finish.is_some()) {
                     return Err("Finish capture before offline fusion".into());
                 }
@@ -2561,6 +2591,15 @@ impl LiveScannerBackend {
         {
             let frame = inbox.adaptive_frame.unwrap_or_default();
             let coarse_mm = self.fusion.voxel_size_mm();
+            if frame.capacity_limited
+                && self
+                    .last_capacity_warn
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+            {
+                self.last_capacity_warn = Some(std::time::Instant::now());
+                push_log(&mut self.state, &mut self.events, LogLevel::Warn,
+                    "Adaptives Volumen-Budget erschöpft — Eviction kann nicht mehr freigeben (alle Zellen gepinnt oder Sample-Limit). Volumenlimit manuell erhöhen");
+            }
             self.state.device.live_adaptive_stats = Some(LiveAdaptiveStats {
                 shift_rejections: inbox.shift_rejections,
                 coarse_mm, fine_mm: coarse_mm * 0.5,
@@ -3289,7 +3328,6 @@ impl LiveScannerBackend {
             Err(e) => {
                 self.finalize_failed_capture();
                 self.is_armed_preview = false;
-                self.open_idle_hid();
                 self.report_error(format!("Auto-resync failed: {e}"));
             }
         }
@@ -5257,13 +5295,13 @@ impl ScannerBackend for LiveScannerBackend {
             self.fps_frames = 0;
         }
 
-        // Keep polling USB presence and physical Start button even when idle (not scanning / not armed)
+        // Read sysfs only unless the user explicitly enabled the temporary Start listener.
         if self.session.is_none() {
             if !self.mesh_jobs.busy() { self.poll_idle_buttons(); }
             self.usb_poll_accum += dt_secs;
-            if !self.idle_buttons_suspended && self.usb_poll_accum >= 1.5 {
+            if self.session.is_none() && !self.idle_buttons_suspended && self.usb_poll_accum >= 1.5 {
                 self.usb_poll_accum = 0.0;
-                if let Ok(found) = self.registry.discover_all() {
+                if let Ok(found) = self.registry.list_attached() {
                     self.update_discovery(found, false);
                 }
             }
@@ -5301,7 +5339,6 @@ impl ScannerBackend for LiveScannerBackend {
                 self.session = None;
                 self.finalize_failed_capture();
                 self.clear_stream_preview_state();
-                self.open_idle_hid();
                 if !self.emitter_shutdown_unconfirmed { self.state.device.laser_enabled = false; }
                 self.state.device.tracking_health = TrackingHealth::Lost;
                 push_log(&mut self.state, &mut self.events, LogLevel::Error, error);
@@ -5331,6 +5368,9 @@ impl ScannerBackend for LiveScannerBackend {
 
     fn snapshot(&self) -> AppStateSnapshot {
         let mut s=self.state.clone();
+        if let Some((_, deadline)) = &self.idle_hid {
+            s.device.idle_start_seconds = deadline.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
+        }
         s.active_job = self.mesh_jobs.active_job();
         s.device.marker_assessments = (0..self.marker_map.len()).map(|i| {
             let q = self.marker_map.marker_quality(i);
@@ -5344,6 +5384,9 @@ impl ScannerBackend for LiveScannerBackend {
                 views: q.map_or(0, |q| q.views),
             }
         }).collect();
+        if self.session.is_none() && self.final_surface.is_none() && self.capture_finish.is_none() {
+            s.cloud_sources = self.store.cloud_inputs(&s);
+        }
         s.active_cloud_revision = s.active_node.and_then(|id| self.store.clouds.get(&id)).map(|c| c.revision);
         s.active_oriented_import = s.active_node.is_some_and(|id| self.store.oriented_import(id));
         if self.session.is_none() && self.final_surface.is_none() && self.capture_finish.is_none() {
@@ -6242,7 +6285,13 @@ mod scheduling_tests {
         let mut b = LiveScannerBackend::offline();
         b.apply_memory_reading(None);
         assert_eq!(b.state.device.memory_blocked, cfg!(target_os = "linux"));
+        b.apply_memory_reading(Some(MemoryReading { available_mib: 32000, rss_mib: 100 }));
+        assert!(!b.state.device.memory_blocked);
+        // Flat model: 3000 MiB available yields a 2400 MiB budget — usable.
         b.apply_memory_reading(Some(MemoryReading { available_mib: 3000, rss_mib: 100 }));
+        assert!(!b.state.device.memory_blocked);
+        // Essentially no memory: nothing usable, integration blocks.
+        b.apply_memory_reading(Some(MemoryReading { available_mib: 1, rss_mib: 100 }));
         assert!(b.state.device.memory_blocked);
         b.apply_memory_reading(None);
         b.apply_memory_reading(None);
@@ -6260,7 +6309,7 @@ mod scheduling_tests {
         b.reset_live_fusion(0.5).unwrap();
         b.state.device.session_state = ScanSessionState::Scanning;
         b.memory_baseline = Some(100);
-        let reading = |mb| Some(MemoryReading { available_mib: 4096 + 2 * mb, rss_mib: 100 });
+        let reading = |mb| Some(MemoryReading { available_mib: (mb * 5 + 3) / 4, rss_mib: 100 });
         let mut seed = adaptive_test_job(0);
         for (i, point) in seed.points.iter_mut().enumerate() {
             point[0] = i as f64 * 32.0;
@@ -6325,7 +6374,9 @@ mod scheduling_tests {
         b.apply_memory_reading(Some(MemoryReading{available_mib:64000,rss_mib:100}));
         assert_eq!(b.state.device.volume_budget_mb,16384);
         b.state.device.session_state=ScanSessionState::Scanning;
-        b.apply_memory_reading(Some(MemoryReading{available_mib:3500,rss_mib:200}));
+        // Flat model: 3500 available is a legitimate ~2800 MiB budget. Blocking
+        // needs real scarcity: growth (100) past the shrunken budget (80).
+        b.apply_memory_reading(Some(MemoryReading{available_mib:100,rss_mib:200}));
         assert!(b.state.device.memory_blocked);
         assert_eq!(b.state.device.session_state,ScanSessionState::Scanning);
         assert!(b.send(UiCommand::Capture(CaptureCmd::SetNoiseFilter(scan_api::NoiseFilter::Off))).is_err());
@@ -6704,6 +6755,51 @@ mod scheduling_tests {
         assert_eq!(b.store.meshes[&target].revision, original.revision + 1);
         b.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
         assert_eq!(b.store.meshes[&target].positions, original.positions);
+    }
+
+    #[test]
+    fn passive_idle_never_opens_hid_on_connect_stop_or_wizard_exit() {
+        let mut b = LiveScannerBackend::offline();
+        let mut dev = b.registry.discover_from_usb(&[raptor_without_cameras()]).remove(0);
+        dev.hidraw_path = Some("/dev/null".into());
+        b.update_discovery(vec![dev], false);
+        assert_eq!(b.state.device.session_state, ScanSessionState::Ready);
+        assert!(b.idle_hid.is_none(), "discovery must not acquire HID");
+        for cmd in [CaptureCmd::StopScan, CaptureCmd::SetIdleButtonsSuspended(true),
+                    CaptureCmd::SetIdleButtonsSuspended(false)] {
+            b.send(UiCommand::Capture(cmd)).unwrap();
+            assert!(b.idle_hid.is_none());
+        }
+    }
+
+    #[test]
+    fn passive_idle_start_button_is_opt_in_and_expires() {
+        let mut b = LiveScannerBackend::offline();
+        let mut dev = b.registry.discover_from_usb(&[raptor_without_cameras()]).remove(0);
+        dev.hidraw_path = Some("/dev/null".into());
+        let id = dev.info.id.clone();
+        b.update_discovery(vec![dev], false);
+        let listen = UiCommand::Capture(CaptureCmd::ListenForStart(id));
+        b.send(listen.clone()).unwrap();
+        assert!(b.snapshot().device.idle_start_seconds > 0);
+        b.send(UiCommand::Capture(CaptureCmd::CancelStartListener)).unwrap();
+        assert!(b.idle_hid.is_none());
+        b.send(listen.clone()).unwrap();
+        b.idle_hid.as_mut().unwrap().1 = Instant::now();
+        b.poll_idle_buttons();
+        assert!(b.idle_hid.is_none());
+        assert_eq!(b.snapshot().device.idle_start_seconds, 0);
+        b.send(listen.clone()).unwrap();
+        b.send(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(true))).unwrap();
+        assert!(b.idle_hid.is_none());
+        assert!(b.send(listen.clone()).is_err());
+        b.send(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(false))).unwrap();
+        assert!(b.idle_hid.is_none());
+        b.send(listen.clone()).unwrap();
+        b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+        assert!(b.idle_hid.is_none());
+        b.emitter_shutdown_unconfirmed = true;
+        assert!(b.send(listen).is_err());
     }
 
     #[test]

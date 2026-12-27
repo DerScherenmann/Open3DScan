@@ -1,4 +1,4 @@
-//! Pro metrology & reverse-engineering command handlers (primitive fitting, 3-2-1 datum align,
+//! Pro metrology & reverse-engineering command handlers (primitive fitting, datum management,
 //! deviation heatmaps, and 2D cross-section slicing).
 
 use std::sync::Arc;
@@ -12,8 +12,30 @@ use scan_geom::gauss_fit::{self, CylinderMeasurement, MeasureOptions};
 use scan_slam::{editing, metrology};
 
 use super::{
-    SceneStore, collect_node_points64, compute_bounds, identity_mat4, pose_to_mat4, push_log,
+    SceneStore, collect_node_points64, compute_bounds, identity_mat4, push_log,
 };
+
+/// Match the viewport's column-major model transform. Standalone buffers
+/// (offline jobs without a scene node) already have world coordinates.
+fn world_vertices(
+    store: &SceneStore,
+    state: &AppStateSnapshot,
+    id: scan_api::SceneNodeId,
+) -> Result<Vec<[f32; 3]>, String> {
+    let positions = store.clouds.get(&id).map(|c| &c.positions)
+        .or_else(|| store.meshes.get(&id).map(|m| &m.positions))
+        .filter(|p| !p.is_empty())
+        .ok_or("Heatmap requires two non-empty clouds or meshes")?;
+    let m = state.scene.iter().find(|n| n.id == id)
+        .map_or_else(identity_mat4, |n| n.transform);
+    positions.iter().map(|p| {
+        let world: [f32; 3] = std::array::from_fn(|i| {
+            m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2] + m[3][i]
+        });
+        world.iter().all(|x| x.is_finite()).then_some(world)
+            .ok_or_else(|| "Non-finite heatmap coordinates".into())
+    }).collect()
+}
 
 /// Node geometry in f64 with normals and the buffer revision (cloud or mesh).
 /// The measurement fit runs on this unedited snapshot, never on a smoothed
@@ -587,26 +609,28 @@ pub fn handle_metrology_cmd(
         MetrologyCmd::DatumAlign321 { target } => {
             if super::precision::protected(state, target) { return Err(super::precision::LOCKED.into()); }
             store.require_editable_result(target)?;
-            let pose =
-                metrology::datum_align_321([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0])
-                    .ok_or_else(|| "3-2-1 datum frame degenerate".to_string())?;
-            if let Some(n) = state.scene.iter_mut().find(|n| n.id == target) {
-                n.transform = pose_to_mat4(&pose);
-            }
-            push_log(
-                state,
-                events,
-                LogLevel::Info,
-                format!("Applied 3-2-1 datum alignment to node #{}", target.0),
-            );
+            return Err("3-2-1 unavailable: measured datum inputs are required".into());
         }
-        MetrologyCmd::ComputeDeviationMap { scan, reference: _ } => {
+        MetrologyCmd::ComputeDeviationMap { scan, reference } => {
             if super::precision::protected(state, scan) { return Err(super::precision::LOCKED.into()); }
             store.require_editable_result(scan)?;
-            let pts64 = collect_node_points64(store, scan)
-                .ok_or_else(|| "Scan node has no geometry".to_string())?;
-            let (devs, stats) =
-                metrology::compute_plane_deviations(&pts64, [0.0, 1.0, 0.0], 0.0, 0.5);
+            if scan == reference {
+                return Err("Choose a different heatmap reference".into());
+            }
+            let points = world_vertices(store, state, scan)?;
+            let vertices = world_vertices(store, state, reference)?;
+            // Only use the KD-tree distance magnitude: normals may be missing
+            // or inconsistently oriented, and vertices do not define a surface.
+            let mut devs = scan_geom::deviation_to_cloud(&points, &[], &vertices);
+            let mut sum_sq = 0.0;
+            for d in &mut devs {
+                *d = d.abs();
+                if !d.is_finite() {
+                    return Err("Non-finite heatmap distance".into());
+                }
+                sum_sq += f64::from(*d).powi(2);
+            }
+            let rms = (sum_sq / devs.len() as f64).sqrt();
             if let Some(c_arc) = store.clouds.get_mut(&scan) {
                 let c = Arc::make_mut(c_arc);
                 c.deviation_mm = Some(devs);
@@ -623,11 +647,8 @@ pub fn handle_metrology_cmd(
                 events,
                 LogLevel::Info,
                 format!(
-                    "Deviation map: min={:.3} max={:.3} RMS={:.3} mm ({:.1}% in ±0.5 mm)",
-                    stats.min_mm,
-                    stats.max_mm,
-                    stats.rms_mm,
-                    stats.in_tolerance_ratio * 100.0
+                    "Heatmap #{} to nearest vertex of #{}: unsigned RMS={rms:.3} mm",
+                    scan.0, reference.0,
                 ),
             );
         }

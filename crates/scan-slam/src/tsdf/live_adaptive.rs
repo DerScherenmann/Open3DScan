@@ -526,8 +526,10 @@ impl LiveAdaptiveTsdf {
         // stripe by a whole root in all directions permanently consumed the
         // budget needed by later stripes. Splat support may still cross into
         // neighboring observed roots through their shared canonical samples.
+        // BTreeMap order allows binary search during capacity eviction.
+        let group_keys: Vec<Key> = groups.keys().copied().collect();
         groups.retain(|&key, _| {
-            let admitted = self.admit_root(key);
+            let admitted = self.admit_root(key, &group_keys);
             report.capacity_limited |= !admitted;
             admitted
         });
@@ -813,18 +815,70 @@ impl LiveAdaptiveTsdf {
         (agree >= 12 && agree * 5 >= groups.len() * 4).then_some(median)
     }
 
-    fn admit_root(&mut self, root: Key) -> bool {
+    fn admit_root(&mut self, root: Key, exclude: &[Key]) -> bool {
         if self.roots.contains_key(&root) {
             return true;
-        }
-        if self.roots.len() == self.cfg.max_roots {
-            return false;
         }
         if self.samples.len() >= self.cfg.max_samples {
             return false;
         }
+        if self.roots.len() == self.cfg.max_roots && !self.evict_one_root(exclude) {
+            return false;
+        }
         self.roots.insert(root, Root::default());
         true
+    }
+
+    /// Recycle budget by dropping the least valuable unpinned root: coarse
+    /// never-refined cells with the fewest observations first — isolated noise
+    /// (table floor, wrap artifacts) dies before object detail. Roots observed
+    /// in the current frame are never evicted.
+    fn evict_one_root(&mut self, exclude: &[Key]) -> bool {
+        let candidate = self
+            .roots
+            .iter()
+            .filter(|(k, r)| !r.pinned && exclude.binary_search(k).is_err())
+            .min_by_key(|(k, r)| (u8::from(r.refined), r.frames, **k))
+            .map(|(k, _)| *k);
+        let Some(key) = candidate else {
+            return false;
+        };
+        self.drop_root(key);
+        true
+    }
+
+    /// Remove a root, its unshared samples, cached observations and refinement halo.
+    fn drop_root(&mut self, key: Key) {
+        let Some(root) = self.roots.get(&key) else {
+            return;
+        };
+        // Only a promoted root owns fine references. Release *all* its references
+        // through the normal demotion path, including shared coarse corners.
+        if root.refined {
+            self.demote(key);
+        }
+        self.roots.remove(&key);
+        // Splats can cross root boundaries, but allocation requires an incident
+        // owner. Only this root's coarse stencil can lose its last owner here.
+        for k in root_samples(key, false) {
+            if self.samples.get(&k).is_some_and(|s| s.fine_users == 0)
+                && !owners(k).any(|owner| self.roots.contains_key(&owner))
+            {
+                self.samples.remove(&k);
+            }
+        }
+        if let Some(list) = self.cache.remove(&key) {
+            self.cached_points = self.cached_points.saturating_sub(list.len());
+            if let Some((first_frame, _)) = list.front() {
+                self.oldest.remove(&(*first_frame, key));
+            }
+        }
+        // Drop the evicted root's cached preview surface so it cannot linger as
+        // a stale ghost in the live mesh.
+        self.preview.points.remove(&key);
+        if self.preview.threshold != 0 {
+            self.preview.changed.insert(key); // rebuild surviving neighbours at the seam
+        }
     }
 
     fn promote(&mut self, root: Key, replay: &mut Vec<Key>) -> bool {
@@ -1283,7 +1337,7 @@ mod tests {
         let left = [0, 0, 0];
         let right = [1, 0, 0];
         for root in [left, right] {
-            assert!(field.admit_root(root));
+            assert!(field.admit_root(root, &[]));
             assert!(field.promote(root, &mut Vec::new()));
         }
         field.samples.get_mut(&[2, 2, 2]).unwrap().frames = 1;
@@ -1292,5 +1346,142 @@ mod tests {
         field.demote(right);
         assert_eq!(field.samples.len(), 1);
         assert_eq!(field.samples[&[2, 2, 2]].frames, 1);
+    }
+
+    #[test]
+    fn full_sample_budget_rejects_admission_without_evicting_resident() {
+        let mut field = LiveAdaptiveTsdf::new(LiveAdaptiveConfig {
+            max_roots: 1,
+            max_samples: 27,
+            ..Default::default()
+        })
+        .unwrap();
+        let home = [0; 3];
+        let hit = LiveObservation {
+            position_mm: [field.h * 0.5; 3],
+            direction: LiveDirection::TowardSensor([0., 0., 1.]),
+            sigma_mm: None,
+        };
+        field.integrate_frame(1, [hit]).unwrap();
+        for key in root_samples(home, false) {
+            field.samples.entry(key).or_default().frames = 1;
+        }
+        assert_eq!(field.samples.len(), field.cfg.max_samples);
+        assert!(!field.admit_root([2, 0, 0], &[]));
+        assert_eq!(field.roots[&home].frames, 1);
+        assert_eq!(field.samples.len(), 27);
+        assert_eq!(field.cache[&home].len(), 1);
+        assert_eq!(field.cached_points, 1);
+        assert_eq!(field.oldest, BTreeSet::from([(1, home)]));
+    }
+
+    #[test]
+    fn root_budget_recycles_by_evicting_least_observed_noise() {
+        let mut cfg = LiveAdaptiveConfig::default();
+        cfg.max_roots = 2;
+        let mut field = LiveAdaptiveTsdf::new(cfg).unwrap();
+        assert!(field.admit_root([0, 0, 0], &[]));
+        assert!(field.admit_root([1, 0, 0], &[]));
+        field.roots.get_mut(&[0, 0, 0]).unwrap().frames = 5;
+        field.roots.get_mut(&[1, 0, 0]).unwrap().frames = 1;
+        // The 1-frame root is the noise cell: eviction frees it for the newcomer.
+        assert!(field.admit_root([2, 0, 0], &[]));
+        assert!(!field.roots.contains_key(&[1, 0, 0]));
+        assert!(field.roots.contains_key(&[0, 0, 0]));
+        assert!(field.roots.contains_key(&[2, 0, 0]));
+
+        // Pinned roots survive; the next-least-valuable cell goes instead.
+        field.roots.get_mut(&[0, 0, 0]).unwrap().pinned = true;
+        field.roots.get_mut(&[2, 0, 0]).unwrap().frames = 9;
+        assert!(field.admit_root([3, 0, 0], &[]));
+        assert!(field.roots.contains_key(&[0, 0, 0]));
+        assert!(!field.roots.contains_key(&[2, 0, 0]));
+
+        // Roots observed in the current frame are never evicted for a sibling.
+        field.roots.get_mut(&[3, 0, 0]).unwrap().frames = 2;
+        assert!(!field.admit_root([4, 0, 0], &[[3, 0, 0]]));
+        assert!(field.roots.contains_key(&[3, 0, 0]));
+    }
+
+    #[test]
+    fn eviction_releases_only_the_evicted_roots_stencil_references() {
+        let mut field = LiveAdaptiveTsdf::new(LiveAdaptiveConfig::default()).unwrap();
+        let left = [0, 0, 0];
+        let right = [1, 0, 0];
+        assert!(field.admit_root(left, &[]));
+        assert!(field.admit_root(right, &[]));
+        assert!(field.promote(right, &mut Vec::new()));
+        let stencil = field.samples.len();
+        field.drop_root(left);
+        assert_eq!(field.samples.len(), stencil);
+        assert!(field.admit_root(left, &[]));
+        assert!(field.promote(left, &mut Vec::new()));
+        field.drop_root(left);
+        assert_eq!(field.samples.len(), stencil);
+        assert!(field.samples.values().all(|sample| sample.fine_users == 1));
+        field.demote(right);
+        assert!(field.samples.is_empty());
+    }
+
+    #[test]
+    fn disjoint_evictions_reclaim_observed_coarse_samples() {
+        let mut field = LiveAdaptiveTsdf::new(LiveAdaptiveConfig {
+            max_roots: 1,
+            max_samples: 28,
+            ..Default::default()
+        })
+        .unwrap();
+        for x in -8..8 {
+            let home = [2 * x, 0, 0];
+            assert!(field.admit_root(home, &[]));
+            assert!(field.samples.is_empty());
+            for key in root_samples(home, false) {
+                field.samples.entry(key).or_default().frames = 1;
+            }
+        }
+    }
+
+    #[test]
+    fn drop_root_cleans_samples_cache_and_refinement_state() {
+        let mut cfg = LiveAdaptiveConfig::default();
+        cfg.max_roots = 4;
+        let mut field = LiveAdaptiveTsdf::new(cfg).unwrap();
+        assert!(field.admit_root([0, 0, 0], &[]));
+        assert!(field.promote([0, 0, 0], &mut Vec::new()));
+        let coarse = root_samples([0, 0, 0], false)[0];
+        let neighbour = [-1, 0, 0];
+        assert!(field.admit_root(neighbour, &[]));
+        field.samples.get_mut(&coarse).unwrap().frames = 3;
+        let cached_before = field.cached_points;
+        field.drop_root([0, 0, 0]);
+        assert!(!field.roots.contains_key(&[0, 0, 0]));
+        assert_eq!(field.refined_roots, 0);
+        // The observed corner survives until its last incident root leaves.
+        assert!(field.samples.contains_key(&coarse));
+        assert!(field.cached_points <= cached_before);
+        field.drop_root(neighbour);
+        assert!(field.samples.is_empty());
+    }
+
+    #[test]
+    fn eviction_keeps_observed_boundary_samples_of_surviving_neighbours() {
+        let mut cfg = LiveAdaptiveConfig::default();
+        cfg.max_roots = 2;
+        let mut field = LiveAdaptiveTsdf::new(cfg).unwrap();
+        assert!(field.admit_root([0, 0, 0], &[]));
+        assert!(field.admit_root([1, 0, 0], &[]));
+        // Lattice point shared by root 0 and root 1 (even offsets, observed).
+        let boundary = [4, 0, 0];
+        field.samples.insert(boundary, LiveSample::default());
+        field.samples.get_mut(&boundary).unwrap().frames = 7;
+        field.roots.get_mut(&[0, 0, 0]).unwrap().frames = 1;
+        field.roots.get_mut(&[1, 0, 0]).unwrap().frames = 9;
+        assert!(field.admit_root([2, 0, 0], &[]));
+        assert!(!field.roots.contains_key(&[0, 0, 0]));
+        // The survivor's marching-cubes stencil must stay intact: the shared
+        // observed sample survives, otherwise the neighbour grows spurious
+        // geometry at the root boundary (live "points below the part" bug).
+        assert!(field.samples.contains_key(&boundary));
+        assert_eq!(field.samples[&boundary].frames, 7);
     }
 }

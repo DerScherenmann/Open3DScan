@@ -133,7 +133,7 @@ impl WorkerBackend {
                     backend.report_error(error);
                 }
                 if let Some(Request::Command(c, queued, operation)) = request.as_ref() {
-                    if matches!(c, UiCommand::Capture(CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::ToggleScan))
+                    if matches!(c, UiCommand::Capture(CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::ToggleScan | CaptureCmd::ListenForStart(_)))
                         && stop_worker.predates_stop(*queued)
                     {
                         continue;
@@ -318,7 +318,7 @@ impl ScannerBackend for WorkerBackend {
                         | SceneCmd::SetNodeVisible(_, _)
                         | SceneCmd::SetSelectionTool(_)
                         | SceneCmd::SetShadingMode(_)
-                ) | UiCommand::Capture(CaptureCmd::StopScan)
+                ) | UiCommand::Capture(CaptureCmd::StopScan | CaptureCmd::CancelStartListener | CaptureCmd::SetIdleButtonsSuspended(_))
             )
         {
             return Err(format!(
@@ -332,7 +332,7 @@ impl ScannerBackend for WorkerBackend {
             UiCommand::Mesh(scan_api::MeshCmd::FusionPreview(..)) => Some("Fusion · Vorschau"),
             UiCommand::Mesh(scan_api::MeshCmd::FusionApply(..)) => Some("Fusion · Punktwolke"),
             UiCommand::Mesh(scan_api::MeshCmd::FusionModel(..)) => Some("Fusion · Modell"),
-            UiCommand::Mesh(_) => Some("Mesh processing"),
+            UiCommand::Mesh(_) | UiCommand::WithCloudSource { .. } => Some("Mesh processing"),
             UiCommand::Edit(_) => Some("Point cloud editing"),
             UiCommand::Metrology(_) => Some("Metrology"),
             UiCommand::Project(_) => Some("Project operation"),

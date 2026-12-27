@@ -254,6 +254,9 @@ pub type CalibrationLoadResult = Result<(ScannerCalibration, Vec<(u32, Vec<u8>)>
 pub trait ScannerDriver: Send + Sync {
     fn driver_id(&self) -> &str;
     fn matches(&self, usb: &UsbDeviceInfo) -> bool;
+    /// Map cached sysfs descriptors only. Never open camera, HID or USB nodes here.
+    fn describe(&self, usb: &UsbDeviceInfo) -> DiscoveredScanner;
+    /// Active query for explicit device inspection or capture, never hotplug polling.
     fn probe(&self, usb: &UsbDeviceInfo) -> io::Result<DiscoveredScanner>;
     fn load_calibration(&self, dev: &DiscoveredScanner, mode: ScanMode) -> CalibrationLoadResult;
     fn start_session(

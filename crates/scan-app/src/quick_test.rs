@@ -306,10 +306,10 @@ impl QuickTest {
                 t("RAM verfügbar", "RAM available"),
                 m.available_mib,
                 t(
-                    "Auto-Budget (20 % Reserve, mind. 4 GiB)",
-                    "Auto budget (20% reserve, min. 4 GiB)"
+                    "Auto-Budget (verfügbarer RAM − 20 %)",
+                    "Auto budget (available RAM - 20%)"
                 ),
-                m.budget(m.rss_mib, None, 20)
+                m.budget(None, 20)
             ));
         }
         ui.small(t("Notebook: Bei Rückstau zuerst Scan → Live Fusion → Fix und Speicher → Auto testen. RAW zur Nachbearbeitung behalten. Tracking und Fusion sind nicht mitgemessen.","Laptop: For backlog try Scan → Live Fusion → Fixed and Auto memory first. Keep RAW for replay. Tracking and fusion are not timed."));

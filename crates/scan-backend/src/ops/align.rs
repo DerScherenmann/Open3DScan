@@ -326,6 +326,9 @@ pub(super) fn handle_align_cmd(
             let mut merged_markers: Vec<DetectedMarker> = Vec::new();
             let mut min_spacing = f32::INFINITY;
             let mut retained = Vec::new();
+            // Node IDs and volume pointers can differ across branches and reloads.
+            // A retained measurement may contribute in only one coordinate frame.
+            let mut poses = std::collections::HashMap::new();
 
             for &id in &sources {
                 let Some(cloud) = store.clouds.get(&id) else {
@@ -375,7 +378,20 @@ pub(super) fn handle_align_cmd(
                         support: cloud.positions.clone(),
                         owners: cloud.positions.clone(),
                         original: false,
+                        smoothing: None,
                     });
+                }
+                for entry in &entries {
+                    // Smoothed fields keep distinct volume IDs, but inherit the measurement frame.
+                    let measurement = entry.smoothing.map_or(entry.origin, |s| s.parent_origin);
+                    let (pose, first) = poses.entry(measurement).or_insert((entry.pose, id));
+                    if *pose != entry.pose {
+                        return Err(format!(
+                            "Messung #{} hat unterschiedliche Posen in den Wolken #{} und #{}. \
+                             Bitte nur eine Variante auswählen oder die Ausrichtung angleichen.",
+                            measurement.0, first.0, id.0
+                        ));
+                    }
                 }
                 retained.extend(entries);
                 for m in &cloud.markers {

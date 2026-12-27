@@ -87,6 +87,12 @@ Use the same reading order everywhere: active source and units, decisive input, 
 
 Fusion: grid → preview → create a visible mesh plus a hidden full-source cloud in one undo step, or adopt only the cloud. Fitting: surface points → direction → evaluate. The right tree controls overlays independently of the source; signed colors use a labelled millimetre scale, not a pass/fail judgement.
 
+### Offline cloud sources
+
+Generate, Smooth Fusion and Fusion use an explicit **Quelle / Source** picker. The tree selection is not the input contract. A new mesh may become active without invalidating the cloud behind it. Never silently substitute the first available cloud. Reject a changed project, missing source, locked node, partial selection or different revision before dispatch and again in the backend. Source identity is not a preset. Picking a source alone must not select or unhide a scene node.
+
+Manual picking and split alignment still need visible geometry. In Merge, **All visible** never adds a hidden parent. Individual hidden inputs are labelled and opt-in. The command carries the project and every reviewed revision; reject conflicting poses of a shared measurement rather than double-weighting it. A compact copy does not recover lost provenance. A cursor-zero oriented import is a derived surface, not a scan, even if a legacy FUSION01 record labelled its field original.
+
 ### Click contract
 
 **Exception: live controls.** Scannen / Scan shows all parameter cards expanded in a single vertical list. Ribbon tiles, search and pins jump to a card once, never filter the list or lock scrolling. Keep the global marker map in that list, not behind a disclosure in Diagnostics. Diagnostics alone has a separate tab. Put the capture profile first. Share its choices with Performance preferences but save a direct Scan selection immediately, only while idle. Keep Laser+ timeline data in Diagnostics.

@@ -155,8 +155,15 @@ fn validate_archived_result(
     {
         return Err("Archived report geometry count mismatch".into());
     }
-    super::sources::decode_sources(&detail.frozen_sources)
+    use super::sources::ArchiveInput;
+    let fields = super::sources::decode_sources(&detail.frozen_sources)
         .map_err(|e| format!("Archived source snapshot invalid: {e}"))?;
+    let input = ArchiveInput::classify(&fields).ok_or("Archived source provenance missing")?;
+    if report.used_retained_volume != (input == ArchiveInput::Original)
+        || detail.algorithm_version != input.algorithm()
+    {
+        return Err("Archived source provenance disagrees with report or algorithm".into());
+    }
     Ok(())
 }
 
@@ -329,7 +336,12 @@ struct LoadedCloud {
     history: Option<crate::timeline::Shared>,
 }
 
-fn decode_cloud(node: &ProjectNode, pool: &mut super::originals::PoolReader, revision: u64) -> std::io::Result<LoadedCloud> {
+fn decode_cloud(
+    node: &ProjectNode,
+    pool: &mut super::originals::PoolReader,
+    revision: u64,
+    imports: &std::collections::HashMap<SceneNodeId, SceneNodeId>,
+) -> std::io::Result<LoadedCloud> {
     use super::originals::Original;
     if let Some(sources) = pool.resolve(node)? {
         return Ok(LoadedCloud { sources, history: None });
@@ -338,9 +350,21 @@ fn decode_cloud(node: &ProjectNode, pool: &mut super::originals::PoolReader, rev
     if original.is_some() && node.kind != ProjectNodeKind::PointCloud {
         return Err(std::io::Error::other("Original has no point-cloud owner"));
     }
-    let (sources, history) = decode_scan(data)?;
-    if let Some(bytes) = original {
-        pool.define(node, Original::decode(bytes, &sources, revision)?)?;
+    let (mut sources, history) = decode_scan(data)?;
+    // Validate original references against the persisted flags first. Older
+    // FUSION01 imports marked their derived single surface as measured.
+    let mut baseline = original.map(|bytes| Original::decode(bytes, &sources, revision)).transpose()?;
+    if let Some(&origin) = imports.get(&SceneNodeId(node.id)) {
+        let normalize = |fields: &mut [super::sources::TsdfSource]| {
+            if let [field] = fields && field.origin == origin { field.original = false; }
+        };
+        normalize(&mut sources);
+        if let Some(base) = &mut baseline {
+            normalize(Arc::make_mut(&mut base.sources).as_mut_slice());
+        }
+    }
+    if let Some(base) = baseline {
+        pool.define(node, base)?;
     }
     Ok(LoadedCloud { sources: Arc::new(sources), history })
 }
@@ -407,7 +431,7 @@ fn import_portable_project(
         }
         let mut pool = super::originals::PoolReader::default();
         for node in &project.nodes {
-            decode_cloud(node, &mut pool, 1)
+            decode_cloud(node, &mut pool, 1, &Default::default())
                 .map_err(|e| format!("Invalid archived reconstruction: {e}"))?;
         }
         Ok(path)
@@ -781,6 +805,12 @@ pub fn handle_project_cmd(
                 .filter(|id| *id < u64::MAX)
                 .ok_or("Load failed: no remaining node ID capacity")?;
             // Validate every reconstruction payload before replacing the scene.
+            let (branches, history) = split_branches(&metadata.cylinders)?;
+            let imports = branches.iter().filter_map(|record| {
+                let owner = super::fusion::owner(record)?;
+                let origin = SceneNodeId(u64::from_le_bytes(record.get(19..27)?.try_into().ok()?));
+                super::fusion::from_import(record).then_some((owner, origin))
+            }).collect();
             let mut reconstruction = std::collections::HashMap::new();
             let mut pool = super::originals::PoolReader::default();
             let loaded_rev = store.clouds.values().map(|c| c.revision)
@@ -788,7 +818,7 @@ pub fn handle_project_cmd(
                 .max().unwrap_or(0).checked_add(1).ok_or("Load failed: geometry revision capacity exhausted")?;
             let mut timelines = std::collections::HashMap::new();
             for node in &proj.nodes {
-                let LoadedCloud { sources, history } = decode_cloud(node, &mut pool, loaded_rev)
+                let LoadedCloud { sources, history } = decode_cloud(node, &mut pool, loaded_rev, &imports)
                     .map_err(|e| format!("Load reconstruction failed: {e}"))?;
                 if let Some(log) = history {
                     timelines.insert(SceneNodeId(node.id), log);
@@ -860,7 +890,6 @@ pub fn handle_project_cmd(
                     iterations.insert(SceneNodeId(node.id), loaded_iterations);
                 }
             }
-            let (branches, history) = split_branches(&metadata.cylinders)?;
             validate_recipes(&proj.nodes, &branches)?;
             let (features, measurements) = super::features::archive::decode(history, &proj.nodes, &pool.aliases)?;
             (state.datum_high_water, state.datums, state.cylinder_measurements, state.precision_history) =

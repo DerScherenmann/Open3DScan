@@ -236,6 +236,7 @@ impl ScannerBackend for MockScannerBackend {
             }
         }
         s.active_oriented_import = s.active_node.is_some_and(|id| self.store.oriented_import(id));
+        s.cloud_sources = self.store.cloud_inputs(&s);
         s.active_cloud_revision = s.active_node.and_then(|id| self.store.clouds.get(&id)).map(|c| c.revision);
         s
     }
@@ -243,7 +244,7 @@ impl ScannerBackend for MockScannerBackend {
     fn send(&mut self, cmd: UiCommand) -> Result<(), String> {
         match cmd {
             UiCommand::Capture(c) => match c {
-                CaptureCmd::RefreshDevice => {
+                CaptureCmd::RefreshPresence | CaptureCmd::RefreshDevice => {
                     push_log(
                         &mut self.state,
                         &mut self.events,
@@ -463,7 +464,8 @@ impl ScannerBackend for MockScannerBackend {
                         "Cleared mock global marker map",
                     );
                 }
-                CaptureCmd::SetIdleButtonsSuspended(_) => {}
+                CaptureCmd::SetIdleButtonsSuspended(_) | CaptureCmd::ListenForStart(_)
+                | CaptureCmd::CancelStartListener => {}
             },
             UiCommand::Scene(s) => match s {
                 SceneCmd::SelectNode(id) => self.state.active_node = id,
@@ -498,6 +500,9 @@ impl ScannerBackend for MockScannerBackend {
             },
             UiCommand::Edit(cmd) => {
                 handle_edit_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
+            }
+            bound @ UiCommand::WithCloudSource { .. } => {
+                self.store.run_cloud_input(&mut self.state, &mut self.events, bound)?;
             }
             UiCommand::Mesh(cmd) => {
                 handle_mesh_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
@@ -681,6 +686,56 @@ mod tests {
         assert_eq!(b.store.volume_poses[&id].t[0], 5.0);
         b.send(UiCommand::Scene(SceneCmd::Redo)).unwrap();
         assert!(b.store.volumes.is_empty());
+    }
+
+    #[test]
+    fn bound_merge_rejects_replaced_sources_before_dispatch() {
+        let mut b = MockScannerBackend::new();
+        let s = b.snapshot();
+        let info = s.cloud_sources[0];
+        let merge = |epoch, rev| UiCommand::Edit(scan_api::EditCmd::MergeCloudInputs {
+            project_epoch: epoch, sources: vec![(info.node, rev)], voxel_mm: 0.3,
+        });
+        for (epoch, rev) in [(s.project_epoch + 1, info.revision), (s.project_epoch, info.revision+1)] {
+            assert!(b.send(merge(epoch, rev)).unwrap_err().contains("Quelle"));
+        }
+        assert!(!b.snapshot().can_undo);
+    }
+
+    #[test]
+    fn independent_cloud_source_survives_hide_without_retargeting() {
+        let mut b = MockScannerBackend::new();
+        let id = b.snapshot().scene[0].id;
+        b.state.scene[0].visible = false;
+        b.state.active_node = None;
+        let snap = b.snapshot();
+        let info = snap.cloud_sources.iter().find(|c| c.node == id).unwrap();
+        assert_eq!(info.revision, b.store.clouds[&id].revision);
+        assert_eq!(snap.active_node, None);
+        let command = |project_epoch, revision, cmd| UiCommand::WithCloudSource {
+            source: id, project_epoch, revision, command: Box::new(cmd),
+        };
+        let mesh = UiCommand::Mesh(MeshCmd::GoalMesh {
+            source: id, goals: scan_api::MeshGoals::METROLOGY, topology: None, method: None,
+        });
+        let epoch = snap.project_epoch;
+        let rev = info.revision;
+        assert!(b.send(command(epoch+1, rev, mesh.clone())).is_err());
+        assert!(b.send(command(epoch, rev+1, mesh.clone())).is_err());
+        assert!(b.send(command(epoch, rev, UiCommand::Scene(SceneCmd::Undo))).is_err());
+        b.state.scene[0].locked = true;
+        assert!(b.send(command(epoch, rev, mesh.clone())).is_err());
+        assert_eq!(b.state.scene.len(), 1);
+        b.state.scene[0].locked = false;
+        b.send(command(epoch, rev, mesh.clone())).unwrap();
+        let first = b.state.active_node.unwrap();
+        b.send(command(epoch, rev, mesh)).unwrap();
+        assert_ne!(b.state.active_node, Some(first));
+        assert_eq!(b.state.scene.len(), 3);
+        assert!(!b.state.scene[0].visible);
+        b.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+        assert_eq!(b.state.active_node, Some(first));
+        assert!(!b.state.scene[0].visible);
     }
 
     #[test]

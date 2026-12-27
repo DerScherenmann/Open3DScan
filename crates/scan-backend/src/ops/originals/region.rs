@@ -113,6 +113,7 @@ impl SceneStore {
             out.push(TsdfSource {
                 origin: id,
                 original: true,
+                smoothing: None,
                 pose,
                 owners: positions.to_vec(),
                 support,

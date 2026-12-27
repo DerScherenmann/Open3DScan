@@ -126,32 +126,29 @@ impl ScannerDriver for OrbbecFamilyDriver {
     }
 
     fn probe(&self, usb: &UsbDeviceInfo) -> io::Result<DiscoveredScanner> {
-        let cameras = self.map_cameras(usb);
-        let hidraw_path = self
-            .spec
-            .hid_interface
-            .and_then(|iface| usb.hid_for_interface(iface))
-            .map(|h| h.dev_path.clone());
-
-        let mut firmware_version = "—".to_string();
-        let mut hardware_version = "—".to_string();
-        let mut sdk_version = "—".to_string();
-
-        if let Some(ir1) = cameras.iter().find(|c| c.role == CameraRole::Ir1)
+        let mut dev = self.describe(usb);
+        if let Some(ir1) = dev.camera(CameraRole::Ir1)
             && let Ok(xu) = XuHandle::open(&ir1.dev_path)
         {
             let client = OrbbecXuClient::with_unit(&xu, self.spec.xu_unit_id);
             if let Ok(ver) = client.get_struct(PROP_VERSION_INFO) {
-                firmware_version = cstr(&ver[..ver.len().min(16)]);
+                dev.firmware_version = cstr(&ver[..ver.len().min(16)]);
                 if ver.len() >= 32 {
-                    hardware_version = cstr(&ver[16..32]);
+                    dev.hardware_version = cstr(&ver[16..32]);
                 }
                 if ver.len() >= 48 {
-                    sdk_version = cstr(&ver[32..48]);
+                    dev.sdk_version = cstr(&ver[32..48]);
                 }
             }
         }
+        Ok(dev)
+    }
 
+    fn describe(&self, usb: &UsbDeviceInfo) -> DiscoveredScanner {
+        let cameras = self.map_cameras(usb);
+        let hidraw_path = self.spec.hid_interface
+            .and_then(|iface| usb.hid_for_interface(iface))
+            .map(|h| h.dev_path.clone());
         let product_name = if usb.product.is_empty() {
             self.spec.display_name.to_string()
         } else if usb.manufacturer.is_empty() {
@@ -160,7 +157,7 @@ impl ScannerDriver for OrbbecFamilyDriver {
             format!("{} {}", usb.manufacturer, usb.product)
         };
 
-        Ok(DiscoveredScanner {
+        DiscoveredScanner {
             info: DiscoveredScannerInfo {
                 id: ScannerId(usb.stable_id()),
                 driver_id: self.spec.driver_id.clone(),
@@ -172,10 +169,10 @@ impl ScannerDriver for OrbbecFamilyDriver {
             usb: usb.clone(),
             cameras,
             hidraw_path,
-            firmware_version,
-            hardware_version,
-            sdk_version,
-        })
+            firmware_version: "—".into(),
+            hardware_version: "—".into(),
+            sdk_version: "—".into(),
+        }
     }
 
     fn load_calibration(

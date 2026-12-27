@@ -74,7 +74,14 @@ impl ScannerRegistry {
         found
     }
 
-    /// Discover all connected scanners recognized by registered drivers via Linux sysfs.
+    /// Passive hotplug discovery, including interface changes while udev settles.
+    pub fn list_attached(&self) -> io::Result<Vec<DiscoveredScanner>> {
+        Ok(enumerate_usb_devices()?.iter().filter_map(|usb| {
+            self.drivers.iter().find(|d| d.matches(usb)).map(|d| d.describe(usb))
+        }).collect())
+    }
+
+    /// Probe connected scanners, including active device version queries.
     pub fn discover_all(&self) -> io::Result<Vec<DiscoveredScanner>> {
         let usb = enumerate_usb_devices()?;
         Ok(self.discover_from_usb(&usb))
@@ -101,6 +108,21 @@ mod tests {
             video_nodes: Vec::new(),
             hid_nodes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn passive_presence_maps_interfaces_without_requesting_versions() {
+        use crate::usb::{UsbHidNode, UsbVideoNode};
+        let reg = ScannerRegistry::with_builtin_drivers();
+        let mut usb = fake_usb(RAPTOR_VID, RAPTOR_PID, 3, 4, "CR-Scan Raptor");
+        usb.video_nodes.push(UsbVideoNode {
+            interface_num: 0, dev_path: "/missing/ir1".into(), name: "IR1".into(),
+        });
+        usb.hid_nodes.push(UsbHidNode { interface_num: 6, dev_path: "/missing/hid".into() });
+        let dev = reg.driver_for("creality-raptor").unwrap().describe(&usb);
+        assert_eq!(dev.camera(crate::CameraRole::Ir1).unwrap().dev_path, usb.video_nodes[0].dev_path);
+        assert_eq!(dev.hidraw_path.as_ref(), Some(&usb.hid_nodes[0].dev_path));
+        assert_eq!(dev.firmware_version, "—");
     }
 
     #[test]

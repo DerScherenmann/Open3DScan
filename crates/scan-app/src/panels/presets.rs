@@ -1,6 +1,9 @@
 //! Persistent scan presets (built-in + user-saved in `~/.config/open3dscan/scan_presets.ini`).
 
-use std::path::PathBuf;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use scan_api::resolution::ResolutionMode;
 use scan_api::{DetectionTuning, NoiseFilter};
@@ -132,39 +135,69 @@ pub struct PresetStore {
 
 impl Default for PresetStore {
     fn default() -> Self {
-        let path = presets_file_path();
-        let mut presets = ScanPreset::builtins();
-        presets.extend(load_custom_presets(&path));
-        Self { presets, path }
+        Self::load(presets_file_path())
     }
 }
 
 impl PresetStore {
-    pub fn save_custom(&mut self, mut preset: ScanPreset) {
-        preset.builtin = false;
-        let name = preset.name.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        preset.name = name;
-        if let Some(existing) = self
-            .presets
-            .iter_mut()
-            .find(|p| !p.builtin && p.name.eq_ignore_ascii_case(&preset.name))
-        {
-            *existing = preset;
-        } else {
-            self.presets.push(preset);
-        }
-        let _ = write_custom_presets(&self.path, &self.presets);
+    pub(super) fn load(path: PathBuf) -> Self {
+        let mut presets = ScanPreset::builtins();
+        presets.extend(load_custom_presets(&path).unwrap_or_default());
+        Self { presets, path }
     }
 
-    pub fn delete_custom(&mut self, name: &str) {
-        let before = self.presets.len();
-        self.presets.retain(|p| p.builtin || p.name != name);
-        if self.presets.len() != before {
-            let _ = write_custom_presets(&self.path, &self.presets);
+    fn change<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<ScanPreset>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        fs::create_dir_all(self.path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        // Lock the sidecar, not the INI inode that the atomic save replaces.
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path.with_added_extension("lock"))?;
+        lock.lock()?;
+        let mut next = ScanPreset::builtins();
+        next.extend(load_custom_presets(&self.path)?);
+        let result = edit(&mut next)?;
+        write_custom_presets(&self.path, &next)?;
+        self.presets = next;
+        Ok(result)
+    }
+
+    pub fn save_custom(&mut self, mut preset: ScanPreset) -> io::Result<usize> {
+        preset.builtin = false;
+        preset.name = preset.name.trim().to_owned();
+        if preset.name.is_empty()
+            || preset.name.contains(['[', ']'])
+            || preset.name.chars().any(char::is_control)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.change(|next| {
+            if let Some(index) = next
+                .iter()
+                .position(|p| !p.builtin && p.name.eq_ignore_ascii_case(&preset.name))
+            {
+                next[index] = preset;
+                Ok(index)
+            } else {
+                next.push(preset);
+                Ok(next.len() - 1)
+            }
+        })
+    }
+
+    pub fn delete_custom(&mut self, name: &str) -> io::Result<()> {
+        self.change(|next| {
+            let index = next
+                .iter()
+                .position(|p| !p.builtin && p.name == name)
+                .ok_or(io::ErrorKind::NotFound)?;
+            next.remove(index);
+            Ok(())
+        })
     }
 }
 
@@ -185,9 +218,11 @@ fn presets_file_path() -> PathBuf {
     PathBuf::from("scan_presets.ini")
 }
 
-fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
     let mut out = Vec::new();
     let mut cur: Option<ScanPreset> = None;
@@ -312,13 +347,10 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
     if let Some(p) = cur {
         out.push(p);
     }
-    out
+    Ok(out)
 }
 
-fn write_custom_presets(path: &PathBuf, presets: &[ScanPreset]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+fn write_custom_presets(path: &Path, presets: &[ScanPreset]) -> io::Result<()> {
     let mut out = String::from("# Open3DScan custom scan presets\n");
     for p in presets.iter().filter(|p| !p.builtin) {
         let safe_name = p.name.replace(['[', ']', '\n', '\r'], " ");
@@ -370,12 +402,45 @@ fn write_custom_presets(path: &PathBuf, presets: &[ScanPreset]) -> std::io::Resu
             }
         }
     }
-    std::fs::write(path, out)
+    crate::preferences::save_atomic(path, out.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_preset_storage_failure_does_not_publish_changes() {
+        let dir = std::env::temp_dir().join(format!("scan-store-{}", std::process::id()));
+        let path = dir.join("scan_presets.ini");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut store = PresetStore {
+            presets: ScanPreset::builtins(),
+            path: path.clone(),
+        };
+        let before = store.presets.clone();
+        let mut preset = before[0].clone();
+        preset.name = "Prüfung".into();
+        assert!(store.save_custom(preset.clone()).is_err());
+        assert_eq!(store.presets, before);
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(store.save_custom(preset).unwrap(), before.len());
+        let saved = store.presets.clone();
+        assert_eq!(saved.len(), before.len() + 1);
+        let original = dir.join("original");
+        std::fs::hard_link(&path, &original).unwrap();
+        let mut other = PresetStore::load(path.clone());
+        other.delete_custom("Prüfung").unwrap();
+        assert_eq!(PresetStore::load(original).presets, saved);
+        assert_eq!(PresetStore::load(path.clone()).presets, before);
+        assert!(store.delete_custom("Prüfung").is_err());
+        assert_eq!(store.presets, saved);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.delete_custom("Prüfung").is_err());
+        assert_eq!(store.presets, saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn fusion_commands_preserve_manual_size_and_lock_after_arm() {
@@ -412,10 +477,10 @@ mod tests {
             "[A]\nfusion_ram_mb = auto\nreserve_pct = 1\nnoise_filter = adaptive\n",
             "prune_noise_voxels = true\n[B]\nreserve_pct = 80\nfusion_ram_mb = 65536\nnoise_filter = strict\n",
         )).unwrap();
-        let presets = load_custom_presets(&path);
+        let presets = load_custom_presets(&path).unwrap();
         write_custom_presets(&path, &presets).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let reloaded = load_custom_presets(&path);
+        let reloaded = load_custom_presets(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(presets, reloaded);
         assert_eq!(reloaded[0].noise_filter, NoiseFilter::Adaptive);
@@ -428,7 +493,7 @@ mod tests {
     fn legacy_presets_migrate_filter_without_adding_a_memory_policy() {
         let path = std::env::temp_dir().join(format!("scan-legacy-{}.ini", std::process::id()));
         std::fs::write(&path, "[A]\nprune_noise_voxels = false\n[B]\nprune_noise_voxels = true\n").unwrap();
-        let presets = load_custom_presets(&path);
+        let presets = load_custom_presets(&path).unwrap();
         write_custom_presets(&path, &presets).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();

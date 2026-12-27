@@ -77,6 +77,112 @@ fn automatic_features_require_review_before_creation() {
 }
 
 #[test]
+fn smoothing_preview_uses_selected_cloud_and_requires_explicit_apply() {
+    let mut snap = fixture();
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.archived_variants.clear();
+    snap.active_cloud_revision = Some(10);
+    snap.active_node = Some(snap.scene[0].id);
+    let mut panel = MeshPanel::default();
+    let ctx = egui::Context::default();
+    let cmd = click(&mut panel, &snap, &ctx, "Glättung vorschauen");
+    assert!(matches!(
+        cmd.as_slice(),
+        [UiCommand::Mesh(MeshCmd::SmoothFusion {
+            source: SceneNodeId(11),
+            project_epoch: 7,
+            action: FusionAction::Preview,
+            ..
+        })]
+    ));
+    assert!(click(&mut panel, &snap, &ctx, "Als Fusionskopie übernehmen").is_empty());
+    let cloud = std::sync::Arc::new(PointCloudBuffer {
+        revision: 91,
+        ..Default::default()
+    });
+    snap.smoothing_preview = Some(SmoothingPreview {
+        source: SceneNodeId(11),
+        project_epoch: 7,
+        source_revision: 10,
+        recipe: Default::default(),
+        cloud: cloud.clone(),
+        changed_voxels: 12,
+        supported: 8,
+        peak_mm: 0.02,
+        rms_mm: 0.01,
+    });
+    let mut stale = snap.clone();
+    stale.active_cloud_revision = Some(11);
+    assert!(!panel.show_smoothing(&mut stale));
+    assert!(click(&mut panel, &stale, &ctx, "Als Fusionskopie übernehmen").is_empty());
+    let mut view = snap.clone();
+    assert!(panel.show_smoothing(&mut view));
+    assert!(std::sync::Arc::ptr_eq(
+        &view.timeline_preview.unwrap().1,
+        &cloud
+    ));
+    assert!(click(&mut panel, &snap, &ctx, "Original zum Vergleich zeigen").is_empty());
+    assert!(!panel.show_smoothing(&mut snap.clone()));
+    let apply = click(&mut panel, &snap, &ctx, "Als Fusionskopie übernehmen");
+    assert!(matches!(
+        apply.as_slice(),
+        [UiCommand::Mesh(MeshCmd::SmoothFusion {
+            source: SceneNodeId(11),
+            action: FusionAction::Apply(91),
+            ..
+        })]
+    ));
+    let discard = click(&mut panel, &snap, &ctx, "Vorschau verwerfen");
+    assert!(matches!(
+        discard.as_slice(),
+        [UiCommand::Mesh(MeshCmd::SmoothFusion {
+            action: FusionAction::Discard,
+            ..
+        })]
+    ));
+}
+
+#[test]
+fn solid_copy_targets_only_current_mesh() {
+    let mut snap = fixture();
+    snap.active_node = Some(SceneNodeId(11));
+    let mut panel = MeshPanel::default();
+    let ctx = egui::Context::default();
+    let cmd = click(&mut panel, &snap, &ctx, "Körper als Kopie erstellen");
+    assert!(matches!(
+        cmd.as_slice(),
+        [UiCommand::Mesh(MeshCmd::SolidCopy {
+            target: SceneNodeId(11),
+            project_epoch: 7,
+            base_mm: 2.0,
+            preserve: true,
+            ..
+        })]
+    ));
+    click(&mut panel, &snap, &ctx, "Boden erzeugen");
+    let cmd = click(&mut panel, &snap, &ctx, "Körper als Kopie erstellen");
+    assert!(matches!(
+        cmd.as_slice(),
+        [UiCommand::Mesh(MeshCmd::SolidCopy { base_mm: 0.0, .. })]
+    ));
+}
+
+#[test]
+fn copy_presets_validate_before_mutation() {
+    let mut panel = MeshPanel::default();
+    for (tool, key) in [(Tool::SmoothFusion, "limit_mm"), (Tool::SolidCopy, "grid")] {
+        let mut values = panel.parameters(tool);
+        values[key] = serde_json::json!(0.5);
+        assert!(panel.restore(tool, &values));
+        assert_eq!(panel.parameters(tool), values);
+        let mut bad = values.clone();
+        bad[key] = serde_json::json!(0.0);
+        assert!(!panel.restore(tool, &bad));
+        assert_eq!(panel.parameters(tool), values);
+    }
+}
+
+#[test]
 fn repair_copy_available_on_archived_mesh() {
     let mut snap = fixture();
     snap.active_node = Some(SceneNodeId(11));
@@ -292,6 +398,8 @@ pub(crate) fn frame(
                 Tool::Generate,
                 Tool::Reconstruct,
                 Tool::Smooth,
+                Tool::SmoothFusion,
+                Tool::SolidCopy,
             ] {
                 ui.push_id(tool, |ui| panel.operation_ui(ui, &mut ctx, tool, true));
             }
@@ -301,6 +409,7 @@ pub(crate) fn frame(
                 (Tool::Smooth, "Netz glätten"),
                 (Tool::Fill, "Löcher schließen"),
                 (Tool::Decimate, "Decimate Mesh"),
+                (Tool::SolidCopy, "Körper als Kopie erstellen"),
             ] {
                 if ui.button(label).clicked() {
                     panel.apply_operation(&mut ctx, tool);

@@ -86,6 +86,88 @@ fn with_target(f: impl FnOnce(&mut PanelCtx<'_>)) {
 }
 
 #[test]
+fn merge_requires_explicit_opt_in_for_hidden_parent() {
+    with_target(|ctx| {
+        let mut snap = ctx.snap.clone();
+        let mut parent = snap.scene[0].clone();
+        parent.id = SceneNodeId(5);
+        parent.name = "Parent".into();
+        parent.visible = false;
+        snap.scene.insert(0, parent);
+        for n in &snap.scene {
+            snap.cloud_sources.push(scan_api::CloudSourceInfo {
+                node: n.id,
+                revision: 3,
+                kind: scan_api::CloudSourceKind::Original,
+                oriented_import: false,
+                has_selection: false,
+            });
+        }
+        let mut panel = AlignPanel::default();
+        let egui = egui::Context::default();
+        let mut frame = |events| {
+            let mut out = egui.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    panel.operation_ui(
+                        ui,
+                        &mut PanelCtx {
+                            snap: &snap,
+                            commands: ctx.commands,
+                            fit_node: ctx.fit_node,
+                            selected_points: 0,
+                            interaction: ctx.interaction,
+                        },
+                        Tool::Merge,
+                        true,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        frame(vec![]);
+        let mut click = |name: &str| {
+            let labels = frame(vec![]);
+            let pos = labels
+                .iter()
+                .find(|(t, _)| t.contains(name))
+                .unwrap_or_else(|| panic!("missing {name}: {labels:?}"))
+                .1;
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        };
+        click("Alle sichtbaren");
+        click("Parent · ausgeblendet");
+        click("2 Scans vereinen");
+        assert!(
+            matches!(ctx.commands.as_slice(), [UiCommand::Edit(EditCmd::MergeCloudInputs {sources, ..})] if sources == &[(SceneNodeId(8),3),(SceneNodeId(5),3)])
+        );
+    });
+}
+
+#[test]
 fn roi_multi_drops_hidden_parent_from_pair_and_keeps_visible_region() {
     with_target(|ctx| {
         let mut snap = ctx.snap.clone();
@@ -94,8 +176,11 @@ fn roi_multi_drops_hidden_parent_from_pair_and_keeps_visible_region() {
         parent.visible = false;
         snap.scene.insert(0, parent);
         let ctx = &mut PanelCtx {
-            snap: &snap, commands: ctx.commands, fit_node: ctx.fit_node,
-            selected_points: 0, interaction: ctx.interaction,
+            snap: &snap,
+            commands: ctx.commands,
+            fit_node: ctx.fit_node,
+            selected_points: 0,
+            interaction: ctx.interaction,
         };
         let mut panel = AlignPanel::default();
         for tool in [Tool::Multi, Tool::Register, Tool::Merge] {

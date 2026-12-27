@@ -13,6 +13,13 @@ use super::types::{
 /// Top-level command envelope routed by domain.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
+    /// Explicit, revision-checked source for offline mesh generation and fusion only.
+    WithCloudSource {
+        source: SceneNodeId,
+        project_epoch: u64,
+        revision: u64,
+        command: Box<UiCommand>,
+    },
     Capture(CaptureCmd),
     Scene(SceneCmd),
     Edit(EditCmd),
@@ -24,6 +31,8 @@ pub enum UiCommand {
 /// Hardware discovery, scan modes, laser/LED parameters, and capture session controls.
 #[derive(Debug, Clone)]
 pub enum CaptureCmd {
+    /// Query passive device presence without opening the scanner.
+    RefreshPresence,
     RefreshDevice,
     SelectScanner(ScannerId),
     /// Read local preferences only for the already active, disarmed scanner.
@@ -55,6 +64,8 @@ pub enum CaptureCmd {
     /// Manual two-level volume: coarse edge in mm, detail is exactly half.
     SetManualResolution(f32),
     SetButtonConfig(ButtonMappingConfig),
+    ListenForStart(ScannerId),
+    CancelStartListener,
     StartScan,
     /// Resume the chosen retained marker scan, never a new node.
     ContinueScan { node: SceneNodeId, epoch: u64 },
@@ -163,6 +174,12 @@ pub enum EditCmd {
         pairs: Vec<([f32; 3], [f32; 3])>,
         refine_icp: bool,
     },
+    /// Studio merge binds each chosen source to the reviewed revision.
+    MergeCloudInputs {
+        project_epoch: u64,
+        sources: Vec<(SceneNodeId, u64)>,
+        voxel_mm: f32,
+    },
     MergeScans {
         sources: Vec<SceneNodeId>,
         voxel_mm: f32,
@@ -183,6 +200,16 @@ pub enum ReplayMethod {
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
+    SmoothFusion {
+        source: SceneNodeId,
+        project_epoch: u64,
+        recipe: crate::FusionRecipe,
+        action: crate::FusionAction,
+    },
+    SolidCopy {
+        target: SceneNodeId, project_epoch: u64, grid_mm: f32, base_mm: f32,
+        trim_mm: f32, keep: f32, gap_mm: f32, preserve: bool, pca: bool, end_arc: bool,
+    },
     /// Studio part workflow. Solid is a strict, single-shell volume contract.
     PartMesh {
         source: SceneNodeId,

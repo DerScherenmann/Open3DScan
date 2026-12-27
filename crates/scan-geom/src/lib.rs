@@ -8,6 +8,7 @@ pub mod goal_repair;
 pub mod hole_patch;
 pub mod safety;
 pub mod solid;
+pub mod solid_copy;
 #[cfg(test)]
 mod goal_stress_tests;
 

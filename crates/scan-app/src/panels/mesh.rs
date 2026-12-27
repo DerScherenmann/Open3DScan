@@ -21,6 +21,8 @@ use scan_api::{
 
 use super::PanelCtx;
 mod features;
+mod smoothing;
+mod solid_copy;
 mod precision;
 mod presets;
 pub(crate) mod variants;
@@ -74,6 +76,8 @@ fn replay_label(method: ReplayMethod, de: bool) -> &'static str {
 }
 
 pub struct MeshPanel {
+    smoothing: smoothing::Editor,
+    solid_copy: solid_copy::Editor,
     gap_mode: GapMode,
     gap_mm: f32,
     main_only: bool,
@@ -121,6 +125,8 @@ impl Default for MeshPanel {
             variants: variants::SavedVariants::default(),
             precision: Default::default(),
             features: Default::default(),
+            smoothing: Default::default(),
+            solid_copy: Default::default(),
             gap_mode: GapMode::Profile,
             gap_mm: 6.,
             main_only: false,
@@ -392,6 +398,13 @@ impl MeshPanel {
         tool: Tool,
         de: bool,
     ) {
+        self.cloud_ui(ui, ctx, tool, de, None);
+    }
+
+    pub(crate) fn cloud_ui(
+        &mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, tool: Tool, de: bool,
+        input: Option<scan_api::CloudSourceInfo>,
+    ) {
         if tool == Tool::Variants {
             self.variants.ui(ui, ctx.snap, ctx.commands, de);
             self.repair_copy(ui, ctx, de);
@@ -402,6 +415,8 @@ impl MeshPanel {
             ui.disable();
         }
         match tool {
+            Tool::SmoothFusion => self.smoothing.ui(ui, ctx, de, input),
+            Tool::SolidCopy => self.solid_copy.ui(ui, de),
             Tool::Generate => {
                 let mut rounding = 1. - self.goals.edge_sharpness;
                 if labeled_slider(ui, tr(de, "Kantenverrundung", "Edge rounding"),
@@ -431,7 +446,7 @@ impl MeshPanel {
                     if matches!(self.resolution_mode, ResolutionMode::Fixed { .. }) {
                         self.resolution_ui(ui, de);
                     }
-                    self.goals_ui(ui, ctx, de);
+                    self.goals_ui(ui, ctx, de, input);
                 });
             }
             Tool::Reconstruct => {
@@ -540,6 +555,7 @@ impl MeshPanel {
 
     pub(crate) fn cancel_operation(&mut self, tool: Tool, ctx: &mut PanelCtx<'_>) {
         match tool {
+            Tool::SmoothFusion => self.smoothing.cancel(ctx),
             Tool::Precision | Tool::Features => {
                 self.precision.open = false;
                 ctx.interaction.precision_overlay = None;
@@ -567,6 +583,13 @@ impl MeshPanel {
     }
 
     pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
+        self.apply_with_source(ctx, tool, None)
+    }
+
+    pub(crate) fn apply_with_source(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool, input: Option<scan_api::CloudSourceInfo>) -> bool {
+        if tool == Tool::SolidCopy {
+            return self.solid_copy.apply(ctx);
+        }
         let kind = match tool {
             Tool::Generate | Tool::Reconstruct if !self.precision_open() => {
                 SceneNodeKind::PointCloud
@@ -576,10 +599,13 @@ impl MeshPanel {
             }
             _ => return false,
         };
-        let Ok(node) = super::edit::action_target(ctx.snap, kind) else {
-            return false;
+        let target = if let Some(info) = input {
+            if tool != Tool::Generate || !super::edit::offline_ready(ctx.snap, info) { return false; }
+            info.node
+        } else {
+            let Ok(node) = super::edit::action_target(ctx.snap, kind) else { return false; };
+            node.id
         };
-        let target = node.id;
         let command = match tool {
             Tool::Generate | Tool::Reconstruct => {
                 let ResolutionMode::Fixed { voxel_mm } = self.resolution_mode else {
@@ -1008,13 +1034,13 @@ impl MeshPanel {
         }
     }
 
-    fn goals_ui(&mut self, ui: &mut egui::Ui, ctx: &PanelCtx<'_>, de: bool) {
+    fn goals_ui(&mut self, ui: &mut egui::Ui, ctx: &PanelCtx<'_>, de: bool, input: Option<scan_api::CloudSourceInfo>) {
         let limit = self.gap_limit().unwrap_or(self.gap_mm);
-        let retained_pitch = source_cloud(ctx.snap).and_then(|c| {
+        let retained_pitch = input.map(|i| i.node).or_else(|| source_cloud(ctx.snap).map(|c| c.id)).and_then(|id| {
             ctx.snap
                 .timelines
                 .iter()
-                .find(|t| t.node == c.id)
+                .find(|t| t.node == id)
                 .map(|t| t.voxel_mm)
         });
         card(ui, |ui| {

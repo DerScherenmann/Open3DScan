@@ -109,6 +109,42 @@ fn insert_cloud_node(
 }
 
 #[test]
+fn datum_without_measured_inputs_leaves_pose_unchanged() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let target = insert_cloud_node(&mut store, &mut state, vec![[1.; 3]], vec![], "scan");
+    state.scene[0].transform[3][0] = 15.;
+    let before = state.scene[0].transform;
+    let result = handle_metrology_cmd(
+        &mut store, &mut state, &mut events, MetrologyCmd::DatumAlign321 { target },
+    );
+    assert_eq!(state.scene[0].transform, before);
+    assert!(result.unwrap_err().contains("3-2-1"));
+    assert!(events.is_empty());
+}
+
+#[test]
+fn heatmap_compares_world_points_to_nearest_reference_vertex() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let reference = insert_cloud_node(&mut store, &mut state, vec![[0., 0., 0.], [10., 0., 0.]], vec![], "reference");
+    let scan = insert_cloud_node(&mut store, &mut state, vec![[3., -4., 0.], [11., 0., 0.]], vec![], "scan");
+    state.scene[0].transform[3][0] = 8.;
+    state.scene[1].transform[3][0] = 9.;
+    let cmd = MetrologyCmd::ComputeDeviationMap { scan, reference };
+    handle_metrology_cmd(&mut store, &mut state, &mut events, cmd.clone()).unwrap();
+    let distances = || store.clouds[&scan].deviation_mm.clone().unwrap();
+    assert_eq!(distances(), vec![32_f32.sqrt(), 2.]);
+    state.scene[0].transform[3][0] = 10.;
+    handle_metrology_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+    assert_eq!(store.clouds[&scan].deviation_mm.as_deref().unwrap(), &[20_f32.sqrt(), 0.]);
+    assert_eq!(state.shading_mode, ShadingMode::DeviationHeatmap);
+    assert!(store.clouds[&reference].deviation_mm.is_none());
+}
+
+#[test]
 fn search_points_unite_separate_walls_and_reject_other_bores() {
     let (mut pts,mut normals)=bore_wall(6.35,10.,360.,&mut Rng(51),0.008);
     let part=pts.len();

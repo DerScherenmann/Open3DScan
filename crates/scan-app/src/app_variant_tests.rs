@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 mod edit_actions_tests;
 #[path = "original_cloud_tests.rs"]
 mod original_cloud_tests;
+#[path = "cloud_source_tests.rs"]
+mod cloud_source_tests;
 
 #[test]
 fn catalog_has_separate_overflow_and_action() {
@@ -158,7 +160,7 @@ impl ScannerBackend for SnapshotBackend {
                 return Err("Synthetic release error".into());
             }
         }
-        if matches!(command, UiCommand::Mesh(MeshCmd::PartMesh { .. } | MeshCmd::SmoothMesh { .. } | MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..) | MeshCmd::FusionCancel) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
+        if matches!(command, UiCommand::WithCloudSource { .. } | UiCommand::Mesh(MeshCmd::PartMesh { .. } | MeshCmd::SmoothFusion { .. } | MeshCmd::SolidCopy { .. } | MeshCmd::SmoothMesh { .. } | MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..) | MeshCmd::FusionCancel) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
             self.1.lock().unwrap().edits.push(command);
             return Ok(());
         }
@@ -727,7 +729,7 @@ fn physical_start_is_disarmed_until_returning_to_scan() {
     assert!(!commands.iter().any(transport));
 }
 
-fn mesh_test_app(snap: &AppStateSnapshot) -> RaptorStudioApp {
+pub(super) fn mesh_test_app(snap: &AppStateSnapshot) -> RaptorStudioApp {
     RaptorStudioApp::new(
         &eframe::CreationContext::_new_kittest(egui::Context::default()),
         Box::new(SnapshotBackend(
@@ -737,6 +739,21 @@ fn mesh_test_app(snap: &AppStateSnapshot) -> RaptorStudioApp {
         WindowState::default(),
         None,
     )
+}
+
+#[test]
+fn inspection_catalog_guards_unavailable_measurements() {
+    use ribbon::catalog::Tool::*;
+    let mut snap = fixture();
+    snap.active_node = Some(snap.scene[0].id);
+    snap.scene[0].vertex_count = 0;
+    let app = mesh_test_app(&snap);
+    assert!(app.missing_for_apply(Datum, &snap).is_some());
+    assert!(app.missing_for_apply(Heatmap, &snap).is_some());
+    snap.scene[0].vertex_count = 12;
+    assert!(app.missing_for_apply(Heatmap, &snap).is_none());
+    assert!(matches!(SmoothFusion.item().icon, crate::icons::Icon::SmoothFusion));
+    assert!(matches!(SolidCopy.item().icon, crate::icons::Icon::SolidCopy));
 }
 
 #[test]

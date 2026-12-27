@@ -108,7 +108,7 @@ impl ScannerEditor {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} {}", devices.len(), t("verbunden", "connected")));
             if ui.button(t("USB aktualisieren", "Refresh USB")).clicked() {
-                commands.push(UiCommand::Capture(CaptureCmd::RefreshDevice));
+                commands.push(UiCommand::Capture(CaptureCmd::RefreshPresence));
             }
         });
         self.entries.retain(|entry| {

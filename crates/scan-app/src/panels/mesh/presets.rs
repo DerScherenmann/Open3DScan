@@ -37,6 +37,15 @@ impl MeshPanel {
             GapMode::Small => "small",
         };
         match tool {
+            Tool::SmoothFusion => {
+                let r = self.smoothing.recipe;
+                json!({"flat":r.flat,"round":r.round,"edge":r.edge,"detail":r.detail,"anchor":r.anchor,"limit_mm":r.limit_mm})
+            }
+            Tool::SolidCopy => {
+                let s = &self.solid_copy;
+                json!({"grid":s.grid,"base":s.base,"trim":s.trim,"keep":s.keep,"gap":s.gap,
+                    "floor":s.floor,"preserve":s.preserve,"pca":s.pca,"end_arc":s.end_arc})
+            }
             Tool::Generate => {
                 json!({"resolution":resolution(self.resolution_mode),"gap":gap,"gap_mm":self.gap_mm,
                 "solid":self.watertight,"main_only":self.main_only,"goals":std::array::from_fn::<_,8,_>(|i|self.goals.get(i)),
@@ -98,6 +107,24 @@ impl MeshPanel {
         };
         // Evaluate each complete RHS before updating any of the draft fields.
         match tool {
+            Tool::SmoothFusion => {
+                self.smoothing.recipe = scan_api::FusionRecipe {
+                    flat: num("flat", 0., 1.)?, round: num("round", 0., 1.)?,
+                    edge: num("edge", 0., 1.)?, detail: num("detail", 0., 1.)?,
+                    anchor: num("anchor", 0., 1.)?, limit_mm: num("limit_mm", 0.001, 1.)?,
+                };
+            }
+            Tool::SolidCopy => {
+                let copy = solid_copy::Editor {
+                    grid: num("grid", 0.2, 1.5)?, base: num("base", 0., 10.)?,
+                    trim: num("trim", 0., 20.)?, keep: num("keep", 0.2, 1.)?,
+                    gap: num("gap", 0., 15.)?, floor: v["floor"].as_bool()?,
+                    preserve: v["preserve"].as_bool()?, pca: v["pca"].as_bool()?,
+                    end_arc: v["end_arc"].as_bool()?,
+                };
+                if !copy.valid() { return None; }
+                self.solid_copy = copy;
+            }
             Tool::Generate => {
                 let solid = if legacy { false } else { v["solid"].as_bool()? };
                 let main_only = if all_parts { false } else { v["main_only"].as_bool()? };

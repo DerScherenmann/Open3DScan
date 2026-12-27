@@ -19,6 +19,8 @@ use crate::ui_kit::{
 };
 
 pub struct MultiScanTool {
+    source_epoch: Option<u64>,
+    merge_revisions: std::collections::HashMap<SceneNodeId, u64>,
     selected_sources: HashSet<SceneNodeId>,
     method: AlignMethod,
     snap_to_markers: bool,
@@ -29,6 +31,8 @@ pub struct MultiScanTool {
 impl Default for MultiScanTool {
     fn default() -> Self {
         Self {
+            source_epoch: None,
+            merge_revisions: Default::default(),
             selected_sources: HashSet::new(),
             method: AlignMethod::AutoFeature,
             snap_to_markers: true,
@@ -96,17 +100,37 @@ impl MultiScanTool {
         ctx.interaction.force_grid = false;
         ctx.interaction.preview_transform = None;
 
-        let clouds: Vec<(SceneNodeId, String, usize)> = ctx
+        let merge = tool == Tool::Merge;
+        let revision = |id| {
+            ctx.snap
+                .cloud_sources
+                .iter()
+                .find(|c| c.node == id)
+                .map(|c| c.revision)
+        };
+        if self.source_epoch != Some(ctx.snap.project_epoch) {
+            self.selected_sources.clear();
+            self.merge_revisions.clear();
+            self.source_epoch = Some(ctx.snap.project_epoch);
+        }
+        let mut clouds: Vec<(SceneNodeId, String, usize)> = ctx
             .snap
             .scene
             .iter()
-            .filter(|n| n.kind == SceneNodeKind::PointCloud && n.visible)
+            .filter(|n| n.kind == SceneNodeKind::PointCloud && n.visible && !n.locked)
             .map(|n| (n.id, n.name.clone(), n.vertex_count))
             .collect();
 
-        // A hidden parent must not re-enter a local operation through “All”,
-        // a remembered checkbox or the initial split-screen pair.
-        if ctx.snap.scene.iter().any(|n| n.kind == SceneNodeKind::PointCloud && !n.visible) {
+        // Hidden parents never re-enter through bulk selection or the split pair.
+        if merge {
+            ui.small(tr("Auch ausgeblendete Quellen lassen sich einzeln wählen. Gesperrte bleiben ausgeschlossen.",
+                "Select hidden sources individually. Locked sources are excluded."));
+        } else if ctx
+            .snap
+            .scene
+            .iter()
+            .any(|n| n.kind == SceneNodeKind::PointCloud && !n.visible)
+        {
             ui.small(tr(
                 "Nur sichtbare Punktwolken. Weitere Wolken im Szenenbaum einblenden.",
                 "Only visible point clouds. Show more clouds in the scene tree.",
@@ -373,17 +397,50 @@ impl MultiScanTool {
             ctx.interaction.split_align.snap_to_markers = self.snap_to_markers;
             return;
         }
+        let visible_count = clouds.len();
+        if merge {
+            clouds.extend(
+                ctx.snap
+                    .scene
+                    .iter()
+                    .filter(|n| n.kind == SceneNodeKind::PointCloud && !n.visible && !n.locked)
+                    .map(|n| {
+                        (
+                            n.id,
+                            format!("{} · {}", n.name, tr("ausgeblendet", "hidden")),
+                            n.vertex_count,
+                        )
+                    }),
+            );
+            self.merge_revisions
+                .retain(|id, rev| revision(*id) == Some(*rev) && clouds.iter().any(|c| c.0 == *id));
+        }
         ctx.interaction.split_align.active = false;
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_title(ui, tr("Scans auswählen", "Select scans"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button(tr("Leeren", "Clear")).clicked() {
-                        self.selected_sources.clear();
+                        if merge {
+                            self.merge_revisions.clear();
+                        } else {
+                            self.selected_sources.clear();
+                        }
                     }
-                    if ui.small_button(tr("Alle", "All")).clicked() {
-                        for (id, _, _) in &clouds {
-                            self.selected_sources.insert(*id);
+                    let all = if merge {
+                        tr("Alle sichtbaren", "All visible")
+                    } else {
+                        tr("Alle", "All")
+                    };
+                    if ui.small_button(all).clicked() {
+                        for (id, _, _) in &clouds[..visible_count] {
+                            if merge {
+                                if let Some(rev) = revision(*id) {
+                                    self.merge_revisions.insert(*id, rev);
+                                }
+                            } else {
+                                self.selected_sources.insert(*id);
+                            }
                         }
                     }
                 });
@@ -401,27 +458,48 @@ impl MultiScanTool {
                 );
             } else {
                 for (id, name, count) in &clouds {
-                    let mut checked = self.selected_sources.contains(id);
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut checked, name).changed() {
-                            if checked {
-                                self.selected_sources.insert(*id);
-                            } else {
-                                self.selected_sources.remove(id);
+                    let mut checked = if merge {
+                        self.merge_revisions.contains_key(id)
+                    } else {
+                        self.selected_sources.contains(id)
+                    };
+                    ui.push_id((*id, revision(*id)), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !merge || revision(*id).is_some(),
+                                    egui::Checkbox::new(&mut checked, name),
+                                )
+                                .changed()
+                            {
+                                if merge {
+                                    if let Some(rev) = revision(*id).filter(|_| checked) {
+                                        self.merge_revisions.insert(*id, rev);
+                                    } else {
+                                        self.merge_revisions.remove(id);
+                                    }
+                                } else if checked {
+                                    self.selected_sources.insert(*id);
+                                } else {
+                                    self.selected_sources.remove(id);
+                                }
                             }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    format_count(*count),
-                                    tr("Pkt.", "pts")
-                                ))
-                                .monospace()
-                                .size(10.5)
-                                .color(TEXT_MUTED),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            format_count(*count),
+                                            tr("Pkt.", "pts")
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                },
                             );
-                        });
+                        })
                     });
                 }
             }
@@ -429,7 +507,13 @@ impl MultiScanTool {
             ui.add_space(8.0);
             let ordered_sources: Vec<SceneNodeId> = clouds
                 .iter()
-                .filter(|(id, _, _)| self.selected_sources.contains(id))
+                .filter(|(id, _, _)| {
+                    if merge {
+                        self.merge_revisions.contains_key(id)
+                    } else {
+                        self.selected_sources.contains(id)
+                    }
+                })
                 .map(|(id, _, _)| *id)
                 .collect();
             let count = ordered_sources.len();
@@ -499,11 +583,23 @@ impl MultiScanTool {
                 )
                 .into()
             };
-            if primary_button(ui, &merge_label, ready).clicked() {
-                ctx.commands.push(UiCommand::Edit(EditCmd::MergeScans {
-                    sources: ordered_sources,
-                    voxel_mm: self.merge_voxel_mm,
-                }));
+            let sources: Vec<_> = ordered_sources
+                .into_iter()
+                .map(|id| (id, self.merge_revisions[&id]))
+                .collect();
+            if ui
+                .push_id((ctx.snap.project_epoch, &sources), |ui| {
+                    primary_button(ui, &merge_label, ready)
+                })
+                .inner
+                .clicked()
+            {
+                ctx.commands
+                    .push(UiCommand::Edit(EditCmd::MergeCloudInputs {
+                        project_epoch: ctx.snap.project_epoch,
+                        sources,
+                        voxel_mm: self.merge_voxel_mm,
+                    }));
                 ctx.interaction.split_align.active = false;
             }
             if ready {

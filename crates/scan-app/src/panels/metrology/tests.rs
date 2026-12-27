@@ -111,6 +111,29 @@ fn heatmap_needs_an_explicit_distinct_reference_in_the_current_project() {
 }
 
 #[test]
+fn heatmap_rejects_empty_geometry() {
+    with_ctx(|ctx| {
+        let mut panel = MetrologyPanel {
+            reference: Some((ctx.snap.project_epoch, SceneNodeId(2))),
+            ..Default::default()
+        };
+        for index in [0, 1] {
+            let mut snap = scene();
+            snap.scene[index].vertex_count = 0;
+            let mut empty = PanelCtx {
+                snap: &snap,
+                commands: ctx.commands,
+                fit_node: ctx.fit_node,
+                selected_points: 0,
+                interaction: ctx.interaction,
+            };
+            assert!(!panel.apply_operation(&mut empty, Tool::Heatmap));
+            assert!(empty.commands.is_empty());
+        }
+    });
+}
+
+#[test]
 fn staged_wall_picks_bind_direction_and_clear_on_cancel() {
     with_ctx(|ctx| {
         let mut panel=MetrologyPanel::default();
@@ -140,14 +163,12 @@ fn apply_dispatches_only_the_selected_operation() {
                 matches!(ctx.commands.pop(),Some(UiCommand::Metrology(MetrologyCmd::FitPrimitive{target: SceneNodeId(1),kind})) if kind==expected)
             );
         }
-        assert!(panel.apply_operation(ctx, Tool::Datum));
+        assert!(!panel.apply_operation(ctx, Tool::Datum));
+        assert!(ctx.commands.is_empty());
         assert!(panel.apply_operation(ctx, Tool::Section));
         assert!(matches!(
             ctx.commands.as_slice(),
             [
-                UiCommand::Metrology(MetrologyCmd::DatumAlign321 {
-                    target: SceneNodeId(1)
-                }),
                 UiCommand::Metrology(MetrologyCmd::SliceCrossSection {
                     target: SceneNodeId(1),
                     ..
