@@ -8,6 +8,7 @@
 //!   (when supported by the driver's capabilities).
 
 pub(crate) mod history;
+mod scan_markers;
 pub(crate) mod recovery;
 #[cfg(test)]
 mod history_tests;
@@ -2257,6 +2258,9 @@ impl LiveScannerBackend {
                     cfg.double_press_ms = cfg.double_press_ms.clamp(250, 1000);
                     self.state.device.button_config = cfg;
                 }
+                CaptureCmd::DeleteScanMarkers { node, epoch, expected, indices } => {
+                    self.delete_references(epoch, node, expected, indices)?;
+                }
                 CaptureCmd::ContinueScan{node,epoch} => {
                     let pending = self.prepare_resume(node,epoch)?;
                     self.arm_target(Some(pending))?;
@@ -2433,6 +2437,7 @@ impl LiveScannerBackend {
                     }
                     self.store
                         .delete_node(id, &mut self.state, &mut self.events);
+                    self.store.forget_deleted_scan(id);
                 }
                 SceneCmd::RenameNode(id, name) => {
                     if let Some(n) = self.state.scene.iter_mut().find(|n| n.id == id) {
@@ -2446,12 +2451,14 @@ impl LiveScannerBackend {
                         return Err("Stop scanning before undoing edits".into());
                     }
                     self.store.undo(&mut self.state, &mut self.events);
+                    self.restore_marker_indices();
                 }
                 SceneCmd::Redo => {
                     if self.session.is_some() {
                         return Err("Stop scanning before redoing edits".into());
                     }
                     self.store.redo(&mut self.state, &mut self.events);
+                    self.restore_marker_indices();
                 }
             },
             UiCommand::Edit(cmd) => {
@@ -2819,7 +2826,11 @@ impl LiveScannerBackend {
             self.events.push(BackendEvent::NodeUpdated(scan_id));
         }
         self.fit_marker_normals();
-        if self.session.is_none() && let Some(id)=self.active_scan_node {self.seal_history(id);}
+        if self.session.is_none() && let Some(id) = self.active_scan_node {
+            // Fitting can update normals and curvature after the buffer was built.
+            self.sync_markers_to_active_cloud();
+            self.seal_history(id);
+        }
         self.performance
             .record(Stage::SurfacePublish, start.elapsed());
     }
@@ -5377,7 +5388,8 @@ impl ScannerBackend for LiveScannerBackend {
         let mut s=self.state.clone();
         s.device.idle_start_enabled = self.idle_hid.is_some();
         s.active_job = self.mesh_jobs.active_job();
-        s.device.marker_assessments = (0..self.marker_map.len()).map(|i| {
+        let assessed = if self.session.is_some() || self.map_matches(&s.markers) { self.marker_map.len() } else { 0 };
+        s.device.marker_assessments = (0..assessed).map(|i| {
             let q = self.marker_map.marker_quality(i);
             scan_api::MarkerAssessment {
                 trusted: self.marker_map.is_reference_candidate(i),

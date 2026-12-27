@@ -47,7 +47,7 @@ impl Recovery {
                 | SceneCmd::DeleteNode(_)
                 | SceneCmd::RenameNode(..),
             )
-            | UiCommand::Capture(CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. })
+            | UiCommand::Capture(CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. } | CaptureCmd::DeleteScanMarkers { .. })
             | UiCommand::Metrology(_) => {}
             UiCommand::WithCloudSource { command, .. } => return self.note(command),
             UiCommand::Mesh(m)

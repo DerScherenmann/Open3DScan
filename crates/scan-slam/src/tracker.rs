@@ -945,9 +945,12 @@ pub struct GlobalMarkerMap {
     /// degraded-fit guard: a minority fit far worse than the recent norm must not silently
     /// replace a healthy lock.
     rms_ema: Option<f64>,
+    excluded_world: Vec<[f64; 3]>,
     pending: Vec<PendingMarker>,
     bundle_keyframes: Vec<MarkerKeyframe>,
 }
+
+pub type MarkerMap = GlobalMarkerMap;
 
 impl GlobalMarkerMap {
     pub fn new() -> Self {
@@ -966,6 +969,7 @@ impl GlobalMarkerMap {
         self.rms_ema = None;
         self.pending.clear();
         self.bundle_keyframes.clear();
+        self.excluded_world.clear();
     }
 
     /// Remove geometrically discredited live markers. Rebuilds bundle
@@ -976,8 +980,47 @@ impl GlobalMarkerMap {
             .filter(|&i| self.obs_counts.get(i) != Some(&u32::MAX)
                 && self.trust.get(i).copied().unwrap_or(1.0) <= PRUNE_TRUST)
             .collect();
+        self.remove_sorted(&dead);
+        dead.len()
+    }
+
+    pub fn exclude_indices(&mut self, indices: &[usize]) -> Result<(), String> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let n = self.len();
+        if self.normals_world.len() != n
+            || self.view_dirs_world.len() != n
+            || self.diameters_world.len() != n
+            || self.obs_counts.len() != n
+            || self.trust.len() != n
+        {
+            return Err("Inconsistent marker map lengths".into());
+        }
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        if let Some(&i) = sorted.last() && i >= self.len() {
+            return Err(format!("Marker index {i} out of range for {} markers", self.len()));
+        }
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err("Duplicate marker index".into());
+        }
+        self.excluded_world.extend(sorted.iter().map(|&i| self.markers_world[i]));
+        self.remove_sorted(&sorted);
+        Ok(())
+    }
+
+    pub fn exclude_positions(&mut self, positions: &[[f64; 3]]) {
+        self.excluded_world.extend_from_slice(positions);
+    }
+
+    fn excluded(&self, world: [f64; 3], radius: f64) -> bool {
+        self.excluded_world.iter().any(|&p| norm(sub(world, p)) <= radius)
+    }
+
+    fn remove_sorted(&mut self, dead: &[usize]) {
         if dead.is_empty() {
-            return 0;
+            return;
         }
         self.frame_pairs.clear();
         self.evidence.resize_with(self.len(), quality::Evidence::default);
@@ -998,7 +1041,6 @@ impl GlobalMarkerMap {
             }
         }
         self.bundle_keyframes.retain(|kf| kf.obs.len() >= 3);
-        dead.len()
     }
 
     /// Per-marker reference trust (`0.0..=1.0`), parallel to `markers_world`.
@@ -2010,6 +2052,12 @@ impl GlobalMarkerMap {
                 .unwrap_or(6.0)
         };
         if self.markers_world.is_empty() {
+            // Without anchors we cannot transform observations into the excluded
+            // markers' world frame. Only reset may establish a new frame.
+            if !self.excluded_world.is_empty() {
+                self.pending.clear();
+                return None;
+            }
             // Establish the initial reference only while the scanner is steady.
             let previous = std::mem::take(&mut self.pending);
             let mut used = vec![false; previous.len()];
@@ -2272,6 +2320,9 @@ impl GlobalMarkerMap {
         let mut added = 0;
         for (idx, &p) in observations.iter().enumerate() {
             let world = pose.transform_point(p);
+            if self.excluded(world, radius) {
+                continue;
+            }
             if self
                 .markers_world
                 .iter()
@@ -2312,6 +2363,9 @@ impl GlobalMarkerMap {
             // map marker after only ~60 ms of sightings.
             if next.count >= 5 && self.len() < 256 {
                 let mean = next.mean_pos();
+                if self.excluded(mean, radius) {
+                    continue;
+                }
                 let v = sub(pose.t, mean);
                 let view_dir = if norm(v) > 1e-6 {
                     normalize(v)
@@ -2371,6 +2425,112 @@ impl GlobalMarkerMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FIXTURE: [[f64; 3]; 5] = [
+        [0.0, 0.0, 300.0],
+        [40.0, 0.0, 310.0],
+        [0.0, 55.0, 300.0],
+        [60.0, 70.0, 320.0],
+        [90.0, 15.0, 305.0],
+    ];
+
+    #[test]
+    fn manual_exclusion_validates_before_compacting_parallel_data() {
+        let mut map = GlobalMarkerMap::new();
+        for (i, p) in FIXTURE.into_iter().enumerate() {
+            map.insert_frozen(p, [i as f64, 0.0, -1.0], 3.0 + i as f64);
+            map.trust[i] = 0.1 * i as f32;
+            map.obs_counts[i] = i as u32;
+        }
+        map.record_bundle_keyframe(Pose3::identity(), FIXTURE.into_iter().enumerate().collect(), true);
+        map.frame_pairs.push((0, 4));
+        let before = format!("{map:?}");
+        assert!(map.exclude_indices(&[1, 5]).is_err());
+        assert!(map.exclude_indices(&[1, 1]).is_err());
+        map.exclude_indices(&[]).unwrap();
+        assert_eq!(format!("{map:?}"), before);
+        map.exclude_indices(&[3, 1]).unwrap();
+        let kept = [FIXTURE[0], FIXTURE[2], FIXTURE[4]];
+        assert_eq!(map.markers_world, kept);
+        assert_eq!(map.normals_world, [0., 2., 4.].map(|x| [x, 0., -1.]));
+        assert_eq!(map.view_dirs_world, map.normals_world);
+        assert_eq!(map.diameters_world, [3., 5., 7.]);
+        assert_eq!(map.obs_counts, [0, 2, 4]);
+        assert_eq!(map.trust, [0., 0.2, 0.4]);
+        assert_eq!(map.evidence.len(), kept.len());
+        assert!(map.frame_pairs.is_empty());
+        assert_eq!(map.bundle_keyframes[0].obs, kept.into_iter().enumerate().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn deleted_marker_stays_out_of_local_global_and_recovery_tracking() {
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&FIXTURE, None, 1.0, 1.0, 4, 8.0);
+        }
+        map.exclude_indices(&[4]).unwrap();
+        let mut observed = FIXTURE.to_vec();
+        observed[4][0] += 0.3;
+        let new_point = [140.0, 90.0, 300.0];
+        observed.push(new_point);
+        for mut candidate in [map.clone(), map.recovery_view(5)] {
+            let global = candidate.track_or_relocalize(&observed, None, 1.0, 1.0, 4, 8.0).unwrap();
+            assert_eq!(global.matched_known, 4);
+            let mut pose = global.pose;
+            for _ in 0..8 {
+                let m = candidate.track_local_with_prior(
+                    &observed, None, Some(pose), None, 1.0, 1.0, 4, 8.0,
+                ).unwrap();
+                pose = m.pose;
+            }
+            assert_eq!(candidate.len(), 5);
+            assert_eq!(candidate.markers_world[..4], FIXTURE[..4]);
+            assert!(norm(sub(candidate.markers_world[4], new_point)) < 1e-6);
+        }
+        map.exclude_indices(&[0, 1, 2, 3]).unwrap();
+        for _ in 0..6 {
+            map.track_or_relocalize(&FIXTURE, None, 1.0, 1.0, 4, 8.0);
+        }
+        assert!(map.is_empty());
+        let translated = FIXTURE.map(|p| sub(p, [0.0, 0.0, 40.0]));
+        for _ in 0..6 {
+            let result = map.track_or_relocalize(&translated, None, 1.0, 1.0, 4, 8.0);
+            assert!(result.is_none());
+        }
+        assert!(map.is_empty());
+        map.reset();
+        for _ in 0..5 {
+            map.track_or_relocalize(&translated, None, 1.0, 1.0, 4, 8.0);
+        }
+        assert_eq!(map.markers_world, translated);
+    }
+
+    #[test]
+    fn resumed_exclusions_block_world_positions_not_camera_coordinates() {
+        let mut map = MarkerMap::new();
+        for &p in &FIXTURE[..4] {
+            map.insert_frozen(p, [0.0, 0.0, -1.0], 6.0);
+        }
+        map.exclude_positions(&FIXTURE[4..]);
+        let pose = Pose3 { t: [30.0, 0.0, 0.0], ..Pose3::identity() };
+        let obs = [sub(FIXTURE[4], pose.t), FIXTURE[4]];
+        for _ in 0..6 {
+            map.register_new_markers(&obs, None, &pose, 8.0, 0.6);
+        }
+        assert_eq!(map.len(), 5);
+        assert_eq!(map.markers_world[..4], FIXTURE[..4]);
+        assert_eq!(map.markers_world[4], pose.transform_point(FIXTURE[4]));
+    }
+
+    #[test]
+    fn manual_exclusion_rejects_misaligned_map_before_mutation() {
+        let mut map = MarkerMap::new();
+        map.insert_frozen(FIXTURE[0], [0.0, 0.0, -1.0], 6.0);
+        map.normals_world.clear();
+        let before = format!("{map:?}");
+        assert!(map.exclude_indices(&[0]).is_err());
+        assert_eq!(format!("{map:?}"), before);
+    }
 
     #[test]
     fn marker_correspondence_alignment_recovers_known_pose() {

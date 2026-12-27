@@ -3,6 +3,9 @@
 #[cfg(test)]
 #[path = "project_archive_tests.rs"]
 mod archive_tests;
+#[cfg(test)]
+mod export_tests;
+mod export;
 mod delta;
 mod cleanup;
 pub use cleanup::clean_unused_recovery;
@@ -1322,26 +1325,7 @@ fn project_command(
                     ExportFormat::StepSolid => unreachable!(),
                     ExportFormat::Ply => {
                         if let Some(cloud) = store.clouds.get(&target) {
-                            let cols: Vec<[u8; 3]> = cloud
-                                .colors_rgba
-                                .iter()
-                                .map(|c| [c[0], c[1], c[2]])
-                                .collect();
-                            write_ply_points(
-                                writer,
-                                &cloud.positions,
-                                if cloud.normals.len() == cloud.positions.len() {
-                                    Some(&cloud.normals)
-                                } else {
-                                    None
-                                },
-                                if cols.len() == cloud.positions.len() {
-                                    Some(&cols)
-                                } else {
-                                    None
-                                },
-                            )
-                            .map_err(|e| e.to_string())?;
+                            export::write_cloud(writer, cloud, format)?;
                         } else if let Some(mesh) = store.meshes.get(&target) {
                             let cols: Vec<[u8; 3]> = mesh
                                 .colors_rgba
@@ -1413,12 +1397,7 @@ fn project_command(
                         if let Some(pts2d) = store.cross_sections.get(&target) {
                             write_dxf_cross_section(writer, pts2d).map_err(|e| e.to_string())?;
                         } else if let Some(cloud) = store.clouds.get(&target) {
-                            let pts2d: Vec<[f64; 2]> = cloud
-                                .positions
-                                .iter()
-                                .map(|p| [p[0] as f64, p[2] as f64])
-                                .collect();
-                            write_dxf_cross_section(writer, &pts2d).map_err(|e| e.to_string())?;
+                            export::write_cloud(writer, cloud, format)?;
                         } else {
                             return Err("DXF export requires a CrossSection or PointCloud node".into());
                         }

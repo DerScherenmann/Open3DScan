@@ -1,5 +1,11 @@
 # Workspace boundaries
 
+### Scan marker review
+
+Pick a marker on the active cloud in Scan or select its row in the marker list (also available in Diagnostics). Selection does not change tracking. Stop before confirming deletion: a paused scanner still tracks. Keep four or more references. Undo/Redo edits the scan, not the physical scene. Save the full project for continuation. `MARKEX01` branch records bind exclusions to a node and timeline calibration; the original frames remain unchanged. Deletion does not retroactively correct poses or repair an already fused surface.
+
+Export hides 3D tracking glyphs without changing the other workspaces. Cloud PLY and DXF omit detached 3/6 mm disc samples only when marker metadata and a separate continuous backing layer support removal. Ambiguous or flush surfaces and already meshed geometry are preserved. Project, RAW and explicit marker-map saves are not geometry exports.
+
 **Scanning happens in Scan. Nowhere else.** Never add global Start, Pause, Resume, Stop, recording timer, connection pill, tracking or working-distance controls. A workspace shortcut only navigates; it never arms a device.
 
 | Workspace | Navigation and responsibility | Exclusions |

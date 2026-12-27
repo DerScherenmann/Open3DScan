@@ -31,6 +31,14 @@ pub enum UiCommand {
 /// Hardware discovery, scan modes, laser/LED parameters, and capture session controls.
 #[derive(Debug, Clone)]
 pub enum CaptureCmd {
+    /// Remove selected tracking references, not geometry. Reject stale index lists
+    /// if the project, active scan or ordered marker snapshot changed.
+    DeleteScanMarkers {
+        epoch: u64,
+        node: SceneNodeId,
+        expected: Vec<super::types::DetectedMarker>,
+        indices: Vec<usize>,
+    },
     /// Query passive device presence without opening the scanner.
     RefreshPresence,
     RefreshDevice,

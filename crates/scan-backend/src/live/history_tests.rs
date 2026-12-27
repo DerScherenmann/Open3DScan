@@ -2,6 +2,211 @@ use super::*;
 use scan_api::{NoiseFilter, ProjectCmd};
 use scan_io::raw_recording::RawReader;
 
+fn marker_scan() -> (LiveScannerBackend, SceneNodeId) {
+    use std::sync::Mutex;
+    let mut b = LiveScannerBackend::offline();
+    let id = b.store.alloc_id();
+    let mut t = crate::timeline::Timeline::new(0.5, 2., [0; 32], NoiseFilter::Classic);
+    let points: Vec<_> = (0..32)
+        .flat_map(|x| (0..24).map(move |y| [x as f64 * 0.5, y as f64 * 0.5, 0.]))
+        .collect();
+    let holes: Vec<_> = (0..6).map(|i| MarkerHole {
+        center_mm: [30. + i as f64 * 20., 2. + (i % 2) as f64 * 25., -300.], normal: [0., 0., 1.], inner_diameter_mm: 6.,
+    }).collect();
+    for frame in 1..=6 {
+        t.push(frame * 20000, false, points.clone(), vec![[0., 0., 1.]; points.len()],
+            None, if frame < 4 { holes[2..].to_vec() } else { holes.clone() }, None);
+    }
+    let v = t.rebuild(t.cursor).unwrap();
+    let mesh = v.extract_mesh(1.);
+    b.store.volumes.insert(id, Arc::new(Mutex::new(v)));
+    b.store.timelines.insert(id, Arc::new(Mutex::new(t)));
+    b.state.scene.push(SceneNode {
+        id, name: "Plane".into(), kind: SceneNodeKind::PointCloud, visible: true,
+        locked: false, vertex_count: mesh.vertices.len(), triangle_count: 0,
+        bounds_mm: compute_bounds(&mesh.vertices), transform: identity_mat4(),
+    });
+    b.state.active_node = Some(id);
+    b.state.markers = history::markers_from(&holes);
+    b.state.device.live_resolution = ResolutionMode::Fixed { voxel_mm: 0.5 };
+    b.state.device.tracking_mode = TrackingMode::Marker;
+    b.state.device.scan_mode = ScanMode::BlueLaser7Line;
+    b.state.device.noise_filter = NoiseFilter::Classic;
+    b.store.clouds.insert(id, Arc::new(PointCloudBuffer {
+        positions: mesh.vertices, normals: mesh.normals, markers: b.state.markers.clone(),
+        point_spacing_mm: 0.5, ..Default::default()
+    }));
+    b.seal_history(id);
+    (b, id)
+}
+
+fn delete(b: &LiveScannerBackend, indices: Vec<usize>) -> UiCommand {
+    UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
+        node: b.state.active_node.unwrap(), epoch: b.state.project_epoch,
+        expected: b.snapshot().markers, indices,
+    })
+}
+
+#[test]
+fn scan_marker_delete_preserves_resume_and_undo() {
+    let (mut b, id) = marker_scan();
+    let epoch = b.state.project_epoch;
+    b.prepare_resume(id, epoch).unwrap();
+    let old = b.state.markers.clone();
+    b.send_inner(delete(&b, vec![1, 4])).unwrap();
+    let kept = vec![old[0], old[2], old[3], old[5]];
+    assert_eq!(b.snapshot().markers, kept);
+    assert_eq!(b.store.clouds[&id].markers, kept);
+    b.prepare_resume(id, epoch).unwrap();
+    b.send_inner(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+    assert_eq!(b.snapshot().markers, old);
+    assert_eq!(b.snapshot().device.detected_markers, 6);
+    b.prepare_resume(id, epoch).unwrap();
+    b.send_inner(UiCommand::Scene(SceneCmd::Redo)).unwrap();
+    assert_eq!(b.snapshot().markers, kept);
+    b.prepare_resume(id, epoch).unwrap();
+}
+
+#[test]
+fn scan_marker_delete_updates_tracking_map_and_assessments() {
+    let (mut b, id) = marker_scan();
+    check_marker_delete_redo(&mut b, id);
+}
+
+#[test]
+fn scan_marker_delete_redo_with_unsealed_geometry() {
+    let (mut b, id) = marker_scan();
+    Arc::make_mut(b.store.clouds.get_mut(&id).unwrap()).positions[0][0] += 1.;
+    let original = b.store.timelines[&id].clone();
+    check_marker_delete_redo(&mut b, id);
+    assert!(Arc::ptr_eq(&original, &b.store.timelines[&id]));
+    assert!(b.prepare_resume(id, b.state.project_epoch).is_err());
+}
+
+#[test]
+fn scan_marker_delete_redo_without_timeline() {
+    let (mut b, id) = marker_scan();
+    b.store.timelines.remove(&id);
+    check_marker_delete_redo(&mut b, id);
+    assert!(!b.store.timelines.contains_key(&id));
+}
+
+fn check_marker_delete_redo(b: &mut LiveScannerBackend, id: SceneNodeId) {
+    b.active_scan_node = Some(id);
+    b.world_origin_mm = Some([0.; 3]);
+    for m in &b.state.markers {
+        let [x, y, z] = m.position_mm.map(f64::from);
+        b.marker_map.insert_frozen([x, -y, -z], [0., 0., -1.], 6.);
+    }
+    let before = b.marker_map.markers_world.clone();
+    b.send_inner(delete(b, vec![1])).unwrap();
+    assert_eq!(b.marker_map.len(), 5);
+    assert_eq!(b.marker_map.markers_world[1], before[2]);
+    assert_eq!(b.snapshot().device.marker_assessments.len(), 5);
+    b.send_inner(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+    assert_eq!(b.marker_map.markers_world, before);
+    b.send_inner(UiCommand::Scene(SceneCmd::Redo)).unwrap();
+    assert_eq!(b.marker_map.len(), 5);
+    for _ in 0..8 {
+        b.marker_map.track_local_with_prior(&before, None, Some(Pose3::identity()), None,
+            1., 1., 4, 8.).unwrap();
+    }
+    assert_eq!(b.marker_map.len(), 5, "redo must restore exclusions");
+}
+
+#[test]
+fn scan_marker_delete_survives_reopen_seek_and_resume() {
+    let (mut b, id) = marker_scan();
+    b.send_inner(delete(&b, vec![1])).unwrap();
+    let path = std::env::temp_dir().join(format!("marker-edit-{}.raptor-proj", std::process::id()));
+    assert!(!path.exists());
+    b.send_inner(UiCommand::Project(ProjectCmd::SaveProject(path.clone()))).unwrap();
+    b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(path.clone()))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(b.snapshot().markers.len(), 5);
+    let epoch = b.state.project_epoch;
+    // The deleted reference was not observed yet at frame 3. A later
+    // seek must not resurrect it, or lose the other late reference.
+    b.seek_scan(id, epoch, 3).unwrap();
+    assert_eq!(b.snapshot().markers.len(), 4);
+    b.seek_scan(id, epoch, 4).unwrap();
+    assert_eq!(b.snapshot().markers.len(), 5);
+    let p = b.prepare_resume(id, epoch).unwrap();
+    b.resume_setup(p);
+    assert_eq!(b.marker_map.len(), 5);
+    assert_eq!(b.marker_map.markers_world[1], [70., -2., 300.]);
+    let mut obs = b.marker_map.markers_world.clone();
+    obs.push([50., -27., 300.]);
+    obs.push([190., -27., 300.]);
+    for _ in 0..8 {
+        b.marker_map.track_local_with_prior(&obs, None, Some(Pose3::identity()), None,
+            1., 1., 4, 8.).unwrap();
+    }
+    assert_eq!(b.marker_map.len(), 6);
+    assert!((b.marker_map.markers_world[5][0] - 190.).abs() < 0.01);
+}
+
+#[test]
+fn scan_marker_delete_rejects_stale_busy_or_unsafe_requests() {
+    let (mut b, id) = marker_scan();
+    let original = b.store.clouds[&id].clone();
+    let cmd = delete(&b, vec![1]);
+    b.state.project_epoch += 1;
+    assert!(b.send_inner(cmd).is_err());
+    let cmd = delete(&b, vec![1]);
+    b.state.active_node = None;
+    assert!(b.send_inner(cmd.clone()).is_err());
+    b.state.active_node = Some(id);
+    b.state.scene[0].locked = true;
+    assert!(b.send_inner(cmd.clone()).is_err());
+    b.state.scene[0].locked = false;
+    b.state.markers.swap(0, 1);
+    assert!(b.send_inner(cmd.clone()).is_err());
+    assert!(b.send_inner(delete(&b, vec![1])).is_err());
+    b.state.markers.swap(0, 1);
+    b.state.recording_raw = true;
+    assert!(b.send_inner(cmd.clone()).is_err());
+    b.state.recording_raw = false;
+    b.state.active_job = Some(scan_api::JobProgress { label: "busy".into(), fraction: None });
+    assert!(b.send_inner(cmd.clone()).is_err());
+    b.state.active_job = None;
+    b.state.timeline_preview = Some((id, Default::default()));
+    assert!(b.send_inner(cmd.clone()).is_err());
+    b.state.timeline_preview = None;
+    for session in [ScanSessionState::Scanning, ScanSessionState::Paused] {
+        b.state.device.session_state = session;
+        assert!(b.send_inner(cmd.clone()).is_err());
+    }
+    b.state.device.session_state = ScanSessionState::Ready;
+    for indices in [vec![], vec![1, 1], vec![1, 6], vec![0, 2, 4]] {
+        assert!(b.send_inner(delete(&b, indices)).is_err());
+    }
+    assert!(Arc::ptr_eq(&original, &b.store.clouds[&id]));
+    assert!(!b.state.can_undo);
+    Arc::make_mut(b.store.clouds.get_mut(&id).unwrap()).positions[0][0] += 1.;
+    b.send_inner(cmd).unwrap();
+    assert!(b.prepare_resume(id, b.state.project_epoch).is_err());
+}
+
+#[test]
+fn scan_marker_delete_mock_uses_stored_markers_after_stop() {
+    let mut b = crate::MockScannerBackend::new();
+    let id = b.snapshot().active_node.unwrap();
+    b.send(UiCommand::Capture(CaptureCmd::StartScan)).unwrap();
+    b.tick(0.5);
+    b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+    let snap = b.snapshot();
+    let cmd = UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
+        node: id, epoch: snap.project_epoch, expected: snap.markers.clone(), indices: vec![1],
+    });
+    b.send(cmd.clone()).unwrap();
+    assert!(b.send(cmd).is_err());
+    assert_eq!(b.snapshot().markers.len(), snap.markers.len() - 1);
+    assert_eq!(b.point_cloud_buffer(id).unwrap().markers, b.snapshot().markers);
+    b.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+    assert_eq!(b.snapshot().markers, snap.markers);
+}
+
 fn finish(b: &mut LiveScannerBackend) {
     b.state.device.session_state = ScanSessionState::Ready;
     b.finish_resume();

@@ -24,6 +24,9 @@ enum PrimaryScanMode {
 }
 
 mod timeline;
+mod markers;
+#[cfg(test)]
+mod marker_tests;
 #[cfg(test)]
 mod preset_tests;
 
@@ -472,6 +475,7 @@ impl ScanPanel {
                     card(ui, |ui| self.measurements(ui, ctx, de, t));
                 }
                 if diagnostics {
+                    card(ui, |ui| self.marker_list(ui, ctx, de));
                     ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
                     return;
                 }
@@ -1891,31 +1895,7 @@ impl ScanPanel {
                     tr(de, "Verworfen", "Rejected"), dev.hybrid_vetoes,
                     tr(de, "Überbrückt", "Bridged"), dev.hybrid_bridges));
             }
-            let rows = &dev.marker_assessments;
-            if !rows.is_empty() {
-                let trusted = rows.iter().filter(|row| row.trusted).count();
-                ui.label(format!("{} · {trusted} Trusted · {} Untrusted",
-                    tr(de, "Qualität", "Quality"), rows.len() - trusted));
-                ui.small(tr(de, "Live-Index, keine Messgenauigkeit. Details per Mauszeiger.", "Live score, not accuracy. Hover for details."));
-                egui::ScrollArea::vertical().id_salt("marker_quality").max_height(136.).show(ui, |ui| {
-                    for (i, row) in rows.iter().enumerate() {
-                        let score = row.score.map_or_else(|| "—".to_owned(), |v| format!("{v}/100"));
-                        let state = if row.trusted { "Trusted" } else { "Untrusted" };
-                        ui.label(format!("#{}   {score}   {state}", i + 1)).on_hover_ui(|ui| {
-                            ui.label(format!("{}: {} · {}: {}", tr(de, "Messungen", "Samples"), row.samples,
-                                tr(de, "Blickrichtungen", "Views"), row.views));
-                            for (label, value, unit) in [
-                                (tr(de, "Position", "Position"), row.position_rms_mm, "mm"),
-                                (tr(de, "Abstände", "Spacing"), row.spacing_rms_mm, "mm"),
-                                (tr(de, "Reprojektion", "Reprojection"), row.reprojection_rms_px, "px"),
-                            ] {
-                                let v = value.map_or_else(|| "—".to_owned(), |x| format!("{x:.3} {unit}"));
-                                ui.label(format!("{label} RMS: {v}"));
-                            }
-                        });
-                    }
-                });
-            }
+            self.marker_list(ui, ctx, de);
             ui.add(
                 egui::TextEdit::singleline(&mut self.markers_path)
                     .desired_width(ui.available_width()),
@@ -1978,6 +1958,10 @@ mod profile_sync_tests {
             snap.device.scan_mode = ScanMode::BlueLaser7Line;
             snap.device.tracking_mode = TrackingMode::Marker;
             snap.device.session_state = ScanSessionState::Paused;
+            snap.markers.push(scan_api::DetectedMarker {
+                image_uv: [0.; 2], position_mm: [0.; 3], normal: [0., 0., 1.],
+                curvature: [0.; 3], distance_mm: 200., diameter_mm: 6., visible: true,
+            });
             snap.device.marker_assessments.push(scan_api::MarkerAssessment {
                 trusted: false, score: Some(87), samples: 121, views: 3,
                 position_rms_mm: Some(0.25), spacing_rms_mm: Some(0.13), reprojection_rms_px: None,
@@ -1996,7 +1980,7 @@ mod profile_sync_tests {
             }).collect();
             assert!(commands.is_empty());
             assert!(labels.contains(&tr(de, "Hybridtracking · experimentell", "Hybrid tracking · experimental")));
-            assert!(labels.iter().any(|label| label.contains("87/100") && label.contains("Untrusted")));
+            assert!(labels.iter().any(|label| label.contains("87/100") && label.contains(tr(de, "Kandidat", "Candidate"))));
         }
     }
 

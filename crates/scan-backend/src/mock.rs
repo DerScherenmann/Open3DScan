@@ -375,6 +375,10 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::BalanceScan { node, epoch, cursor, cap } => {
                     self.store.balance_cloud(&mut self.state, &mut self.events, node, epoch, cursor, cap)?;
                 }
+                CaptureCmd::DeleteScanMarkers { node, epoch, expected, indices } => {
+                    self.store.delete_scan_markers(&mut self.state, &mut self.events,
+                        epoch, node, &expected, indices)?;
+                }
                 CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } => {
                     return Err("Timeline requires a recorded live marker scan".into());
                 }
@@ -407,6 +411,10 @@ impl ScannerBackend for MockScannerBackend {
                     }
                 }
                 CaptureCmd::StopScan => {
+                    if let Some(cloud) = self.state.active_node.and_then(|id| self.store.clouds.get(&id)) {
+                        self.state.markers = cloud.markers.clone();
+                        self.state.device.detected_markers = self.state.markers.len();
+                    }
                     self.state.device.session_state = ScanSessionState::Ready;
                     self.state.device.laser_enabled = false;
                     self.state.device.tracking_health = TrackingHealth::Idle;
@@ -483,6 +491,7 @@ impl ScannerBackend for MockScannerBackend {
                 SceneCmd::DeleteNode(id) => {
                     self.store
                         .delete_node(id, &mut self.state, &mut self.events);
+                    self.store.forget_deleted_scan(id);
                 }
                 SceneCmd::RenameNode(id, name) => {
                     if let Some(n) = self.state.scene.iter_mut().find(|n| n.id == id) {
@@ -493,9 +502,11 @@ impl ScannerBackend for MockScannerBackend {
                 SceneCmd::SetShadingMode(mode) => self.state.shading_mode = mode,
                 SceneCmd::Undo => {
                     self.store.undo(&mut self.state, &mut self.events);
+                    self.state.device.detected_markers = self.state.markers.len();
                 }
                 SceneCmd::Redo => {
                     self.store.redo(&mut self.state, &mut self.events);
+                    self.state.device.detected_markers = self.state.markers.len();
                 }
             },
             UiCommand::Edit(cmd) => {

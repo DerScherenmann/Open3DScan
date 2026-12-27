@@ -2,6 +2,13 @@
 
 Use offline Cargo commands from the repository root when dependencies are cached. Run `cargo check --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets` and the feature-specific application tests `cargo test -p scan-app --features experimental-t14`. Report excluded lints and ignored tests separately. Do not mix filtered child-process summaries into the workspace total.
 
+## Scan marker review and export
+
+- Use two clouds with overlapping marker indices, one with a nonidentity transform. In Scan, click a marker, check that its row becomes visible and selected, then select a second row and check the corresponding 3D highlight. Repeat in Diagnostics and in both languages. Orbiting must not pick. Check hidden nodes and the timeline preview separately.
+- Cancel a multi-marker deletion, then confirm it. Confirm that marker count changes but point positions do not. Switch project or active scan between selection and confirmation; no stale command may edit the new target. Refuse edits while scanning. Check Undo/Redo, save/reopen and continuation with fewer than four valid references.
+- Export a fixture with and without tracking metadata. Inspect the files with an independent reader, not the application viewport. Check for additional vertices, discs, objects and sidecars. Keep the dedicated marker-map save and native project round trip distinct from geometry export. Test a real measured sticker and a nearby unrelated surface separately from display-only glyphs.
+- For a live comparison use the same object, record the physical marker count and identify reflections by position. Keep the acquisition filter constant at fixed 0.1, 0.2 and 0.5 mm. Record time to a confirmed pose, rejected buffers, stereo discards and skipped fusions separately. A high point count does not establish accuracy.
+
 ## Required negative tests
 
 - With an isolated mock configuration switch Classic → High-End → Laser+. Check the saved profile, return from Diagnostics, check the selection again and verify it is locked during recording and pause. Jump to the marker map, scroll freely, and confirm the transport stays fixed.

@@ -228,6 +228,10 @@ impl LiveScannerBackend {
                 .insert_frozen(opt(m.position_mm), opt(m.normal), m.diameter_mm.into());
             self.marker_curvatures_cad.push(m.curvature);
         }
+        let binding = p.log.lock().unwrap().binding;
+        let excluded: Vec<_> = self.store.exclusions(p.id, &binding).into_iter()
+            .map(|[x, y, z]| [x, -y, -z]).collect();
+        self.marker_map.exclude_positions(&excluded);
         self.state.markers = cloud.markers.clone();
         self.state.device.total_points = cloud.positions.len();
         self.active_scan_node = Some(p.id);
@@ -407,7 +411,13 @@ impl LiveScannerBackend {
             return Err("Noch keine Oberfläche an dieser Stelle – späteren Punkt wählen".into());
         }
         let undo = self.store.capture_snapshot(&self.state, "Zeitleiste");
+        let excluded = self.store.exclusions(id, &t.binding);
+        // Bundle adjustment can move a reference slightly between frames.
+        // Stay well below the 8 mm tracker merge radius.
         self.state.markers = markers_from(markers);
+        self.state.markers.retain(|m| !excluded.iter().any(|p| {
+            (0..3).map(|i| (f64::from(m.position_mm[i]) - p[i]).powi(2)).sum::<f64>() <= 4.
+        }));
         self.state.device.detected_markers = self.state.markers.len();
         self.store.merged_sources.remove(&id);
         self.store.volumes.insert(id, Arc::new(Mutex::new(v)));

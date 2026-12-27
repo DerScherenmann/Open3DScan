@@ -58,6 +58,7 @@ fn transport(cmd: &UiCommand) -> bool {
         CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::PauseScan
         | CaptureCmd::ToggleScan | CaptureCmd::StopScan | CaptureCmd::SeekScan { .. }
         | CaptureCmd::ToggleRawRecording(_) | CaptureCmd::ListenForStart(_)
+        | CaptureCmd::DeleteScanMarkers { .. }
     ))
 }
 
@@ -274,6 +275,7 @@ impl RaptorStudioApp {
             return;
         }
         self.finish_operation(snap, commands, false);
+        self.interaction.scan_markers = Default::default();
         self.stage = next;
         if next == WorkflowStage::Scan {
             self.select_scan_section(ribbon::catalog::Tool::CaptureMode);
@@ -347,6 +349,9 @@ impl RaptorStudioApp {
                     A::Grid => self.viewport.show_grid = !self.viewport.show_grid,
                     A::Hud => self.show_camera_hud = !self.show_camera_hud,
                     A::Console => self.show_console = !self.show_console,
+                    A::Cancel if self.stage == WorkflowStage::Scan && self.interaction.scan_markers.confirming => {
+                        self.interaction.scan_markers.confirming = false;
+                    }
                     A::Cancel => {
                         self.finish_operation(snap, commands, true);
                         if self.interaction.single_pick_mode != SinglePickMode::None {
@@ -363,8 +368,8 @@ impl RaptorStudioApp {
                     {
                         self.viewport.request_delete = true;
                     }
-                    A::Undo if snap.can_undo => commands.push(UiCommand::Scene(SceneCmd::Undo)),
-                    A::Redo | A::RedoAlt if snap.can_redo => {
+                    A::Undo if snap.can_undo && !capture_active(snap) => commands.push(UiCommand::Scene(SceneCmd::Undo)),
+                    A::Redo | A::RedoAlt if snap.can_redo && !capture_active(snap) => {
                         commands.push(UiCommand::Scene(SceneCmd::Redo));
                     }
                     _ => {}
@@ -916,6 +921,7 @@ impl eframe::App for RaptorStudioApp {
         }
 
         // 6. Full-Bleed Center 3D Vulkan Viewport
+        self.viewport.export_preview = self.stage == WorkflowStage::Export;
         self.viewport.german = self.settings.saved.language == crate::preferences::Language::Deutsch;
         let tool = self.inspected_tool();
         self.viewport.whole_cloud_tool = matches!(tool, Some(FusionCloud | Generate | Reconstruct | SmoothFusion));
