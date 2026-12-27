@@ -108,7 +108,8 @@ pub struct RaptorStudioApp {
     interaction: ViewportInteraction,
     scene_tree: SceneTreePanel,
     scan_panel: ScanPanel,
-    wizard:crate::panels::calibration::CalibrationWizard,
+    wizard: crate::panels::calibration::CalibrationWizard,
+    benchmark_panel: crate::panels::benchmark::BenchmarkPanel,
     calibration_release_pending: bool,
     edit_panel: EditPanel,
     align_panel: AlignPanel,
@@ -155,7 +156,8 @@ impl RaptorStudioApp {
             interaction: ViewportInteraction::default(),
             scene_tree: SceneTreePanel::default(),
             scan_panel: ScanPanel::default(),
-            wizard:Default::default(),
+            wizard: Default::default(),
+            benchmark_panel: Default::default(),
             calibration_release_pending: false,
             edit_panel: EditPanel::default(),
             align_panel: AlignPanel::default(),
@@ -231,7 +233,32 @@ impl RaptorStudioApp {
         if capture_active(snap) || !crate::calibration_library::can_open(snap) { return; }
         if self.stage == WorkflowStage::Scan && !self.set_idle_suspended(true) { return; }
         self.finish_operation(snap, commands, false);
+        self.benchmark_panel.close();
         self.wizard.begin(snap);
+        self.viewport.frame_guidance_camera(crate::viewport::guidance::GuidanceTargetMesh::Cbr1Board);
+    }
+
+    fn open_benchmark(&mut self, snap: &scan_api::AppStateSnapshot, commands: &mut Vec<UiCommand>) {
+        if capture_active(snap) { return; }
+        if self.stage == WorkflowStage::Scan && !self.set_idle_suspended(true) { return; }
+        self.finish_operation(snap, commands, false);
+        self.wizard.close();
+        self.benchmark_panel.begin(snap);
+        self.viewport.frame_guidance_camera(
+            crate::viewport::guidance::GuidanceTargetMesh::Triangle(self.benchmark_panel.variant),
+        );
+    }
+
+    pub(super) fn close_focused_workspace(&mut self) {
+        if self.wizard.open {
+            self.wizard.close();
+        }
+        if self.benchmark_panel.open {
+            self.benchmark_panel.close();
+        }
+        self.calibration_release_pending =
+            self.stage == WorkflowStage::Scan && !self.set_idle_suspended(false);
+        self.scan_panel.calibrations.invalidate();
     }
 
     fn stage_enabled(stage: WorkflowStage, has_cloud: bool, has_mesh: bool, has_any: bool) -> bool {
@@ -535,31 +562,8 @@ impl eframe::App for RaptorStudioApp {
             return;
         }
         self.mesh_panel.sync_snapshot(&snap);
-        if self.wizard.open {
-            // No competing capture shortcuts or device selectors in the main window.
-            let mut messages=Vec::new();
-            ui.vertical_centered(|ui|{
-                ui.add_space(60.);
-                ui.heading(self.settings.tr("Kalibrierung läuft im eigenen Fenster", "Calibration is open in a separate window"));
-                ui.label(&snap.device.product_name);
-                if ui.button(self.settings.tr("Assistent schließen", "Close wizard")).clicked(){self.wizard.open=false;}
-            });
-            let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
-            self.wizard.show_window(ui.ctx(), &snap, &mut messages, de);
-            if !self.wizard.open {
-                self.calibration_release_pending =
-                    self.stage == WorkflowStage::Scan && !self.set_idle_suspended(false);
-                self.scan_panel.calibrations.invalidate();
-            }
-            for command in messages.into_iter().filter(|cmd| !transport(cmd)) {
-                if let Err(error) = self.backend.send(command) { eprintln!("CBR1: {error}"); }
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            return;
-        }
-
-        // The wizard returns above; only retry when Scan owns the buttons again.
-        if self.calibration_release_pending && self.stage == WorkflowStage::Scan {
+        let in_focused = self.wizard.open || self.benchmark_panel.open;
+        if self.calibration_release_pending && !in_focused && self.stage == WorkflowStage::Scan {
             self.set_idle_suspended(false);
         }
 
@@ -671,7 +675,7 @@ impl eframe::App for RaptorStudioApp {
                             self.show_camera_hud = !self.show_camera_hud;
                         }
 
-                        if self.stage == WorkflowStage::Scan && !narrow {
+                        if self.stage == WorkflowStage::Scan && !in_focused && !narrow {
                             ui.add_space(2.0);
                             let (col, txt) = if snap.device.connected {
                                 (
@@ -832,7 +836,11 @@ impl eframe::App for RaptorStudioApp {
                 };
 
                 let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
-                if self.stage == WorkflowStage::Scan {
+                if self.wizard.open {
+                    self.wizard.show_inline(ui, &snap, &mut commands, de);
+                } else if self.benchmark_panel.open {
+                    self.benchmark_panel.show_sidebar(ui, &snap, de);
+                } else if self.stage == WorkflowStage::Scan {
                     if !capture_active(&snap) {
                         ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui(ui, &mut pctx, de));
                     }
@@ -859,7 +867,7 @@ impl eframe::App for RaptorStudioApp {
         }
 
         // 5. Acquisition and inspection have separate panel widths and scroll positions.
-        if self.show_camera_hud {
+        if self.show_camera_hud && !self.wizard.open && !self.benchmark_panel.open {
             let scanning = self.stage == WorkflowStage::Scan;
             let right_frame = Frame::new()
                 .fill(PANEL_BG)
@@ -909,17 +917,25 @@ impl eframe::App for RaptorStudioApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ui, |ui| {
-                self.viewport.ui(
-                    ui,
-                    self.render_state.as_ref(),
-                    self.backend.as_ref(),
-                    &snap,
-                    &mut commands,
-                    time_secs,
-                    show_selection_tools,
-                    &mut self.interaction,
-                    &self.settings.saved,
-                )
+                if self.wizard.open {
+                    self.wizard
+                        .render_viewport(&mut self.viewport, ui, self.render_state.as_ref());
+                } else if self.benchmark_panel.open {
+                    self.benchmark_panel
+                        .render_viewport(&mut self.viewport, ui, self.render_state.as_ref());
+                } else {
+                    self.viewport.ui(
+                        ui,
+                        self.render_state.as_ref(),
+                        self.backend.as_ref(),
+                        &snap,
+                        &mut commands,
+                        time_secs,
+                        show_selection_tools,
+                        &mut self.interaction,
+                        &self.settings.saved,
+                    );
+                }
             });
 
         if matches!(self.inspected_tool(), Some(ribbon::catalog::Tool::Quality | ribbon::catalog::Tool::Outliers | ribbon::catalog::Tool::Islands))

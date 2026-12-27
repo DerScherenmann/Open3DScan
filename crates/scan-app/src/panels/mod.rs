@@ -1,6 +1,7 @@
 //! Modular workflow and dock panels for `raptor-app`.
 
 pub mod align;
+pub mod benchmark;
 pub mod calibration;
 pub mod camera_pip;
 pub mod edit;

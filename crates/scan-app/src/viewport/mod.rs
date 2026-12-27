@@ -9,6 +9,7 @@
 mod brush;
 #[cfg(test)]
 mod brush_tests;
+pub(crate) mod guidance;
 pub mod overlays;
 mod pane;
 pub(crate) mod picking;

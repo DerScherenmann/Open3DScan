@@ -51,6 +51,7 @@ impl RaptorStudioApp {
     ) {
         let mut action = None;
         let mut next = None;
+        let mut open_bench = false;
         let cloud = s
             .scene
             .iter()
@@ -94,13 +95,22 @@ impl RaptorStudioApp {
                     Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
                     egui::Color32::WHITE,
                 );
+                let in_cal = self.wizard.open;
+                let in_bench = self.benchmark_panel.open;
+                let in_focused = in_cal || in_bench;
                 ui.painter().text(
                     anchor.center() + vec2(0., 17.),
                     Align2::CENTER_CENTER,
-                    match self.stage {
-                        WorkflowStage::Scan => "Scan  ▾",
-                        WorkflowStage::Export => "Export  ▾",
-                        _ => "Studio  ▾",
+                    if in_cal {
+                        "Calib  ▾"
+                    } else if in_bench {
+                        "Bench  ▾"
+                    } else {
+                        match self.stage {
+                            WorkflowStage::Scan => "Scan  ▾",
+                            WorkflowStage::Export => "Export  ▾",
+                            _ => "Studio  ▾",
+                        }
                     },
                     FontId::proportional(14.),
                     TEXT_PRIMARY,
@@ -114,7 +124,7 @@ impl RaptorStudioApp {
                         if ui
                             .add_enabled(
                                 available(st),
-                                Button::new(label).selected(st == self.stage),
+                                Button::new(label).selected(!in_focused && st == self.stage),
                             )
                             .clicked()
                         {
@@ -127,7 +137,7 @@ impl RaptorStudioApp {
                     let reason = self.missing(wizard, s);
                     let button = ui.add_enabled(
                         reason.is_none(),
-                        Button::new(self.text(wizard.item().label)),
+                        Button::new(self.text(wizard.item().label)).selected(in_cal),
                     );
                     if button.clicked() {
                         action = Some(wizard);
@@ -135,6 +145,18 @@ impl RaptorStudioApp {
                     }
                     if let Some(reason) = reason {
                         button.on_disabled_hover_text(reason);
+                    }
+                    let bench_enabled = !super::capture_active(s);
+                    if ui
+                        .add_enabled(
+                            bench_enabled,
+                            Button::new(self.settings.tr("Hardware-Benchmark", "Hardware Benchmark"))
+                                .selected(in_bench),
+                        )
+                        .clicked()
+                    {
+                        open_bench = true;
+                        ui.close();
                     }
                 });
                 mode.on_hover_text(
@@ -152,6 +174,37 @@ impl RaptorStudioApp {
                     bounds.bottom() - 1.,
                     Stroke::new(1., BORDER_CRISP),
                 );
+                if in_focused {
+                    let info_rect = Rect::from_min_max(
+                        pos2(left + 16., bounds.top() + 8.),
+                        pos2(bounds.right() - 16., bounds.bottom() - 8.),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(info_rect), |ui| {
+                        ui.vertical(|ui| {
+                            let title = if in_cal {
+                                self.settings.tr("CBR1 · Geführte Kalibrierung", "CBR1 · Guided Calibration")
+                            } else {
+                                self.settings.tr("Hardware- & Compute-Benchmark", "Hardware & Compute Benchmark")
+                            };
+                            let subtitle = if in_cal {
+                                self.settings.tr(
+                                    "Scanner-Modell (Gelb) auf Zielpose (Cyan) ausrichten · Arbeitsbereich über das Menü links wechseln",
+                                    "Align live scanner model (yellow) onto target pose (cyan) · Switch workspace via the anchor menu on the left",
+                                )
+                            } else {
+                                self.settings.tr(
+                                    "Geführter 3D-Pfad (triangle-v1) & 30s CPU/Vulkan-Benchmark · Arbeitsbereich über das Menü links wechseln",
+                                    "Guided 3D path (triangle-v1) & 30s CPU/Vulkan benchmark · Switch workspace via the anchor menu on the left",
+                                )
+                            };
+                            ui.add_space(12.);
+                            ui.label(RichText::new(title).strong().size(15.).color(TEXT_PRIMARY));
+                            ui.add_space(4.);
+                            ui.label(RichText::new(subtitle).size(11.5).color(TEXT_SECONDARY));
+                        });
+                    });
+                    return;
+                }
                 let search = Rect::from_min_size(
                     pos2(bounds.right() - 174., bounds.top() + 4.),
                     vec2(162., 24.),
@@ -220,10 +273,16 @@ impl RaptorStudioApp {
             });
         self.edit_favorites(ui.ctx());
         if let Some(stage) = next {
+            if self.wizard.open || self.benchmark_panel.open {
+                self.close_focused_workspace();
+            }
             self.set_stage(stage, s, commands);
         }
         if let Some(t) = action {
             self.execute_tool(t, s, commands, fit);
+        }
+        if open_bench {
+            self.open_benchmark(s, commands);
         }
     }
     fn action_strip(
