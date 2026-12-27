@@ -1,3 +1,4 @@
+mod bench;
 mod recording;
 mod tui_scan;
 mod capture_check_args;
@@ -43,6 +44,7 @@ fn print_usage() {
          \x20 raptor-cli process <INPUT.raptor-raw> <OUTPUT.ply> # Deterministic stereo reconstruction\n\
          \x20 raptor-cli verify-capture <INPUT.raptor-raw> [--derived FILE] # Read-only integrity/replay report\n\
          \x20 raptor-cli demo-pipeline [DIR]   # Offline end-to-end TSDF -> C++20 mesh/smooth -> PLY/STL/OBJ/DXF\n\
+         \x20 raptor-cli bench compute|compare # Cross-device hardware & compute benchmark (bench-v1 JSON)\n\
          \x20 raptor-cli laser on|off          # Toggle blue laser emitter safely\n\
          \x20 raptor-cli prop get|set <ID> [V] # Read or write a single Orbbec XU int property\n\
          \x20 raptor-cli xu-probe [--cam ir1|ir2|rgb] [--read-cur]\n\
@@ -839,6 +841,7 @@ fn main() -> ExitCode {
             })
         }
         "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
+        "bench" => bench::cmd_bench(&args[1..]),
         "laser" => cmd_laser(&args[1..]),
         "prop" => cmd_prop(&args[1..]),
         "xu-probe" => cmd_xu_probe(&args[1..]),
