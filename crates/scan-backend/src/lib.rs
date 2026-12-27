@@ -4,6 +4,7 @@
 //! [`scan_slam`], [`scan_geom`], and [`scan_io`] behind the [`scan_api::ScannerBackend`] trait.
 
 pub mod auto_exposure;
+pub mod benchmark_worker;
 mod capture_session;
 pub mod calibration_worker;
 mod fusion_worker;
