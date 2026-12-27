@@ -10,11 +10,130 @@ use crate::math::{Pose3, add, cross, dot, norm, normalize, scale, solve_linear, 
 use crate::tracker::{IcpConfig, align_correspondences, icp_point_to_plane};
 use crate::tsdf::{TsdfMesh, TsdfVolume};
 
+/// Branch selected by [`estimate_normals_diagnostic`].  This is diagnostic metadata;
+/// it does not alter the production estimator's normal values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NormalEstimateKind {
+    /// Fewer than three points were in the radius, so the historical `[0, 0, 1]` default remains.
+    TooFewNeighbors,
+    /// PCA rejected a rank-deficient neighborhood and substituted the optical viewing ray `-p`.
+    DegeneratePca,
+    /// A locally two-dimensional PCA neighborhood supplied the smallest-eigenvalue vector.
+    Pca,
+}
+
+/// Per-point branch and covariance evidence from the production normal estimator.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormalEstimateDiagnostic {
+    pub normal: [f64; 3],
+    pub kind: NormalEstimateKind,
+    pub neighbors: usize,
+    /// `lambda_mid / lambda_max` before the production 0.05 rank gate, if PCA ran.
+    pub mid_to_max: Option<f64>,
+}
+
 /// Estimate unit surface normals on a raw point cloud via local 3×3 covariance PCA
 /// (smallest eigenvector via 3×3 Jacobi diagonalization).
 pub fn estimate_normals(points: &[[f64; 3]], radius_mm: f64) -> Vec<[f64; 3]> {
     if points.is_empty() || radius_mm <= 1e-6 {
         return vec![[0.0, 0.0, 1.0]; points.len()];
+    }
+    let inv_r = 1.0 / radius_mm;
+    let mut grid: HashMap<[i32; 3], Vec<usize>> =
+        HashMap::with_capacity_and_hasher(points.len(), Default::default());
+    for (i, p) in points.iter().enumerate() {
+        grid.entry([
+            (p[0] * inv_r).floor() as i32,
+            (p[1] * inv_r).floor() as i32,
+            (p[2] * inv_r).floor() as i32,
+        ])
+        .or_default()
+        .push(i);
+    }
+    let r2 = radius_mm * radius_mm;
+    let mut normals = vec![[0.0, 0.0, 1.0]; points.len()];
+    let compute_chunk = |start: usize, out: &mut [[f64; 3]]| {
+        let mut nbs = Vec::with_capacity(64);
+        for (offset, dst) in out.iter_mut().enumerate() {
+            let p = points[start + offset];
+            nbs.clear();
+            let (cx, cy, cz) = (
+                (p[0] * inv_r).floor() as i32,
+                (p[1] * inv_r).floor() as i32,
+                (p[2] * inv_r).floor() as i32,
+            );
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid.get(&[cx + dx, cy + dy, cz + dz]) {
+                            for &j in bucket {
+                                let d = sub(points[j], p);
+                                if dot(d, d) <= r2 {
+                                    nbs.push(points[j]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if nbs.len() < 3 {
+                continue;
+            }
+            let mut mean = [0.0; 3];
+            for q in &nbs {
+                mean = add(mean, *q);
+            }
+            mean = scale(mean, 1.0 / nbs.len() as f64);
+            let mut cov = [[0.0f64; 3]; 3];
+            for q in &nbs {
+                let d = sub(*q, mean);
+                for a in 0..3 {
+                    for b in 0..3 {
+                        cov[a][b] += d[a] * d[b];
+                    }
+                }
+            }
+            let fallback = if norm(p) > 1e-6 {
+                normalize([-p[0], -p[1], -p[2]])
+            } else {
+                [0.0, 0.0, -1.0]
+            };
+            *dst = smallest_eigenvector_sym3(cov).unwrap_or(fallback);
+        }
+    };
+    let workers = crate::tsdf::parallel_worker_count();
+    if workers <= 1 || points.len() < 1024 {
+        compute_chunk(0, &mut normals);
+    } else {
+        let chunk_len = points.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            for (wi, slice) in normals.chunks_mut(chunk_len).enumerate() {
+                let start = wi * chunk_len;
+                let work = &compute_chunk;
+                s.spawn(move || work(start, slice));
+            }
+        });
+    }
+    normals
+}
+
+/// Run the production estimator while retaining the exact branch responsible for each
+/// result.  Intended for offline diagnosis; callers must not treat a viewing ray as a
+/// measured surface normal.
+pub fn estimate_normals_diagnostic(
+    points: &[[f64; 3]],
+    radius_mm: f64,
+) -> Vec<NormalEstimateDiagnostic> {
+    if points.is_empty() || radius_mm <= 1e-6 {
+        return vec![
+            NormalEstimateDiagnostic {
+                normal: [0.0, 0.0, 1.0],
+                kind: NormalEstimateKind::TooFewNeighbors,
+                neighbors: 0,
+                mid_to_max: None,
+            };
+            points.len()
+        ];
     }
 
     let inv_r = 1.0 / radius_mm;
@@ -30,9 +149,17 @@ pub fn estimate_normals(points: &[[f64; 3]], radius_mm: f64) -> Vec<[f64; 3]> {
     }
 
     let r2 = radius_mm * radius_mm;
-    let mut normals = vec![[0.0, 0.0, 1.0]; points.len()];
+    let mut normals = vec![
+        NormalEstimateDiagnostic {
+            normal: [0.0, 0.0, 1.0],
+            kind: NormalEstimateKind::TooFewNeighbors,
+            neighbors: 0,
+            mid_to_max: None,
+        };
+        points.len()
+    ];
 
-    let compute_chunk = |start: usize, out: &mut [[f64; 3]]| {
+    let compute_chunk = |start: usize, out: &mut [NormalEstimateDiagnostic]| {
         let mut nbs = Vec::with_capacity(64);
         for (offset, dst) in out.iter_mut().enumerate() {
             let p = points[start + offset];
@@ -54,6 +181,7 @@ pub fn estimate_normals(points: &[[f64; 3]], radius_mm: f64) -> Vec<[f64; 3]> {
                     }
                 }
             }
+            dst.neighbors = nbs.len();
             if nbs.len() < 3 {
                 continue;
             }
@@ -77,7 +205,22 @@ pub fn estimate_normals(points: &[[f64; 3]], radius_mm: f64) -> Vec<[f64; 3]> {
             } else {
                 [0.0, 0.0, -1.0]
             };
-            *dst = smallest_eigenvector_sym3(cov).unwrap_or(fallback);
+            let (normal, mid_to_max) = smallest_eigenvector_sym3_diagnostic(cov);
+            if let Some(normal) = normal {
+                *dst = NormalEstimateDiagnostic {
+                    normal,
+                    kind: NormalEstimateKind::Pca,
+                    neighbors: nbs.len(),
+                    mid_to_max: Some(mid_to_max),
+                };
+            } else {
+                *dst = NormalEstimateDiagnostic {
+                    normal: fallback,
+                    kind: NormalEstimateKind::DegeneratePca,
+                    neighbors: nbs.len(),
+                    mid_to_max: Some(mid_to_max),
+                };
+            }
         }
     };
 
@@ -100,7 +243,13 @@ pub fn estimate_normals(points: &[[f64; 3]], radius_mm: f64) -> Vec<[f64; 3]> {
 /// Smallest eigenvector of a 3×3 symmetric matrix via cyclic Jacobi rotations.
 /// Returns `None` for collinear/1D neighborhoods (`lambda_mid / lambda_max < 0.05`)
 /// so callers fall back to the viewing ray instead of a random roll normal.
-fn smallest_eigenvector_sym3(mut a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+fn smallest_eigenvector_sym3(a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    smallest_eigenvector_sym3_diagnostic(a).0
+}
+
+/// Same Jacobi solver and rank gate as [`smallest_eigenvector_sym3`], retaining the
+/// pre-gate ratio for offline branch accounting.
+fn smallest_eigenvector_sym3_diagnostic(mut a: [[f64; 3]; 3]) -> (Option<[f64; 3]>, f64) {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..15 {
         for (p, q) in [(0, 1), (0, 2), (1, 2)] {
@@ -147,10 +296,20 @@ fn smallest_eigenvector_sym3(mut a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
     let lambda_mid = eigs[1].0.max(0.0);
     let lambda_max = eigs[2].0.max(0.0);
     if lambda_max <= 1e-9 || lambda_mid < 0.05 * lambda_max {
-        return None;
+        return (
+            None,
+            if lambda_max <= 1e-9 {
+                0.0
+            } else {
+                lambda_mid / lambda_max
+            },
+        );
     }
     let min_col = eigs[0].1;
-    Some(normalize([v[0][min_col], v[1][min_col], v[2][min_col]]))
+    (
+        Some(normalize([v[0][min_col], v[1][min_col], v[2][min_col]])),
+        lambda_mid / lambda_max,
+    )
 }
 
 /// Fit a local plane `(centroid, unit_normal)` via 3×3 covariance PCA, rejecting
@@ -729,6 +888,29 @@ pub fn auto_align_by_markers_constrained(
         }
     }
     src_tris.sort_unstable_by(|a, b| b.quality.total_cmp(&a.quality));
+    // Interleave vertex-diverse triangles to the front of `src_tris` so 1–2 unmapped or noisy
+    // outer-rim markers cannot monopolize the first 50 largest triangles and starve the 6 ms
+    // relocalization budget before interior triangles are tested.
+    if src_tris.len() > 24 {
+        let mut vertex_hits = vec![0u32; src_markers.len()];
+        let mut diverse: Vec<SrcTri> = Vec::with_capacity(src_tris.len());
+        let mut remainder: Vec<SrcTri> = Vec::with_capacity(src_tris.len());
+        for tri in src_tris.drain(..) {
+            let max_h = vertex_hits[tri.idx[0]]
+                .max(vertex_hits[tri.idx[1]])
+                .max(vertex_hits[tri.idx[2]]);
+            if diverse.len() < 48 && max_h < 3 {
+                vertex_hits[tri.idx[0]] += 1;
+                vertex_hits[tri.idx[1]] += 1;
+                vertex_hits[tri.idx[2]] += 1;
+                diverse.push(tri);
+            } else {
+                remainder.push(tri);
+            }
+        }
+        diverse.extend(remainder);
+        src_tris = diverse;
+    }
 
     let inlier_r2 = inlier_tol_mm * inlier_tol_mm;
     let coarse_r = (inlier_tol_mm * 2.5).max(3.0);
@@ -767,13 +949,22 @@ pub fn auto_align_by_markers_constrained(
 
     // Bound per-triangle and total hypothesis scoring on highly symmetric grids while
     // ensuring every well-conditioned source triangle gets tested without stalling 50 fps.
-    const MAX_HYPOTHESES: usize = 1500;
-    const MAX_HYPOTHESES_PER_TRI: usize = 48;
+    // Lower per-triangle cap spreads the budget across many source triangles so 1–2 noisy or
+    // partially-occluded outer-rim markers cannot starve clean interior triangles.
+    const MAX_HYPOTHESES: usize = 4000;
+    const MAX_HYPOTHESES_PER_TRI: usize = 16;
     let mut scored_hypotheses = 0usize;
+    let mut tested_candidates = 0usize;
     let mut truncated = false;
     let search_start = std::time::Instant::now();
 
     'outer: for st in &src_tris {
+        if cfg!(not(debug_assertions))
+            && search_start.elapsed() >= std::time::Duration::from_millis(15)
+        {
+            truncated = true;
+            break 'outer;
+        }
         let [a, b, c] = st.idx;
         let [dab, dbc, dca] = st.edges;
         let src_tri = [src_markers[a], src_markers[b], src_markers[c]];
@@ -811,6 +1002,14 @@ pub fn auto_align_by_markers_constrained(
                 {
                     continue;
                 }
+                tested_candidates += 1;
+                if cfg!(not(debug_assertions))
+                    && tested_candidates.is_multiple_of(32)
+                    && search_start.elapsed() >= std::time::Duration::from_millis(15)
+                {
+                    truncated = true;
+                    break 'outer;
+                }
                 let d0 = dst_markers[di0];
                 let d1 = dst_markers[di1];
                 let d2 = dst_markers[di2];
@@ -834,7 +1033,7 @@ pub fn auto_align_by_markers_constrained(
                 if scored_hypotheses > MAX_HYPOTHESES
                     || (cfg!(not(debug_assertions))
                         && scored_hypotheses.is_multiple_of(64)
-                        && search_start.elapsed() >= std::time::Duration::from_millis(8))
+                        && search_start.elapsed() >= std::time::Duration::from_millis(15))
                 {
                     truncated = true;
                     break 'outer;
@@ -942,6 +1141,15 @@ pub fn auto_align_by_markers_constrained(
                         best_pairs = pairs;
                         best_pose = Some(cand);
                         best_rms = rms;
+                        // Early exit once we have an unambiguous 6+ marker lock with tight RMS
+                        // and clear margin over any runner-up hypothesis.
+                        if best_pairs.len() >= 6
+                            && best_rms <= 0.60
+                            && best_pairs.len() >= second_inliers + 2
+                            && (!reject_ambiguous || best_pairs.len() >= src_markers.len().min(8))
+                        {
+                            break 'outer;
+                        }
                     } else if let Some(cur_best) = best_pose
                         && poses_distinct(&cand, &cur_best)
                         && (pairs.len() > second_inliers
@@ -1077,10 +1285,39 @@ pub fn merge_point_clouds_with_colors(
     scans: &[AlignedScanRef<'_>],
     voxel_mm: f64,
 ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>) {
-    let vs = voxel_mm.max(0.02);
-    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], [f64; 3], usize)> = HashMap::default();
+    let m = merge_supported(scans, voxel_mm, None).expect("uniform merge");
+    (m.points, m.normals, m.colors)
+}
 
-    for scan in scans {
+pub struct MergedDisplay {
+    pub points: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub colors: Vec<[u8; 3]>,
+    pub quality: Option<Vec<f32>>,
+    /// Ownership is determined before averaging: floating point means can round across boundaries.
+    pub cells: Vec<[i32; 3]>,
+}
+
+/// A merged display cell has at most its best source's relative confidence.
+/// No claim of independent acquisition across nested aliases. RGB uses a separate mean.
+pub fn merge_supported(
+    scans: &[AlignedScanRef<'_>],
+    voxel_mm: f64,
+    quality: Option<&[&[f32]]>,
+) -> Result<MergedDisplay, &'static str> {
+    if quality.is_some_and(|qs| {
+        qs.len() != scans.len()
+            || qs.iter().zip(scans).any(|(q, s)| {
+                q.len() != s.points.len() || q.iter().any(|v| !(0.0..=1.0).contains(v))
+            })
+    }) {
+        return Err("invalid merge evidence");
+    }
+    let vs = voxel_mm.max(0.02);
+    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], [f64; 3], usize, f64, f32)> =
+        HashMap::default();
+
+    for (s, scan) in scans.iter().enumerate() {
         let default_col = [200u8, 214, 232];
         for (i, (p, n)) in scan.points.iter().zip(scan.normals.iter()).enumerate() {
             let pw = scan.pose.transform_point(*p);
@@ -1094,9 +1331,23 @@ pub fn merge_point_clouds_with_colors(
                 (pw[1] / vs).floor() as i32,
                 (pw[2] / vs).floor() as i32,
             ];
-            let e = grid.entry(key).or_insert(([0.0; 3], [0.0; 3], [0.0; 3], 0));
-            e.0 = add(e.0, pw);
-            e.1 = add(e.1, nw);
+            let e = grid.entry(key).or_default();
+            let q = quality.map_or(1., |qs| qs[s][i]);
+            // Zero-support patches may display alone, never bias measured neighbors.
+            if q > 0. && e.5 == 0. {
+                e.0 = [0.; 3];
+                e.1 = [0.; 3];
+                e.4 = 0.;
+            }
+            let w = if q == 0. && e.5 == 0. {
+                1.
+            } else {
+                f64::from(q)
+            };
+            e.0 = add(e.0, scale(pw, w));
+            e.1 = add(e.1, scale(nw, w));
+            e.4 += w;
+            e.5 = e.5.max(q);
             e.2[0] += c[0] as f64;
             e.2[1] += c[1] as f64;
             e.2[2] += c[2] as f64;
@@ -1107,9 +1358,15 @@ pub fn merge_point_clouds_with_colors(
     let mut out_pts = Vec::with_capacity(grid.len());
     let mut out_nrms = Vec::with_capacity(grid.len());
     let mut out_cols = Vec::with_capacity(grid.len());
-    for (sp, sn, sc, count) in grid.into_values() {
+    let mut out_quality = quality.map(|_| Vec::with_capacity(grid.len()));
+    let mut cells = Vec::with_capacity(grid.len());
+    for (key, (sp, sn, sc, count, weight, best)) in grid {
+        cells.push(key);
         let inv = 1.0 / count as f64;
-        out_pts.push(scale(sp, inv));
+        out_pts.push(scale(sp, 1. / weight));
+        if let Some(q) = &mut out_quality {
+            q.push(best);
+        }
         out_nrms.push(normalize(sn));
         out_cols.push([
             (sc[0] * inv).round().clamp(0.0, 255.0) as u8,
@@ -1117,7 +1374,13 @@ pub fn merge_point_clouds_with_colors(
             (sc[2] * inv).round().clamp(0.0, 255.0) as u8,
         ]);
     }
-    (out_pts, out_nrms, out_cols)
+    Ok(MergedDisplay {
+        points: out_pts,
+        normals: out_nrms,
+        colors: out_cols,
+        quality: out_quality,
+        cells,
+    })
 }
 
 /// Fuse N aligned scans directly into a single unified TSDF volume and extract a seamless mesh.
@@ -1169,6 +1432,48 @@ mod tests {
         for n in nrms {
             assert!(n[2].abs() > 0.99, "expected ±Z normal, got {n:?}");
         }
+    }
+
+    #[test]
+    fn normal_diagnostic_distinguishes_sparse_and_view_ray_fallbacks() {
+        // A singleton takes the historical <3-neighbour default, while a collinear
+        // cluster reaches PCA and is deliberately rejected as 1D.
+        let sparse = estimate_normals_diagnostic(&[[4.0, 0.0, 0.0]], 9.0);
+        assert_eq!(sparse[0].kind, NormalEstimateKind::TooFewNeighbors);
+        assert_eq!(sparse[0].neighbors, 1);
+
+        let line = [[1.0, 0.0, 10.0], [2.0, 0.0, 10.0], [3.0, 0.0, 10.0]];
+        let diagnostics = estimate_normals_diagnostic(&line, 9.0);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.kind == NormalEstimateKind::DegeneratePca)
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .zip(line)
+                .all(|(d, p)| dot(d.normal, normalize([-p[0], -p[1], -p[2]])) > 0.999_999)
+        );
+    }
+
+    #[test]
+    fn normal_diagnostic_preserves_estimator_values() {
+        let points = vec![
+            [0.0, 0.0, 10.0],
+            [1.0, 0.0, 10.0],
+            [2.0, 0.0, 10.0],
+            [0.0, 2.0, 10.0],
+            [2.0, 2.0, 10.0],
+            [80.0, 80.0, 80.0],
+        ];
+        let normal = estimate_normals(&points, 5.0);
+        let diagnostic = estimate_normals_diagnostic(&points, 5.0);
+        assert_eq!(
+            normal,
+            diagnostic.iter().map(|x| x.normal).collect::<Vec<_>>(),
+            "diagnostic surface must not change the production normal values"
+        );
     }
 
     #[test]

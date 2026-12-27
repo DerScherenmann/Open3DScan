@@ -2,6 +2,29 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+pub mod adaptive_topology;
+mod cloud_support;
+mod composite;
+pub mod live_adaptive;
+#[cfg(test)]
+#[path = "tsdf/live_adaptive_tests.rs"]
+mod live_adaptive_tests;
+mod metric_noise;
+pub mod smoothing;
+mod subset;
+#[cfg(test)]
+#[path = "tsdf/subset_tests.rs"]
+mod subset_tests;
+mod persistence;
+
+/// Counts voxel contributions, not rejected points or frames.
+#[derive(Debug, Default, Clone)]
+pub struct SplatReport {
+    pub accepted: u64,
+    pub correlated: u64,
+    pub rejected: u64,
+    pub rejected_by_voxel: HashMap<[i32; 3], u64>,
+}
 
 /// Recommended CPU worker count for background TSDF extraction.
 /// Caps at half of available logical threads (approx. physical cores on SMT CPUs
@@ -24,7 +47,77 @@ const CHUNK_SHIFT: i32 = 3;
 const CHUNK_MASK: i32 = CHUNK_SIZE - 1;
 const CHUNK_VOXELS: usize = (CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize;
 
-type DualCell = ([i32; 3], [f32; 3], [f32; 3], [u8; 3], f32);
+type DualCell = ([i32; 3], [f32; 3], [f32; 3], [u8; 3], f32, VertexStats);
+
+/// Output face type of a dual-surface extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshTopology {
+    /// Standard triangle output (two triangles per sign-changing grid edge).
+    #[default]
+    Triangles,
+    /// Direct quad output: one quad per sign-changing grid edge, no intermediate
+    /// triangulation. Quad meshes preserve the natural dual-cell grid structure.
+    Quads,
+}
+
+/// Dual-cell vertex placement strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceMethod {
+    /// Surface Nets: mass point (centroid) of the edge crossings. Fast, very smooth.
+    #[default]
+    SurfaceNets,
+    /// Dual Contouring: Hermite edge data (intersection points + gradient normals) fed into
+    /// a per-cell QEF (quadric error minimization) with Tikhonov regularization and in-cell
+    /// clamping. Reconstructs sharp edges and corners without burrs, at higher compute cost.
+    DualContouring,
+}
+
+/// Immutable voxel-key set marking regions excluded from extraction (e.g. voxels whose
+/// scan support was deleted by point cloud edits). The volume itself is never modified.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractionMask {
+    removed: HashSet<[i32; 3]>,
+}
+
+impl ExtractionMask {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty()
+    }
+
+    pub fn removed_count(&self) -> usize {
+        self.removed.len()
+    }
+
+    #[inline]
+    fn is_removed(&self, key: [i32; 3]) -> bool {
+        !self.removed.is_empty() && self.removed.contains(&key)
+    }
+}
+
+/// Full parameter set for offline mesh extraction from a [`TsdfVolume`].
+#[derive(Debug, Clone)]
+pub struct ExtractOptions<'a> {
+    pub min_weight: f32,
+    pub min_obs_frames: u16,
+    pub min_component_faces: usize,
+    pub topology: MeshTopology,
+    pub method: SurfaceMethod,
+    /// Optional edit mask: voxels dropped by point cloud editing are treated as absent.
+    pub edit_mask: Option<&'a ExtractionMask>,
+}
+
+impl Default for ExtractOptions<'_> {
+    fn default() -> Self {
+        Self {
+            min_weight: 1.0,
+            min_obs_frames: 1,
+            min_component_faces: 0,
+            topology: MeshTopology::Triangles,
+            method: SurfaceMethod::SurfaceNets,
+            edit_mask: None,
+        }
+    }
+}
 
 #[inline]
 fn chunk_and_index(key: [i32; 3]) -> ([i32; 3], usize) {
@@ -53,7 +146,141 @@ pub struct MarkerHole {
     pub inner_diameter_mm: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Robust residual-weighting function applied to the metric SDF residual
+/// `r_i = s_obs − s_current` (mm), normalized by its tuning constant
+/// (research branch `research/precision-adaptive-tsdf`, Stage 1 estimator).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WeightingMode {
+    /// Legacy behaviour: every accepted contribution gets the inverse-variance base
+    /// weight `σ_ref² / (σ_i² + floor)` (1.0 when no sigmas are supplied) without any
+    /// robust residual down-weighting. Only
+    /// `FusionWeighting::UNIFORM` combined with `sigmas_mm = None` reproduces the
+    /// historical unit-weight accumulation exactly.
+    Uniform,
+    /// Huber `w(u) = 1` for `|u| ≤ 1`, else `1/|u|` with `u = r / delta_mm` —
+    /// bounds the influence of conflicting observations without discarding them.
+    Huber { delta_mm: f32 },
+    /// Tukey bisquare `w(u) = (1 − u²)²` for `|u| ≤ 1`, else 0 with `u = r / c_mm` —
+    /// fully rejects observations beyond the tuning constant.
+    Tukey { c_mm: f32 },
+}
+
+/// Weighting policy for [`TsdfVolume::integrate_points_world_weighted`].
+///
+/// The effective per-voxel contribution is
+/// `w_i = robust(r_i / sqrt(σ_i² + floor)) · σ_ref² / (σ_i² + floor)`:
+/// inverse-variance weighting (σ_ref-normalized so that `σ_i = σ_ref` contributes
+/// weight 1.0) bounded by the robust residual factor. With
+/// [`FusionWeighting::UNIFORM`] and no per-point sigmas this reduces to the legacy
+/// unit-weight accumulation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionWeighting {
+    /// Robust residual weighting function.
+    pub mode: WeightingMode,
+    /// Reference standard uncertainty in mm; contributions with `σ_i = σ_ref_mm`
+    /// receive base weight 1.0. Also used when no per-point sigma is supplied.
+    pub sigma_ref_mm: f32,
+    /// Robust scale floor in mm² added to every σ_i² (stand-in for the local-estimate
+    /// variance, which is not yet tracked per voxel; documented as an open item in the
+    /// research proposal). Also prevents division by zero for σ_i → 0.
+    pub sigma_floor_mm2: f32,
+}
+
+/// A pre-mutation rejection of a world-space TSDF fusion request.
+///
+/// Normalized voxel SDF values are decoded with one metric truncation distance per
+/// volume. A request may establish that distance only while the volume is empty;
+/// changing it after observations exist would silently reinterpret persisted data.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TsdfIntegrationError {
+    InvalidTruncationVoxels(f32),
+    TruncationPolicyMismatch {
+        configured_mm: f32,
+        requested_mm: f32,
+    },
+    LengthMismatch {
+        field: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    InvalidPoint {
+        index: usize,
+    },
+    InvalidNormal {
+        index: usize,
+    },
+    InvalidSigma {
+        index: usize,
+    },
+    InvalidWeighting(&'static str),
+}
+
+impl std::fmt::Display for TsdfIntegrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTruncationVoxels(value) => {
+                write!(f, "invalid TSDF truncation in voxels: {value}")
+            }
+            Self::TruncationPolicyMismatch {
+                configured_mm,
+                requested_mm,
+            } => write!(
+                f,
+                "TSDF truncation policy mismatch: volume is configured for {configured_mm} mm, request uses {requested_mm} mm"
+            ),
+            Self::LengthMismatch {
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "TSDF {field} length mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidPoint { index } => {
+                write!(f, "invalid non-finite TSDF point at index {index}")
+            }
+            Self::InvalidNormal { index } => write!(f, "invalid TSDF normal at index {index}"),
+            Self::InvalidSigma { index } => write!(f, "invalid TSDF uncertainty at index {index}"),
+            Self::InvalidWeighting(reason) => write!(f, "invalid TSDF weighting policy: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for TsdfIntegrationError {}
+
+impl FusionWeighting {
+    /// Validated inputs only. A missing prior is a bootstrap, not a zero SDF.
+    pub fn bounded_weight(&self, sigma_mm: f64, residual_mm: Option<f64>) -> f64 {
+        let r = f64::from(self.sigma_ref_mm);
+        let base =
+            (r * r / (sigma_mm.max(r * 0.001).powi(2) + f64::from(self.sigma_floor_mm2))).min(128.);
+        let d = residual_mm.unwrap_or_default().abs();
+        base * match self.mode {
+            WeightingMode::Uniform => 1.,
+            WeightingMode::Huber { delta_mm } => {
+                let gate = f64::from(delta_mm.max(1e-6));
+                gate / d.max(gate)
+            }
+            WeightingMode::Tukey { c_mm } => (1. - (d / f64::from(c_mm.max(1e-6))).powi(2))
+                .max(0.)
+                .powi(2),
+        }
+    }
+    /// Exact legacy unit-weight behaviour (default integration path).
+    pub const UNIFORM: Self = Self {
+        mode: WeightingMode::Uniform,
+        sigma_ref_mm: 1.0,
+        sigma_floor_mm2: 0.0,
+    };
+}
+
+impl Default for FusionWeighting {
+    fn default() -> Self {
+        Self::UNIFORM
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Voxel {
     sdf: f32,
     weight: f32,
@@ -64,12 +291,72 @@ struct Voxel {
     last_seen: u32,
     /// Number of distinct integration frames that have observed this voxel.
     obs_frames: u16,
+    /// Bitmask over 26 quantized view directions (3^3 sign buckets minus the zero vector).
+    /// Bit i is set when a point observed from bucket i contributed to this voxel, so
+    /// `view_mask.count_ones()` measures multi-view coverage (grazing single-view voxels
+    /// stay near 1, well-covered voxels approach 8+).
+    view_mask: u32,
     /// True when populated by synthetic marker-hole bridging rather than a real scan observation.
-    /// Fits cleanly in existing alignment padding (struct stays 32 bytes).
     synthetic: bool,
 }
 
-/// Extracted triangle mesh from a [`TsdfVolume`].
+/// Quantize a unit view direction into one of 26 buckets (`-`/`0`/`+` per axis, excluding
+/// the near-zero vector). Bucket 13 (all components < 0.382 in magnitude) maps to `None`.
+/// `0.382 ≈ tan(21°)` so each bucket spans a ~42° view cone.
+#[inline]
+fn view_bucket(v: [f64; 3]) -> Option<u32> {
+    let q = |c: f64| {
+        if c > 0.382 {
+            1i32
+        } else if c < -0.382 {
+            -1i32
+        } else {
+            0i32
+        }
+    };
+    let idx = (q(v[0]) + 1) * 9 + (q(v[1]) + 1) * 3 + (q(v[2]) + 1);
+    if idx == 13 {
+        return None;
+    }
+    let idx = if idx > 13 { idx - 1 } else { idx };
+    Some(idx as u32)
+}
+
+/// Per-vertex aggregation of the TSDF quality fields backing quality-adaptive repair.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VertexStats {
+    /// Mean accumulated observation weight of the 8 cell corners.
+    pub weight: f32,
+    /// Mean number of distinct observation frames.
+    pub obs_frames: f32,
+    /// Mean TSDF consistency residual (0 = perfectly consistent, 1 = conflicting).
+    pub residual_ema: f32,
+    /// Mean number of distinct view-direction buckets that observed the cell (0..=26).
+    pub view_diversity: f32,
+}
+
+impl VertexStats {
+    /// Corner-mean aggregation over the 8 voxels of a dual cell.
+    fn from_corners(corners: &[Voxel; 8]) -> Self {
+        let mut acc = Self::default();
+        for c in corners {
+            if c.synthetic {
+                continue;
+            }
+            acc.weight += c.weight;
+            acc.obs_frames += f32::from(c.obs_frames);
+            acc.residual_ema += c.residual_ema;
+            acc.view_diversity += c.view_mask.count_ones() as f32;
+        }
+        acc.weight /= 8.0;
+        acc.obs_frames /= 8.0;
+        acc.residual_ema /= 8.0;
+        acc.view_diversity /= 8.0;
+        acc
+    }
+}
+
+/// Extracted triangle/quad mesh from a [`TsdfVolume`].
 #[derive(Debug, Clone, Default)]
 pub struct TsdfMesh {
     pub vertices: Vec<[f32; 3]>,
@@ -78,16 +365,38 @@ pub struct TsdfMesh {
     /// Per-vertex scan quality/confidence in `0.0..=1.0` derived from voxel observation count
     /// and SDF consistency residual (0.0 = sparse/noisy light blue, 1.0 = dense & accurate orange).
     pub quality: Vec<f32>,
+    /// Per-vertex raw TSDF quality aggregation (weights, observation counts, residuals, view
+    /// diversity). Populated by the full-volume extraction paths; chunk preview extraction
+    /// leaves it empty.
+    pub stats: Vec<VertexStats>,
     pub indices: Vec<[u32; 3]>,
+    /// Quad faces emitted by `MeshTopology::Quads` extraction. A mesh carries either
+    /// `indices` (Triangles), `quads` (Quads), or both (e.g. triangle-based hole fills
+    /// appended to a quad mesh).
+    pub quads: Vec<[u32; 4]>,
 }
 
 impl TsdfMesh {
-    /// Remove disconnected triangle islands with fewer than `min_tris` triangles whenever
-    /// at least one component meets the threshold (preserving early small preview frames).
-    /// Also compacts vertex attributes to drop orphaned vertices.
-    pub fn remove_small_components(&mut self, min_tris: usize) {
+    /// Total face count (triangles + quads).
+    pub fn face_count(&self) -> usize {
+        self.indices.len() + self.quads.len()
+    }
+
+    /// Remove disconnected face islands with fewer than `min_faces` faces (triangles +
+    /// quads) whenever at least one component meets the threshold (preserving early small
+    /// preview frames). Also compacts vertex attributes to drop orphaned vertices.
+    pub fn remove_small_components(&mut self, min_faces: usize) {
+        self.filter_components(min_faces, false);
+    }
+
+    /// Experimental minimum connected area 0.02 mm²; never modify positions.
+    pub fn filter_metric_islands(&mut self) {
+        self.filter_components(1, true);
+    }
+
+    fn filter_components(&mut self, min_faces: usize, metric: bool) {
         let n_verts = self.vertices.len();
-        if min_tris == 0 || n_verts == 0 || self.indices.is_empty() {
+        if min_faces == 0 || n_verts == 0 || (self.indices.is_empty() && self.quads.is_empty()) {
             return;
         }
         let mut parent: Vec<u32> = (0..n_verts as u32).collect();
@@ -112,60 +421,86 @@ impl TsdfMesh {
                 union(b, c);
             }
         }
-        let mut comp_tris = vec![0usize; n_verts];
-        let mut has_large = false;
-        for &[a, _, _] in &self.indices {
-            if (a as usize) < n_verts {
-                let r = find(&mut parent, a) as usize;
-                comp_tris[r] += 1;
-                if comp_tris[r] >= min_tris {
-                    has_large = true;
-                }
+        for &[a, b, c, d] in &self.quads {
+            if (a as usize) < n_verts && (b as usize) < n_verts && (c as usize) < n_verts {
+                union(a, b);
+                union(b, c);
+                union(c, d);
             }
         }
-        if !has_large {
+        let mut support = vec![0f64; n_verts];
+        let threshold = if metric { 0.02 } else { min_faces as f64 };
+        let area = |a: u32, b: u32, c: u32| {
+            use crate::math::{cross, dot, sub};
+            let p = |i: u32| self.vertices[i as usize].map(f64::from);
+            let n = cross(sub(p(b), p(a)), sub(p(c), p(a)));
+            dot(n, n).sqrt() * 0.5
+        };
+        for &[a, b, c] in &self.indices {
+            if [a, b, c].iter().all(|&i| (i as usize) < n_verts) {
+                support[find(&mut parent, a) as usize] += if metric { area(a, b, c) } else { 1. };
+            }
+        }
+        for &[a, b, c, d] in &self.quads {
+            if [a, b, c, d].iter().all(|&i| (i as usize) < n_verts) {
+                support[find(&mut parent, a) as usize] += if metric {
+                    area(a, b, c) + area(a, c, d)
+                } else {
+                    1.
+                };
+            }
+        }
+        if !metric && !support.iter().any(|&v| v >= threshold) {
             return;
         }
+        // Build the keep-remap first, then compact each attribute array independently.
         let mut remap = vec![u32::MAX; n_verts];
-        let mut new_verts = Vec::with_capacity(n_verts);
-        let mut new_norms = Vec::with_capacity(self.normals.len());
-        let mut new_cols = Vec::with_capacity(self.colors.len());
-        let mut new_qual = Vec::with_capacity(self.quality.len());
-        let mut new_indices = Vec::with_capacity(self.indices.len());
-        for &[a, b, c] in &self.indices {
-            if (a as usize) >= n_verts || (b as usize) >= n_verts || (c as usize) >= n_verts {
-                continue;
+        let mut next: u32 = 0;
+        for (oi, slot) in remap.iter_mut().enumerate() {
+            let root = find(&mut parent, oi as u32) as usize;
+            if support[root] >= threshold {
+                *slot = next;
+                next += 1;
             }
-            let r = find(&mut parent, a) as usize;
-            if comp_tris[r] < min_tris {
-                continue;
-            }
-            let mut tri = [0u32; 3];
-            for (slot, old) in tri.iter_mut().zip([a, b, c]) {
-                let oi = old as usize;
-                if remap[oi] == u32::MAX {
-                    let ni = new_verts.len() as u32;
-                    remap[oi] = ni;
-                    new_verts.push(self.vertices[oi]);
-                    if oi < self.normals.len() {
-                        new_norms.push(self.normals[oi]);
-                    }
-                    if oi < self.colors.len() {
-                        new_cols.push(self.colors[oi]);
-                    }
-                    if oi < self.quality.len() {
-                        new_qual.push(self.quality[oi]);
-                    }
-                }
-                *slot = remap[oi];
-            }
-            new_indices.push(tri);
         }
-        self.vertices = new_verts;
-        self.normals = new_norms;
-        self.colors = new_cols;
-        self.quality = new_qual;
-        self.indices = new_indices;
+        let kept: Vec<usize> = remap
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| (r != u32::MAX).then_some(i))
+            .collect();
+        fn compact_kept<T: Clone>(arr: &mut Vec<T>, kept: &[usize], n_verts: usize) {
+            // Some extractors supply only geometry. Missing attributes must
+            // stay absent, rather than panicking or synthesizing confidence.
+            if arr.len() != n_verts {
+                arr.clear();
+                return;
+            }
+            let out: Vec<T> = kept.iter().map(|&i| arr[i].clone()).collect();
+            *arr = out;
+        }
+        compact_kept(&mut self.vertices, &kept, n_verts);
+        compact_kept(&mut self.normals, &kept, n_verts);
+        compact_kept(&mut self.colors, &kept, n_verts);
+        compact_kept(&mut self.quality, &kept, n_verts);
+        compact_kept(&mut self.stats, &kept, n_verts);
+        self.indices.retain_mut(|tri| {
+            for v in tri.iter_mut() {
+                match remap[*v as usize] {
+                    u32::MAX => return false,
+                    r => *v = r,
+                }
+            }
+            true
+        });
+        self.quads.retain_mut(|quad| {
+            for v in quad.iter_mut() {
+                match remap[*v as usize] {
+                    u32::MAX => return false,
+                    r => *v = r,
+                }
+            }
+            true
+        });
     }
 }
 
@@ -181,6 +516,7 @@ pub struct TsdfChunkSurface {
 /// Sparse chunk-hashed Truncated Signed Distance Field for real-time 60 fps volumetric fusion.
 #[derive(Clone)]
 pub struct TsdfVolume {
+    metric_noise: bool,
     pub voxel_size_mm: f32,
     pub trunc_dist_mm: f32,
     frame_counter: u32,
@@ -189,10 +525,19 @@ pub struct TsdfVolume {
     dirty_chunks: HashSet<[i32; 3]>,
 }
 
+// Surface Nets requires all eight samples of the cell containing the hit.
+// At fine spacing a stripe may have no adjacent sample to fill the far corner.
+// Cover only that cell in addition to the normal tangent disc, never extend the SDF band.
+#[inline]
+fn covers_hit_cell(vs: f64, x: f64, y: f64, z: f64) -> bool {
+    vs <= f64::from(0.2_f32) && [x, y, z].iter().all(|&d| d >= -vs && d < vs)
+}
+
 impl TsdfVolume {
     pub fn new(voxel_size_mm: f32) -> Self {
         let vs = voxel_size_mm.max(0.02);
         Self {
+            metric_noise: false,
             voxel_size_mm: vs,
             trunc_dist_mm: vs * 2.0,
             frame_counter: 0,
@@ -204,6 +549,32 @@ impl TsdfVolume {
 
     pub fn voxel_count(&self) -> usize {
         self.voxel_count
+    }
+
+    /// Return a bounded, deterministic sample of measured near-surface voxels.
+    /// Keys index the lower corner (the TSDF sample lies half a voxel inward).
+    pub fn preview_voxel_origins(&self, limit: usize) -> Vec<[f32; 3]> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut chunks: Vec<_> = self.chunks.keys().copied().collect();
+        chunks.sort_unstable();
+        let stride = chunks.len().div_ceil(limit).max(1);
+        let per_chunk = (limit / chunks.len().min(limit).max(1)).max(1);
+        let mut out = Vec::new();
+        for chunk in chunks.into_iter().step_by(stride) {
+            let slots = self.chunks[&chunk]
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.weight > 0.0 && !v.synthetic && v.sdf.abs() <= 0.5);
+            for (i, _) in slots.take(per_chunk) {
+                out.push(std::array::from_fn(|axis| {
+                    let local = (i >> (axis * CHUNK_SHIFT as usize)) & CHUNK_MASK as usize;
+                    (chunk[axis] * CHUNK_SIZE + local as i32) as f32 * self.voxel_size_mm
+                }));
+            }
+        }
+        out
     }
 
     #[inline]
@@ -256,12 +627,13 @@ impl TsdfVolume {
     /// Mark all `CHUNK_SIZE^3` chunks whose 2x2x2 dual cells read `key` as a corner.
     #[inline]
     fn mark_voxel_dirty(&mut self, key: [i32; 3]) {
-        let cx0 = (key[0] - 1) >> CHUNK_SHIFT;
-        let cx1 = key[0] >> CHUNK_SHIFT;
-        let cy0 = (key[1] - 1) >> CHUNK_SHIFT;
-        let cy1 = key[1] >> CHUNK_SHIFT;
-        let cz0 = (key[2] - 1) >> CHUNK_SHIFT;
-        let cz1 = key[2] >> CHUNK_SHIFT;
+        let pad = if self.metric_noise { 2 } else { 0 };
+        let cx0 = (key[0] - 1 - pad) >> CHUNK_SHIFT;
+        let cx1 = (key[0] + pad) >> CHUNK_SHIFT;
+        let cy0 = (key[1] - 1 - pad) >> CHUNK_SHIFT;
+        let cy1 = (key[1] + pad) >> CHUNK_SHIFT;
+        let cz0 = (key[2] - 1 - pad) >> CHUNK_SHIFT;
+        let cz1 = (key[2] + pad) >> CHUNK_SHIFT;
         for cz in cz0..=cz1 {
             for cy in cy0..=cy1 {
                 for cx in cx0..=cx1 {
@@ -279,7 +651,8 @@ impl TsdfVolume {
     pub fn prune_noise_voxels(&mut self, min_weight: f32, max_age_frames: u32) -> usize {
         let now = self.frame_counter;
         let min_frames = min_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
-        let is_confirmed = |v: Voxel| v.weight >= min_weight && v.obs_frames >= min_frames;
+        let is_confirmed =
+            |v: Voxel| !v.synthetic && v.weight >= min_weight && v.obs_frames >= min_frames;
 
         // First collect stale low-count candidates that are NOT adjacent to any confirmed
         // surface voxel, so denoising evicts floating confetti without eroding real scan regions.
@@ -355,6 +728,29 @@ impl TsdfVolume {
         colors: Option<&[[u8; 3]]>,
         pose: &Pose3,
     ) {
+        let _ = self.integrate_points_with_progress(
+            points_local,
+            normals_local,
+            colors,
+            pose,
+            &mut |_| true,
+        );
+    }
+
+    /// Cancellable [`integrate_points`](Self::integrate_points).
+    ///
+    /// `progress` is invoked with the index of the last processed point every 4096 points;
+    /// returning `false` aborts the integration. Points already integrated stay integrated
+    /// (the volume remains a valid partial fusion). Returns `true` when fully integrated,
+    /// `false` when cancelled.
+    pub fn integrate_points_with_progress(
+        &mut self,
+        points_local: &[[f64; 3]],
+        normals_local: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        pose: &Pose3,
+        progress: &mut dyn FnMut(usize) -> bool,
+    ) -> bool {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let vs = self.voxel_size_mm as f64;
@@ -365,6 +761,9 @@ impl TsdfVolume {
         let band_steps = (trunc * inv_vs).ceil() as i32;
 
         for (idx, (p_loc, n_loc)) in points_local.iter().zip(normals_local.iter()).enumerate() {
+            if idx > 0 && idx % 4096 == 0 && !progress(idx) {
+                return false;
+            }
             let pw = pose.transform_point(*p_loc);
             let nw = pose.transform_normal(*n_loc);
             let col = colors.map(|c| c[idx]).unwrap_or([200, 210, 220]);
@@ -385,7 +784,7 @@ impl TsdfVolume {
                             continue;
                         }
                         let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
-                        if d_perp2 > r_tan2 {
+                        if d_perp2 > r_tan2 && !covers_hit_cell(vs, vx, vy, vz) {
                             continue;
                         }
                         let key = [cx + dx, cy + dy, cz + dz];
@@ -417,26 +816,152 @@ impl TsdfVolume {
                 }
             }
         }
+        true
     }
 
     /// Directly integrate world-space oriented points without intermediate 125× sample buffers.
+    ///
+    /// `view_dirs` optionally supplies the unit viewing ray direction per point (from the
+    /// sensor toward the surface) so voxels accumulate a 26-bucket view-direction mask
+    /// (`Voxel::view_mask`) for multi-view coverage quality. Pass `None` when unknown.
     pub fn integrate_points_world(
         &mut self,
         points: &[[f64; 3]],
         normals: &[[f64; 3]],
         colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
         truncation_voxels: f32,
-    ) {
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_points_world_weighted(
+            points,
+            normals,
+            colors,
+            view_dirs,
+            None,
+            truncation_voxels,
+            &FusionWeighting::UNIFORM,
+        )
+    }
+
+    /// Integrate world-space oriented points with per-point uncertainty and robust
+    /// residual weighting (research branch `research/precision-adaptive-tsdf`).
+    ///
+    /// This is the uncertainty-aware counterpart of [`Self::integrate_points_world`]:
+    /// every accepted voxel contribution is weighted by
+    /// `w_i = robust(r_i) · σ_ref² / scale_i²` with
+    /// `scale_i² = max(σ_i², (0.001 σ_ref)²) + sigma_floor_mm2` and residual
+    /// `r_i = s_obs − s_current` in millimetres, matching the estimator proposed in
+    /// `docs/architecture/precision-reconstruction-research.md` (Stage 1). The running
+    /// mean is evaluated in metric units and converted back to the normalized
+    /// representation with explicit `± trunc_dist_mm` conversion.
+    ///
+    /// Semantics of `Voxel::weight` change under non-uniform weighting: it becomes a
+    /// bounded confidence sum, **not** a sample count (saturated at 128.0 exactly like
+    /// the unit-weight path). Quality overlays derived from `weight` assume count
+    /// semantics and must be re-versioned before non-uniform modes reach the live path.
+    ///
+    /// Supplied sigmas must be finite and positive; never feed a storage sentinel.
+    /// With `weighting = FusionWeighting::UNIFORM` and `sigmas_mm = None` this method is
+    /// numerically identical (within float rounding) to [`Self::integrate_points_world`]
+    /// (parity-tested).
+    pub fn integrate_points_world_weighted(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_reported(
+            points,
+            normals,
+            colors,
+            view_dirs,
+            sigmas_mm,
+            truncation_voxels,
+            weighting,
+            None,
+        )
+    }
+
+    /// With a report, select the closest hit per voxel per frame, ties in input
+    /// order. Without a report retain the original all-splat reference path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_frame_reported(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
+        report: Option<&mut SplatReport>,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_inner(points, normals, colors, view_dirs, sigmas_mm,
+            truncation_voxels, weighting, report, false)
+    }
+
+    /// One offline surface, not a series of independent observations. Vary
+    /// only the footprint in the tangent plane, never the metric SDF band.
+    pub fn integrate_oriented_cloud(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        truncation_voxels: f32,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_inner(points, normals, colors, None, None,
+            truncation_voxels, &FusionWeighting::UNIFORM, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_frame_inner(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
+        mut report: Option<&mut SplatReport>,
+        oriented_cloud: bool,
+    ) -> Result<(), TsdfIntegrationError> {
+        let trunc = self.validate_world_integration(
+            points,
+            normals,
+            colors,
+            view_dirs,
+            sigmas_mm,
+            truncation_voxels,
+            weighting,
+        )?;
+        if !points.is_empty() && self.voxel_count == 0 {
+            // The first actual world observation establishes the immutable metric
+            // normalization for this volume. Local/sample/marker paths always use
+            // this field, so no normalized voxel is ever decoded at another scale.
+            self.trunc_dist_mm = trunc as f32;
+        }
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let vs = self.voxel_size_mm as f64;
         let inv_vs = 1.0 / vs;
-        let trunc = (vs * f64::from(truncation_voxels.max(0.5))).max(vs * 0.5);
+        let trunc = f64::from(self.trunc_dist_mm);
         let inv_trunc = 1.0 / trunc;
-        let r_tan2 = (vs * 1.25) * (vs * 1.25);
-        let band_steps = (trunc * inv_vs).ceil() as i32;
+        let footprints = oriented_cloud.then(|| cloud_support::footprints(points, normals, vs));
+        let sigma_ref2 = f64::from(weighting.sigma_ref_mm) * f64::from(weighting.sigma_ref_mm);
+        let sigma_min2 = (f64::from(weighting.sigma_ref_mm) * 1e-3).powi(2);
+        let robust = weighting.mode;
 
-        for (idx, (pw, nw)) in points.iter().zip(normals.iter()).enumerate() {
+        let mut nearest = HashMap::<[i32; 3], (f64, usize)>::default();
+        let grouped = report.is_some();
+        let hits = points.iter().zip(normals).enumerate();
+        for (select, (idx, (pw, nw))) in (0..=usize::from(grouped))
+            .flat_map(|pass| hits.clone().map(move |hit| (grouped && pass == 0, hit)))
+        {
             if !pw[0].is_finite()
                 || !pw[1].is_finite()
                 || !pw[2].is_finite()
@@ -446,10 +971,27 @@ impl TsdfVolume {
             {
                 continue;
             }
+            let footprint = footprints.as_ref()
+                .map_or(cloud_support::Footprint::round(vs * 1.25), |r| r[idx]);
+            let radius = footprint.radius;
+            let r_tan2 = radius * radius;
+            let reach = if radius > vs * 1.25 { trunc.hypot(radius) } else { trunc };
+            let band_steps = (reach * inv_vs).ceil() as i32;
+            let sigma_i = sigmas_mm
+                .and_then(|s| s.get(idx))
+                .copied()
+                .unwrap_or(weighting.sigma_ref_mm);
+            let scale2 = f64::from(sigma_i).powi(2).max(sigma_min2)
+                + f64::from(weighting.sigma_floor_mm2).max(0.0);
             let col = colors
                 .and_then(|c| c.get(idx))
                 .copied()
                 .unwrap_or([200, 210, 220]);
+            let view_bit = view_dirs
+                .and_then(|vd| vd.get(idx).copied())
+                .and_then(view_bucket)
+                .map(|b| 1u32 << b)
+                .unwrap_or(0);
 
             let cx = (pw[0] * inv_vs).floor() as i32;
             let cy = (pw[1] * inv_vs).floor() as i32;
@@ -466,12 +1008,76 @@ impl TsdfVolume {
                         if signed_d.abs() > trunc {
                             continue;
                         }
-                        let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
-                        if d_perp2 > r_tan2 {
+                        let mut d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
+                        if oriented_cloud {
+                            d_perp2 += dot(footprint.along, [vx, vy, vz]).powi(2);
+                        }
+                        if d_perp2 > r_tan2 && !covers_hit_cell(vs, vx, vy, vz) {
                             continue;
                         }
                         let key = [cx + dx, cy + dy, cz + dz];
-                        let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0) as f32;
+                        if let Some(stats) = report.as_deref_mut() {
+                            if select {
+                                let candidate = (vx * vx + dyz2, idx);
+                                let best = nearest.entry(key).or_insert(candidate);
+                                if candidate < *best {
+                                    *best = candidate;
+                                }
+                                continue;
+                            }
+                            if nearest[&key].1 != idx {
+                                stats.correlated += 1;
+                                continue;
+                            }
+                        }
+                        let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0);
+                        // A robust residual is meaningful only relative to an existing
+                        // estimate.  Treating an unallocated voxel as an observed SDF=0
+                        // rejects the first valid observation of a precise surface (small
+                        // σ → small Huber/Tukey scale) and can leave no extractable
+                        // surface at all. Bootstrap with full weight; subsequent samples
+                        // are compared to the persisted local estimate in metric units.
+                        // Synthetic marker-hole fills never count as a prior
+                        // measurement and must not veto an actual observation.
+                        let previous = self.get_voxel(key).filter(|v| !v.synthetic);
+                        let w_robust = match (robust, previous) {
+                            (_, None) | (WeightingMode::Uniform, _) => 1.0,
+                            (WeightingMode::Huber { delta_mm }, Some(previous)) => {
+                                let residual = tsdf * trunc - f64::from(previous.sdf) * trunc;
+                                let u = residual.abs() / f64::from(delta_mm.max(1e-6));
+                                if u <= 1.0 { 1.0 } else { 1.0 / u }
+                            }
+                            (WeightingMode::Tukey { c_mm }, Some(previous)) => {
+                                let residual = tsdf * trunc - f64::from(previous.sdf) * trunc;
+                                let u = residual.abs() / f64::from(c_mm.max(1e-6));
+                                if u <= 1.0 {
+                                    let t = 1.0 - u * u;
+                                    t * t
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                        let w_i = if grouped {
+                            weighting.bounded_weight(
+                                sigma_i.into(),
+                                previous.map(|v| (tsdf - f64::from(v.sdf)) * trunc),
+                            )
+                        } else {
+                            w_robust * sigma_ref2 / scale2
+                        };
+                        if w_i <= f64::EPSILON {
+                            if let Some(stats) = report.as_deref_mut() {
+                                stats.rejected += 1;
+                                *stats.rejected_by_voxel.entry(key).or_default() += 1;
+                            }
+                            // Fully rejected by the robust factor (e.g. Tukey beyond c):
+                            // an explicit zero-weight observation must not touch the estimate.
+                            continue;
+                        }
+                        if let Some(stats) = report.as_deref_mut() {
+                            stats.accepted += 1;
+                        }
                         let entry = self.voxel_mut(key);
                         if entry.synthetic {
                             entry.synthetic = false;
@@ -481,15 +1087,32 @@ impl TsdfVolume {
                         }
                         let w_old = entry.weight.min(127.0);
                         if w_old >= 1.0 {
-                            let err = (tsdf - entry.sdf).abs();
+                            // Residual EMA is a *magnitude* measure (surface consistency);
+                            // the persistence reader and quality formulas require ≥ 0.
+                            let err = (tsdf - f64::from(entry.sdf)).abs() as f32;
                             entry.residual_ema = entry.residual_ema * 0.8 + err * 0.2;
                         }
-                        let w_new = w_old + 1.0;
-                        entry.sdf = (entry.sdf * w_old + tsdf) / w_new;
+                        // Cap stored confidence, not the averaging denominator.
+                        // A high-confidence observation can alone exceed the cap;
+                        // dividing by that cap would move even an exact first sample.
+                        let w_sum = f64::from(w_old) + w_i;
+                        let w_new = w_sum.min(128.0) as f32;
+                        let sdf_mm_new =
+                            (entry.sdf as f64 * trunc * w_old as f64 + tsdf * trunc * w_i) / w_sum;
+                        // Clamp to the normalized ±1 band: the metric-space mean of
+                        // band-clamped observations is mathematically within range, but
+                        // float rounding can exceed it by epsilon — the persistence
+                        // reader (and downstream consumers) reject |sdf| > 1.
+                        entry.sdf = (sdf_mm_new * inv_trunc).clamp(-1.0, 1.0) as f32;
+                        let blend_old = (f64::from(w_old) / w_sum) as f32;
+                        let blend_new = (w_i / w_sum) as f32;
                         for k in 0..3 {
-                            entry.rgb[k] = (entry.rgb[k] * w_old + col[k] as f32) / w_new;
+                            entry.rgb[k] = entry.rgb[k] * blend_old + col[k] as f32 * blend_new;
                         }
                         entry.weight = w_new;
+                        if view_bit != 0 {
+                            entry.view_mask |= view_bit;
+                        }
                         if entry.last_seen != frame_id {
                             entry.obs_frames = entry.obs_frames.saturating_add(1);
                             entry.last_seen = frame_id;
@@ -499,6 +1122,91 @@ impl TsdfVolume {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_world_integration(
+        &self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
+    ) -> Result<f64, TsdfIntegrationError> {
+        if !truncation_voxels.is_finite() || truncation_voxels < 0.5 {
+            return Err(TsdfIntegrationError::InvalidTruncationVoxels(
+                truncation_voxels,
+            ));
+        }
+        let expected = points.len();
+        for (field, actual) in [
+            ("normals", normals.len()),
+            ("colors", colors.map_or(expected, <[[u8; 3]]>::len)),
+            (
+                "view directions",
+                view_dirs.map_or(expected, <[[f64; 3]]>::len),
+            ),
+            ("uncertainties", sigmas_mm.map_or(expected, <[f32]>::len)),
+        ] {
+            if actual != expected {
+                return Err(TsdfIntegrationError::LengthMismatch {
+                    field,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        if !weighting.sigma_ref_mm.is_finite() || weighting.sigma_ref_mm <= 0.0 {
+            return Err(TsdfIntegrationError::InvalidWeighting(
+                "sigma_ref_mm must be finite and positive",
+            ));
+        }
+        if !weighting.sigma_floor_mm2.is_finite() || weighting.sigma_floor_mm2 < 0.0 {
+            return Err(TsdfIntegrationError::InvalidWeighting(
+                "sigma_floor_mm2 must be finite and non-negative",
+            ));
+        }
+        match weighting.mode {
+            WeightingMode::Uniform => {}
+            WeightingMode::Huber { delta_mm } if delta_mm.is_finite() && delta_mm > 0.0 => {}
+            WeightingMode::Tukey { c_mm } if c_mm.is_finite() && c_mm > 0.0 => {}
+            WeightingMode::Huber { .. } => {
+                return Err(TsdfIntegrationError::InvalidWeighting(
+                    "Huber delta_mm must be finite and positive",
+                ));
+            }
+            WeightingMode::Tukey { .. } => {
+                return Err(TsdfIntegrationError::InvalidWeighting(
+                    "Tukey c_mm must be finite and positive",
+                ));
+            }
+        }
+        for (index, (point, normal)) in points.iter().zip(normals).enumerate() {
+            if !point.iter().all(|v| v.is_finite()) {
+                return Err(TsdfIntegrationError::InvalidPoint { index });
+            }
+            let normal_sq = normal.iter().map(|v| v * v).sum::<f64>();
+            if !normal.iter().all(|v| v.is_finite()) || normal_sq <= 1e-12 {
+                return Err(TsdfIntegrationError::InvalidNormal { index });
+            }
+        }
+        if let Some(sigmas) = sigmas_mm {
+            for (index, sigma) in sigmas.iter().enumerate() {
+                if !sigma.is_finite() || *sigma <= 0.0 {
+                    return Err(TsdfIntegrationError::InvalidSigma { index });
+                }
+            }
+        }
+        let requested_mm = f64::from(self.voxel_size_mm) * f64::from(truncation_voxels);
+        if self.voxel_count > 0 && (f64::from(self.trunc_dist_mm) - requested_mm).abs() > 1e-6 {
+            return Err(TsdfIntegrationError::TruncationPolicyMismatch {
+                configured_mm: self.trunc_dist_mm,
+                requested_mm: requested_mm as f32,
+            });
+        }
+        Ok(requested_mm)
     }
 
     /// Merge Vulkan-computed signed-distance samples into sparse voxel ownership.
@@ -559,6 +1267,27 @@ impl TsdfVolume {
         min_obs_frames: u16,
         min_component_tris: usize,
     ) -> TsdfMesh {
+        self.extract_mesh_opts(&ExtractOptions {
+            min_weight,
+            min_obs_frames,
+            min_component_faces: min_component_tris,
+            topology: MeshTopology::Triangles,
+            method: SurfaceMethod::SurfaceNets,
+            edit_mask: None,
+        })
+    }
+
+    /// Full offline extraction: Surface Nets or Dual Contouring (QEF) vertex placement,
+    /// triangle or direct quad faces, edit masking, and per-vertex quality stats.
+    ///
+    /// Both methods share the dual-cell topology (one vertex per sign-changing 2x2x2 cell,
+    /// one face per sign-changing grid edge); only the vertex placement differs:
+    /// - Surface Nets places each vertex at the centroid of the edge crossings.
+    /// - Dual Contouring solves a per-cell QEF over the Hermite edge data (intersection
+    ///   point + gradient normal per crossing) with Tikhonov regularization toward the
+    ///   mass point and a strict in-cell clamp, so sharp edges/corners form where the
+    ///   implied planes intersect while degenerate cells stay inside the cell (no burrs).
+    pub fn extract_mesh_opts(&self, opts: &ExtractOptions<'_>) -> TsdfMesh {
         let chunk_keys: Vec<[i32; 3]> = self.chunks.keys().copied().collect();
         let workers = parallel_worker_count();
 
@@ -578,12 +1307,7 @@ impl TsdfVolume {
                                 let Some(&ck) = chunk_keys.get(idx) else {
                                     break;
                                 };
-                                self.extract_chunk_dual_cells(
-                                    ck,
-                                    min_weight,
-                                    min_obs_frames,
-                                    &mut local,
-                                );
+                                self.extract_chunk_dual_cells(ck, opts, &mut local);
                             }
                             local
                         })
@@ -603,7 +1327,7 @@ impl TsdfVolume {
         } else {
             let mut local = Vec::new();
             for &ck in &chunk_keys {
-                self.extract_chunk_dual_cells(ck, min_weight, min_obs_frames, &mut local);
+                self.extract_chunk_dual_cells(ck, opts, &mut local);
             }
             local
         };
@@ -617,10 +1341,12 @@ impl TsdfVolume {
             normals: Vec::with_capacity(dual_cells.len()),
             colors: Vec::with_capacity(dual_cells.len()),
             quality: Vec::with_capacity(dual_cells.len()),
+            stats: Vec::with_capacity(dual_cells.len()),
             indices: Vec::new(),
+            quads: Vec::new(),
         };
         let mut cells: Vec<([i32; 3], u32)> = Vec::with_capacity(dual_cells.len());
-        for (key, pos, nrm, col, quality) in dual_cells {
+        for (key, pos, nrm, col, quality, stats) in dual_cells {
             let vid = mesh.vertices.len() as u32;
             cell_vertex.insert(key, vid);
             cells.push((key, vid));
@@ -628,15 +1354,51 @@ impl TsdfVolume {
             mesh.normals.push(nrm);
             mesh.colors.push(col);
             mesh.quality.push(quality);
+            mesh.stats.push(stats);
         }
 
-        // 2. Emit two triangles for every sign-changing interior grid edge shared by 4 dual cells.
-        let emit_slice = |slice: &[([i32; 3], u32)]| -> Vec<[u32; 3]> {
+        // 2. Emit faces for every sign-changing interior grid edge shared by 4 dual cells:
+        //    one quad (direct quad output) or two triangles per edge.
+        let emit_slice = |slice: &[([i32; 3], u32)]| -> (Vec<[u32; 3]>, Vec<[u32; 4]>) {
             let sample = |k: [i32; 3]| -> Option<Voxel> {
+                if opts.edit_mask.is_some_and(|m| m.is_removed(k)) {
+                    return None;
+                }
                 self.get_voxel(k)
-                    .filter(|v| v.weight >= min_weight && v.obs_frames >= min_obs_frames)
+                    .filter(|&v| self.supported(k, v, opts.min_weight, opts.min_obs_frames))
             };
-            let mut out = Vec::with_capacity(slice.len() * 2);
+            let mut tris: Vec<[u32; 3]> = Vec::with_capacity(
+                slice.len()
+                    * if opts.topology == MeshTopology::Quads {
+                        0
+                    } else {
+                        2
+                    },
+            );
+            let mut quads: Vec<[u32; 4]> = Vec::with_capacity(
+                slice.len()
+                    * if opts.topology == MeshTopology::Quads {
+                        3
+                    } else {
+                        0
+                    },
+            );
+            let mut emit = |s0_neg: bool, v0: u32, v1: u32, v2: u32, v3: u32| {
+                if opts.topology == MeshTopology::Quads {
+                    // Cyclic ring (v0, v1, v2, v3) around the edge; flip for winding.
+                    if s0_neg {
+                        quads.push([v0, v1, v2, v3]);
+                    } else {
+                        quads.push([v0, v3, v2, v1]);
+                    }
+                } else if s0_neg {
+                    tris.push([v0, v1, v2]);
+                    tris.push([v0, v2, v3]);
+                } else {
+                    tris.push([v0, v2, v1]);
+                    tris.push([v0, v3, v2]);
+                }
+            };
             for &([x, y, z], v0) in slice {
                 let Some(s0) = sample([x, y, z]).map(|v| v.sdf) else {
                     continue;
@@ -650,13 +1412,7 @@ impl TsdfVolume {
                         cell_vertex.get(&[x, y, z - 1]),
                     )
                 {
-                    if s0 < 0.0 {
-                        out.push([v0, v1, v2]);
-                        out.push([v0, v2, v3]);
-                    } else {
-                        out.push([v0, v2, v1]);
-                        out.push([v0, v3, v2]);
-                    }
+                    emit(s0 < 0.0, v0, v1, v2, v3);
                 }
                 // Y-edge
                 if let Some(sy) = sample([x, y + 1, z]).map(|v| v.sdf)
@@ -667,13 +1423,7 @@ impl TsdfVolume {
                         cell_vertex.get(&[x - 1, y, z]),
                     )
                 {
-                    if s0 < 0.0 {
-                        out.push([v0, v1, v2]);
-                        out.push([v0, v2, v3]);
-                    } else {
-                        out.push([v0, v2, v1]);
-                        out.push([v0, v3, v2]);
-                    }
+                    emit(s0 < 0.0, v0, v1, v2, v3);
                 }
                 // Z-edge
                 if let Some(sz) = sample([x, y, z + 1]).map(|v| v.sdf)
@@ -684,21 +1434,15 @@ impl TsdfVolume {
                         cell_vertex.get(&[x, y - 1, z]),
                     )
                 {
-                    if s0 < 0.0 {
-                        out.push([v0, v1, v2]);
-                        out.push([v0, v2, v3]);
-                    } else {
-                        out.push([v0, v2, v1]);
-                        out.push([v0, v3, v2]);
-                    }
+                    emit(s0 < 0.0, v0, v1, v2, v3);
                 }
             }
-            out
+            (tris, quads)
         };
 
         if cells.len() >= 1024 && workers > 1 {
             let chunk_len = cells.len().div_ceil(workers);
-            let parts: Vec<Vec<[u32; 3]>> = std::thread::scope(|s| {
+            let parts: Vec<(Vec<[u32; 3]>, Vec<[u32; 4]>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = cells
                     .chunks(chunk_len)
                     .map(|slice| s.spawn(|| emit_slice(slice)))
@@ -708,17 +1452,20 @@ impl TsdfVolume {
                     .map(|h| h.join().unwrap_or_default())
                     .collect()
             });
-            let total_tris: usize = parts.iter().map(Vec::len).sum();
+            let total_tris: usize = parts.iter().map(|p| p.0.len()).sum();
+            let total_quads: usize = parts.iter().map(|p| p.1.len()).sum();
             mesh.indices.reserve(total_tris);
+            mesh.quads.reserve(total_quads);
             for part in parts {
-                mesh.indices.extend(part);
+                mesh.indices.extend(part.0);
+                mesh.quads.extend(part.1);
             }
         } else {
-            mesh.indices = emit_slice(&cells);
+            (mesh.indices, mesh.quads) = emit_slice(&cells);
         }
 
-        if min_component_tris > 0 {
-            mesh.remove_small_components(min_component_tris);
+        if opts.min_component_faces > 0 {
+            mesh.remove_small_components(opts.min_component_faces);
         }
         mesh
     }
@@ -726,8 +1473,7 @@ impl TsdfVolume {
     fn extract_chunk_dual_cells(
         &self,
         chunk: [i32; 3],
-        min_weight: f32,
-        min_obs_frames: u16,
+        opts: &ExtractOptions<'_>,
         out: &mut Vec<DualCell>,
     ) {
         let Some(c0) = self.chunks.get(&chunk) else {
@@ -784,7 +1530,18 @@ impl TsdfVolume {
                         let ni =
                             ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
                         let v = ch[ni];
-                        if v.weight < min_weight || v.obs_frames < min_obs_frames {
+                        if !self.supported(
+                            [bx + gx as i32, by + gy as i32, bz + gz as i32],
+                            v,
+                            opts.min_weight,
+                            opts.min_obs_frames,
+                        ) {
+                            all_present = false;
+                            break;
+                        }
+                        if opts.edit_mask.is_some_and(|m| {
+                            m.is_removed([bx + gx as i32, by + gy as i32, bz + gz as i32])
+                        }) {
                             all_present = false;
                             break;
                         }
@@ -797,15 +1554,26 @@ impl TsdfVolume {
                         continue;
                     }
                     let cell_key = [bx + lx as i32, by + ly as i32, bz + lz as i32];
-                    if let Some((pos, nrm, col, quality)) = extract_cell_vertex(
-                        cell_key[0],
-                        cell_key[1],
-                        cell_key[2],
-                        &corners,
-                        vs,
-                        self.trunc_dist_mm,
-                    ) {
-                        out.push((cell_key, pos, nrm, col, quality));
+                    let placement = match opts.method {
+                        SurfaceMethod::SurfaceNets => extract_cell_vertex(
+                            cell_key[0],
+                            cell_key[1],
+                            cell_key[2],
+                            &corners,
+                            vs,
+                            self.trunc_dist_mm,
+                        ),
+                        SurfaceMethod::DualContouring => self.extract_cell_vertex_dc(
+                            cell_key[0],
+                            cell_key[1],
+                            cell_key[2],
+                            &corners,
+                            vs,
+                        ),
+                    };
+                    if let Some((pos, nrm, col, quality)) = placement {
+                        let stats = VertexStats::from_corners(&corners);
+                        out.push((cell_key, pos, nrm, col, quality, stats));
                     }
                 }
             }
@@ -930,7 +1698,12 @@ impl TsdfVolume {
                         let ni =
                             ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
                         let v = ch[ni];
-                        if v.weight < min_weight || v.obs_frames < min_obs_frames {
+                        if !self.supported(
+                            [bx + gx as i32, by + gy as i32, bz + gz as i32],
+                            v,
+                            min_weight,
+                            min_obs_frames,
+                        ) {
                             all_present = false;
                             break;
                         }
@@ -1012,6 +1785,7 @@ impl TsdfVolume {
             smax[2] >> CHUNK_SHIFT,
         ];
         let mut cleared_keys: Vec<[i32; 3]> = Vec::new();
+        let mut cleared_positive = 0usize;
         for cz in cmin[2]..=cmax[2] {
             let bz = cz << CHUNK_SHIFT;
             for cy in cmin[1]..=cmax[1] {
@@ -1056,6 +1830,9 @@ impl TsdfVolume {
                                         continue;
                                     }
                                 }
+                                if vox.weight > 0.0 {
+                                    cleared_positive += 1;
+                                }
                                 *vox = Voxel::default();
                                 cleared_keys.push([ix, iy, iz]);
                             }
@@ -1064,6 +1841,7 @@ impl TsdfVolume {
                 }
             }
         }
+        self.voxel_count -= cleared_positive;
         for key in cleared_keys {
             self.mark_voxel_dirty(key);
         }
@@ -1343,7 +2121,6 @@ impl TsdfVolume {
             let avg_res = (res_sum / w_sum).clamp(0.0, 1.0) as f32;
             let fill_weight = min_weight.max(2.0);
             let min_frames = min_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
-            let fill_obs_frames = fill_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
             let p0 = sub(marker.center_mm, scale(n_fit, d_fit));
 
             // Remove any previously written synthetic voxels from an older orientation/position.
@@ -1381,10 +2158,7 @@ impl TsdfVolume {
                         }
                         let new_sdf = (signed_d / trunc).clamp(-1.0, 1.0) as f32;
                         if existing.is_some_and(|v| {
-                            v.synthetic
-                                && (v.sdf - new_sdf).abs() < 0.02
-                                && v.weight >= fill_weight
-                                && v.obs_frames >= fill_obs_frames
+                            v.synthetic && (v.sdf - new_sdf).abs() < 0.02 && v.weight >= fill_weight
                         }) {
                             continue;
                         }
@@ -1396,7 +2170,8 @@ impl TsdfVolume {
                                 residual_ema: avg_res,
                                 rgb: avg_rgb,
                                 last_seen: self.frame_counter,
-                                obs_frames: fill_obs_frames,
+                                obs_frames: 0,
+                                view_mask: 0,
                                 synthetic: true,
                             },
                         );
@@ -1409,6 +2184,297 @@ impl TsdfVolume {
 
         total_filled
     }
+
+    /// Trilinearly interpolate the signed distance (in mm) of the fused surface at a
+    /// world-space position. Missing corner voxels fall back to the mean of the present
+    /// corners; returns `None` where the volume holds no observation at all.
+    ///
+    /// This samples the *original* (unedited, pre-repair) scan surface and is the reference
+    /// for colored deviation analysis of processed meshes.
+    pub fn sample_world_signed_mm(&self, world: [f64; 3]) -> Option<f32> {
+        let vs = f64::from(self.voxel_size_mm);
+        let inv = 1.0 / vs;
+        let fx = world[0] * inv - 0.5;
+        let fy = world[1] * inv - 0.5;
+        let fz = world[2] * inv - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let z0 = fz.floor() as i32;
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let tz = fz - z0 as f64;
+
+        let mut vals: [Option<f32>; 8] = [None; 8];
+        let mut present_sum = 0.0f32;
+        let mut present_n = 0usize;
+        for ci in 0..8 {
+            let key = [
+                x0 + (ci & 1) as i32,
+                y0 + ((ci >> 1) & 1) as i32,
+                z0 + ((ci >> 2) & 1) as i32,
+            ];
+            if let Some(v) = self.get_voxel(key).filter(|v| !v.synthetic) {
+                vals[ci] = Some(v.sdf);
+                present_sum += v.sdf;
+                present_n += 1;
+            }
+        }
+        if present_n == 0 {
+            return None;
+        }
+        let fallback = present_sum / present_n as f32;
+        let at = |ci: usize| -> f64 { f64::from(vals[ci].unwrap_or(fallback)) };
+        let c00 = at(0) * (1.0 - tz) + at(4) * tz;
+        let c10 = at(1) * (1.0 - tz) + at(5) * tz;
+        let c01 = at(2) * (1.0 - tz) + at(6) * tz;
+        let c11 = at(3) * (1.0 - tz) + at(7) * tz;
+        let c0 = c00 * (1.0 - ty) + c01 * ty;
+        let c1 = c10 * (1.0 - ty) + c11 * ty;
+        let sdf = c0 * (1.0 - tx) + c1 * tx;
+        Some((sdf * f64::from(self.trunc_dist_mm)) as f32)
+    }
+
+    /// Build an [`ExtractionMask`] of occupied voxels NOT supported by any point of the
+    /// given (possibly edited) cloud within `support_radius_mm`.
+    ///
+    /// This is how point cloud edits are taken into account consistently during meshing:
+    /// deleted regions stop supporting their voxels, so extraction treats them as absent
+    /// while the volume itself (the unchanged original scan data) is never modified.
+    /// Marker bridges have surface points too: once cropped, an unsupported
+    /// synthetic patch must not reappear as a disconnected piece of mesh.
+    pub fn build_edit_mask(
+        &self,
+        cloud_positions: &[[f32; 3]],
+        support_radius_mm: f32,
+    ) -> ExtractionMask {
+        let mut removed = HashSet::default();
+        if cloud_positions.is_empty() {
+            return ExtractionMask { removed };
+        }
+        let vs = f64::from(self.voxel_size_mm);
+        let radius = f64::from(support_radius_mm.max(0.01));
+        let r2 = radius * radius;
+        // Spatial hash over cloud points with cubic cells of the support radius.
+        let cell = radius;
+        let mut hash: HashMap<[i32; 3], Vec<[f32; 3]>> = HashMap::default();
+        for &p in cloud_positions {
+            let key = [
+                (f64::from(p[0]) / cell).floor() as i32,
+                (f64::from(p[1]) / cell).floor() as i32,
+                (f64::from(p[2]) / cell).floor() as i32,
+            ];
+            hash.entry(key).or_default().push(p);
+        }
+        let supported = |cx: f64, cy: f64, cz: f64| -> bool {
+            let base = [
+                (cx / cell).floor() as i32,
+                (cy / cell).floor() as i32,
+                (cz / cell).floor() as i32,
+            ];
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(pts) = hash.get(&[base[0] + dx, base[1] + dy, base[2] + dz]) {
+                            for p in pts {
+                                let ddx = f64::from(p[0]) - cx;
+                                let ddy = f64::from(p[1]) - cy;
+                                let ddz = f64::from(p[2]) - cz;
+                                if ddx * ddx + ddy * ddy + ddz * ddz <= r2 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        for (&ck, chunk) in &self.chunks {
+            let bx = f64::from(ck[0] << CHUNK_SHIFT);
+            let by = f64::from(ck[1] << CHUNK_SHIFT);
+            let bz = f64::from(ck[2] << CHUNK_SHIFT);
+            for (idx, v) in chunk.iter().enumerate() {
+                if v.weight <= 0.0 {
+                    continue;
+                }
+                let lx = (idx as i32 & CHUNK_MASK) as f64;
+                let ly = ((idx as i32 >> CHUNK_SHIFT) & CHUNK_MASK) as f64;
+                let lz = (idx as i32 >> (2 * CHUNK_SHIFT)) as f64;
+                let cx = (bx + lx + 0.5) * vs;
+                let cy = (by + ly + 0.5) * vs;
+                let cz = (bz + lz + 0.5) * vs;
+                if !supported(cx, cy, cz) {
+                    removed.insert([(bx + lx) as i32, (by + ly) as i32, (bz + lz) as i32]);
+                }
+            }
+        }
+        ExtractionMask { removed }
+    }
+
+    /// Dual Contouring vertex placement: solve the per-cell QEF
+    /// `min_x Σ (n_i · (x - p_i))² + λ‖x - mass‖²` over the Hermite edge data
+    /// (intersection point `p_i` + gradient normal `n_i` per sign-changing edge),
+    /// then clamp into the cell. Falls back to the Surface Nets mass point when the
+    /// regularized system is singular.
+    fn extract_cell_vertex_dc(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        corners: &[Voxel; 8],
+        vs: f32,
+    ) -> Option<([f32; 3], [f32; 3], [u8; 3], f32)> {
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (2, 3),
+            (4, 5),
+            (6, 7),
+            (0, 2),
+            (1, 3),
+            (4, 6),
+            (5, 7),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        // Per-corner gradient from in-cell differences (both endpoints are guaranteed
+        // present here — the caller only invokes this for fully observed cells).
+        let mut grad = [[0.0f64; 3]; 8];
+        for ci in 0..8 {
+            let dx = f64::from(corners[ci | 1].sdf - corners[ci & !1].sdf);
+            let dy = f64::from(corners[ci | 2].sdf - corners[ci & !2].sdf);
+            let dz = f64::from(corners[ci | 4].sdf - corners[ci & !4].sdf);
+            grad[ci] = [dx, dy, dz];
+        }
+
+        let corner_pos = |ci: usize| -> [f64; 3] {
+            [
+                f64::from(x) + (ci & 1) as f64 + 0.5,
+                f64::from(y) + ((ci >> 1) & 1) as f64 + 0.5,
+                f64::from(z) + ((ci >> 2) & 1) as f64 + 0.5,
+            ]
+        };
+
+        let mut sum_n = [0.0f64; 3];
+        let mut mass = [0.0f64; 3];
+        let mut crossings = 0usize;
+        let mut ata = [[0.0f64; 3]; 3];
+        let mut atb = [0.0f64; 3];
+        for (a, b) in EDGES {
+            let sa = corners[a].sdf;
+            let sb = corners[b].sdf;
+            if (sa < 0.0) == (sb < 0.0) {
+                continue;
+            }
+            let t = (sa / (sa - sb)).clamp(0.0, 1.0) as f64;
+            let pa = corner_pos(a);
+            let pb = corner_pos(b);
+            let p = [
+                pa[0] + (pb[0] - pa[0]) * t,
+                pa[1] + (pb[1] - pa[1]) * t,
+                pa[2] + (pb[2] - pa[2]) * t,
+            ];
+            let mut n = [
+                grad[a][0] * (1.0 - t) + grad[b][0] * t,
+                grad[a][1] * (1.0 - t) + grad[b][1] * t,
+                grad[a][2] * (1.0 - t) + grad[b][2] * t,
+            ];
+            let nlen = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if nlen < 1e-9 {
+                continue;
+            }
+            n = [n[0] / nlen, n[1] / nlen, n[2] / nlen];
+            for r in 0..3 {
+                sum_n[r] += n[r];
+                mass[r] += p[r];
+                for c in 0..3 {
+                    ata[r][c] += n[r] * n[c];
+                }
+                atb[r] += n[r] * (n[0] * p[0] + n[1] * p[1] + n[2] * p[2]);
+            }
+            crossings += 1;
+        }
+        if crossings == 0 {
+            return None;
+        }
+        let inv_c = 1.0 / crossings as f64;
+        let mass = [mass[0] * inv_c, mass[1] * inv_c, mass[2] * inv_c];
+
+        // Tikhonov regularization toward the mass point keeps degenerate systems finite.
+        let trace = ata[0][0] + ata[1][1] + ata[2][2];
+        let lambda = 1e-3 * (trace / 3.0 + 1.0);
+        for r in 0..3 {
+            ata[r][r] += lambda;
+            atb[r] += lambda * mass[r];
+        }
+        let mut sol = solve_linear(ata, atb).unwrap_or(mass);
+
+        // Hard in-cell clamp: the QEF optimum may lie far outside on noisy cells; pulling
+        // it back inside the dual cell guarantees burr-free, spike-free vertex placement.
+        let lo = [
+            f64::from(x) + 0.55,
+            f64::from(y) + 0.55,
+            f64::from(z) + 0.55,
+        ];
+        let hi = [
+            f64::from(x) + 1.45,
+            f64::from(y) + 1.45,
+            f64::from(z) + 1.45,
+        ];
+        for k in 0..3 {
+            sol[k] = sol[k].clamp(lo[k], hi[k]);
+        }
+
+        let nrm = normalize(sum_n);
+        let (col, quality) = corner_color_quality(corners, self.trunc_dist_mm);
+        Some((
+            [
+                (sol[0] * f64::from(vs)) as f32,
+                (sol[1] * f64::from(vs)) as f32,
+                (sol[2] * f64::from(vs)) as f32,
+            ],
+            [nrm[0] as f32, nrm[1] as f32, nrm[2] as f32],
+            col,
+            quality,
+        ))
+    }
+}
+
+/// Relative reliability, never a metric sigma. Repeated splats cannot buy frame support.
+pub fn geometric_quality(weight: f32, frames: f32, residual_mm: f32) -> f32 {
+    let coverage = (frames / 12.).clamp(0., 1.);
+    let confidence = weight / (weight + 2.);
+    coverage * confidence * (0.30 + 0.70 * (1. - residual_mm / 0.5).clamp(0., 1.))
+}
+
+fn corner_quality(corners: &[Voxel; 8], trunc: f32) -> f32 {
+    corners
+        .iter()
+        .filter(|v| !v.synthetic)
+        .map(|v| geometric_quality(v.weight, v.obs_frames.into(), v.residual_ema * trunc))
+        .sum::<f32>()
+        / 8.
+}
+
+/// Shared corner-mean color + observation-quality computation for dual-cell vertices.
+fn corner_color_quality(corners: &[Voxel; 8], trunc_dist_mm: f32) -> ([u8; 3], f32) {
+    let mut sum_c = [0.0f32; 3];
+    for c in corners {
+        for ch in 0..3 {
+            sum_c[ch] += c.rgb[ch];
+        }
+    }
+    let quality = corner_quality(corners, trunc_dist_mm);
+    (
+        [
+            (sum_c[0] / 8.0).clamp(0.0, 255.0) as u8,
+            (sum_c[1] / 8.0).clamp(0.0, 255.0) as u8,
+            (sum_c[2] / 8.0).clamp(0.0, 255.0) as u8,
+        ],
+        quality,
+    )
 }
 
 #[allow(clippy::type_complexity)]
@@ -1479,12 +2545,7 @@ fn extract_cell_vertex(
         + (corners[7].sdf - corners[3].sdf);
     let nrm = normalize([gx as f64, gy as f64, gz as f64]);
 
-    let avg_weight = corners.iter().map(|c| c.weight).sum::<f32>() / 8.0;
-    let avg_residual = corners.iter().map(|c| c.residual_ema).sum::<f32>() / 8.0;
-    let coverage = ((avg_weight - 1.0) / 11.0).clamp(0.0, 1.0);
-    let residual_mm = avg_residual * trunc_dist_mm;
-    let accuracy = (1.0 - residual_mm / 0.5).clamp(0.0, 1.0);
-    let quality = (coverage * (0.30 + 0.70 * accuracy)).clamp(0.0, 1.0);
+    let quality = corner_quality(corners, trunc_dist_mm);
 
     Some((
         [avg_p[0] as f32, avg_p[1] as f32, avg_p[2] as f32],
@@ -1530,6 +2591,232 @@ fn disc_voxel_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_sigma_must_not_receive_maximal_inverse_variance() {
+        let mut volume = TsdfVolume::new(1.0);
+        let result = volume.integrate_points_world_weighted(
+            &[[0., 0., 0.25]],
+            &[[0., 0., 1.]],
+            None,
+            None,
+            Some(&[0.]),
+            2.0,
+            &FusionWeighting {
+                mode: WeightingMode::Huber { delta_mm: 0.1 },
+                ..FusionWeighting::UNIFORM
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(TsdfIntegrationError::InvalidSigma { index: 0 })
+        ));
+        assert_eq!(volume.voxel_count(), 0);
+    }
+
+    #[test]
+    fn evidence_excludes_fill_and_caps_frame_coverage() {
+        let real = Voxel {
+            weight: 20.,
+            obs_frames: 1,
+            sdf: 0.1,
+            ..Default::default()
+        };
+        let fill = Voxel {
+            synthetic: true,
+            obs_frames: 12,
+            sdf: -0.5,
+            ..real
+        };
+        assert_eq!(
+            VertexStats::from_corners(&[fill; 8]),
+            VertexStats::default()
+        );
+        let q = |v| corner_color_quality(&[v; 8], 2.5).1;
+        assert_eq!(q(fill), 0.);
+        assert!(
+            q(real)
+                < q(Voxel {
+                    obs_frames: 12,
+                    ..real
+                })
+        );
+        let mut corners = [real; 8];
+        corners[0].sdf = -0.1;
+        assert_eq!(
+            extract_cell_vertex(0, 0, 0, &corners, 1., 2.5).unwrap().3,
+            q(real)
+        );
+        let mut a = TsdfVolume::new(1.);
+        let mut b = TsdfVolume::new(1.);
+        a.insert_voxel([0; 3], fill);
+        assert_eq!(a.sample_world_signed_mm([0.5; 3]), None);
+        b.insert_voxel([0; 3], real);
+        let c = TsdfVolume::resample_sources(
+            &[(&a, Pose3::identity(), None), (&b, Pose3::identity(), None)],
+            1.,
+        );
+        assert_eq!(c.get_voxel([0; 3]).unwrap().obs_frames, 1);
+        assert_eq!(
+            c.sample_world_signed_mm([0.5; 3]),
+            b.sample_world_signed_mm([0.5; 3])
+        );
+    }
+
+    #[test]
+    fn robust_first_measured_observation_overrides_conflicting_synthetic_sample() {
+        let mut volume = TsdfVolume::new(1.0);
+        volume.insert_voxel(
+            [0, 0, 0],
+            Voxel {
+                sdf: -0.5,
+                weight: 20.0,
+                obs_frames: 8,
+                synthetic: true,
+                ..Default::default()
+            },
+        );
+        volume
+            .integrate_points_world_weighted(
+                &[[0.0, 0.0, 0.25]],
+                &[[0.0, 0.0, 1.0]],
+                None,
+                None,
+                Some(&[0.01]),
+                2.0,
+                &FusionWeighting {
+                    mode: WeightingMode::Tukey { c_mm: 0.01 },
+                    ..FusionWeighting::UNIFORM
+                },
+            )
+            .unwrap();
+        let voxel = volume.get_voxel([0, 0, 0]).unwrap();
+        assert!(
+            !voxel.synthetic,
+            "a repair is not prior evidence against the first measurement"
+        );
+        assert_eq!(voxel.obs_frames, 1);
+        assert_eq!(volume.sample_world_signed_mm([0.5; 3]), Some(0.25));
+    }
+
+    #[test]
+    fn high_confidence_world_observation_preserves_distance_and_color_at_weight_cap() {
+        let mut volume = TsdfVolume::new(1.0);
+        volume
+            .integrate_points_world_weighted(
+                &[[0.0, 0.0, 0.2]],
+                &[[0.0, 0.0, 1.0]],
+                Some(&[[20, 80, 120]]),
+                None,
+                Some(&[0.01]),
+                2.5,
+                &FusionWeighting {
+                    sigma_ref_mm: 0.2,
+                    ..FusionWeighting::UNIFORM
+                },
+            )
+            .unwrap();
+        let distance = volume.sample_world_signed_mm([0.5, 0.5, 0.5]).unwrap();
+        assert!(
+            (distance - 0.3).abs() < 1e-6,
+            "one observation must stay at its measured distance despite weight saturation: {distance}"
+        );
+        let voxel = volume.get_voxel([0, 0, 0]).unwrap();
+        assert_eq!(voxel.weight, 128.0);
+        for (actual, expected) in voxel.rgb.iter().zip([20.0, 80.0, 120.0]) {
+            assert!((actual - expected).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn world_fusion_nondefault_truncation_samples_metric_distance() {
+        let mut volume = TsdfVolume::new(1.0);
+        volume
+            .integrate_points_world(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]], None, None, 2.5)
+            .unwrap();
+
+        let sampled = volume
+            .sample_world_signed_mm([0.5, 0.5, 0.5])
+            .expect("occupied centre must sample");
+        assert!(
+            (sampled - 0.5).abs() < 1e-6,
+            "expected +0.5 mm at the occupied centre, got {sampled} mm"
+        );
+    }
+
+    #[test]
+    fn canonical_world_normalization_survives_repeat_snapshot_and_resample() {
+        let mut volume = TsdfVolume::new(1.0);
+        let point = [[10.0, -3.0, 20.0]];
+        let normal = [[0.0, 0.0, -1.0]];
+        volume
+            .integrate_points_world(&point, &normal, None, None, 4.0)
+            .unwrap();
+        volume
+            .integrate_points_world(&point, &normal, None, None, 4.0)
+            .unwrap();
+        assert_eq!(volume.trunc_dist_mm, 4.0);
+        let world = [10.5, -2.5, 20.5];
+        assert!((volume.sample_world_signed_mm(world).unwrap() + 0.5).abs() < 1e-6);
+
+        let mut bytes = Vec::new();
+        volume.write_snapshot(&mut bytes).unwrap();
+        let restored = TsdfVolume::read_snapshot(bytes.as_slice()).unwrap();
+        assert_eq!(restored.trunc_dist_mm, 4.0);
+        assert!((restored.sample_world_signed_mm(world).unwrap() + 0.5).abs() < 1e-6);
+
+        let resampled = TsdfVolume::resample_sources(&[(&restored, Pose3::identity(), None)], 1.0);
+        assert!((resampled.sample_world_signed_mm(world).unwrap() + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn world_normalization_policy_rejects_mismatch_and_invalid_input_before_mutation() {
+        let mut volume = TsdfVolume::new(1.0);
+        volume
+            .integrate_points_world(&[[0.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]], None, None, 2.5)
+            .unwrap();
+        let before_count = volume.voxel_count();
+        let before_frame = volume.frame_counter;
+        assert!(matches!(
+            volume.integrate_points_world(&[[1.0, 0.0, 0.0]], &[[0.0, 0.0, 1.0]], None, None, 4.0),
+            Err(TsdfIntegrationError::TruncationPolicyMismatch { .. })
+        ));
+        assert_eq!(volume.voxel_count(), before_count);
+        assert_eq!(volume.frame_counter, before_frame);
+        assert!(matches!(
+            volume.integrate_points_world(
+                &[[1.0, 0.0, 0.0]],
+                &[[0.0, 0.0, 1.0]],
+                None,
+                None,
+                f32::NAN
+            ),
+            Err(TsdfIntegrationError::InvalidTruncationVoxels(_))
+        ));
+        assert_eq!(volume.voxel_count(), before_count);
+        assert_eq!(volume.frame_counter, before_frame);
+        assert!(matches!(
+            volume.integrate_points_world(&[[1.0, 0.0, 0.0]], &[[0.0, 0.0, 0.0]], None, None, 2.5),
+            Err(TsdfIntegrationError::InvalidNormal { .. })
+        ));
+        assert_eq!(volume.voxel_count(), before_count);
+        assert_eq!(volume.frame_counter, before_frame);
+    }
+
+    #[test]
+    fn fine_grid_does_not_drop_hits_near_voxel_centers() {
+        for mm in [0.02_f32, 0.05, 0.1, 0.2] {
+            for offset in [-0.51, -0.49, 0.0, 0.49, 0.51] {
+                let mut vol = TsdfVolume::new(mm);
+                let x = offset * f64::from(mm);
+                vol.integrate_points_world(&[[x, x, 0.]], &[[0., 0., 1.]], None, None, 2.)
+                    .unwrap();
+                let mesh = vol.extract_mesh(1.);
+                assert!(!mesh.vertices.is_empty(), "mm={mm} offset={offset}");
+                assert!(mesh.vertices.iter().all(|v| v[2].abs() < 1e-6));
+            }
+        }
+    }
 
     #[test]
     fn tsdf_fuses_flat_surface_and_extracts_mesh() {
@@ -1666,6 +2953,37 @@ mod saturation_tests {
             !center_verts.is_empty(),
             "marker hole at origin should now be bridged with surface vertices"
         );
+        // A retained marker bridge follows the same edit mask as the scan.
+        // It must survive on the part but not reappear after cropping it away.
+        let extract = |support: &[[f32; 3]]| {
+            let mask = vol.build_edit_mask(support, 1.6);
+            vol.extract_mesh_opts(&ExtractOptions {
+                min_weight: 2.,
+                min_obs_frames: 1,
+                min_component_faces: 0,
+                edit_mask: Some(&mask),
+                ..Default::default()
+            })
+        };
+        assert!(
+            extract(&after.vertices)
+                .vertices
+                .iter()
+                .any(|v| v[0].abs() < 1. && v[1].abs() < 1.)
+        );
+        let cut: Vec<_> = after
+            .vertices
+            .iter()
+            .copied()
+            .filter(|v| v[0] >= 8.)
+            .collect();
+        let cropped = extract(&cut);
+        assert!(!cropped.vertices.is_empty());
+        assert!(
+            cropped.vertices.iter().all(|v| v[0] >= 6.),
+            "detached marker fill after cut"
+        );
+        assert_eq!(vol.extract_mesh(2.).vertices, after.vertices);
         for (v, c) in center_verts {
             assert!(
                 v[2].abs() < 0.25,
@@ -1678,6 +2996,123 @@ mod saturation_tests {
                 "filled color should match surrounding ring"
             );
         }
+    }
+
+    #[test]
+    fn marker_normal_rejection_clears_synthetic_voxels_without_counter_drift() {
+        let mut vol = TsdfVolume::new(1.0);
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        for ix in -16..=16 {
+            for iy in -16..=16 {
+                let x = ix as f64;
+                let y = iy as f64;
+                if x * x + y * y <= 6.0 * 6.0 {
+                    continue;
+                }
+                pts.push([x, y, 0.0]);
+                nrms.push([0.0, 0.0, 1.0]);
+            }
+        }
+        for _ in 0..2 {
+            vol.integrate_points(&pts, &nrms, None, &Pose3::identity());
+        }
+
+        let marker = |normal| MarkerHole {
+            center_mm: [0.0, 0.0, 0.0],
+            normal,
+            inner_diameter_mm: 6.0,
+        };
+        let filled = vol.fill_marker_holes(&[marker([0.0, 0.0, 1.0])], 2.0);
+        assert!(filled > 0, "fixture must create synthetic marker fill");
+        assert_eq!(
+            vol.voxel_count,
+            vol.chunks
+                .values()
+                .flatten()
+                .filter(|voxel| voxel.weight > 0.0)
+                .count()
+        );
+        let real_before: Vec<_> = vol
+            .chunks
+            .iter()
+            .flat_map(|(chunk_key, chunk)| {
+                chunk.iter().enumerate().filter_map(move |(index, voxel)| {
+                    (!voxel.synthetic && voxel.weight > 0.0).then_some((
+                        *chunk_key,
+                        index,
+                        voxel.sdf.to_bits(),
+                        voxel.weight.to_bits(),
+                        voxel.residual_ema.to_bits(),
+                        voxel.rgb.map(f32::to_bits),
+                        voxel.last_seen,
+                        voxel.obs_frames,
+                        voxel.view_mask,
+                    ))
+                })
+            })
+            .collect();
+        let mut before = Vec::new();
+        vol.write_snapshot(&mut before).unwrap();
+        TsdfVolume::read_snapshot(before.as_slice()).unwrap();
+
+        assert_eq!(
+            vol.fill_marker_holes(&[marker([0.0, 0.0, -1.0])], 2.0),
+            0,
+            "opposed normal hint must reject the plane and clear stale fill"
+        );
+        let real_after: Vec<_> = vol
+            .chunks
+            .iter()
+            .flat_map(|(chunk_key, chunk)| {
+                chunk.iter().enumerate().filter_map(move |(index, voxel)| {
+                    (!voxel.synthetic && voxel.weight > 0.0).then_some((
+                        *chunk_key,
+                        index,
+                        voxel.sdf.to_bits(),
+                        voxel.weight.to_bits(),
+                        voxel.residual_ema.to_bits(),
+                        voxel.rgb.map(f32::to_bits),
+                        voxel.last_seen,
+                        voxel.obs_frames,
+                        voxel.view_mask,
+                    ))
+                })
+            })
+            .collect();
+        assert_eq!(
+            real_after, real_before,
+            "cleanup must not modify real voxels"
+        );
+        let positive = vol
+            .chunks
+            .values()
+            .flatten()
+            .filter(|voxel| voxel.weight > 0.0)
+            .count();
+        assert_eq!(vol.voxel_count, positive);
+        let mut after = Vec::new();
+        vol.write_snapshot(&mut after).unwrap();
+        TsdfVolume::read_snapshot(after.as_slice()).unwrap();
+
+        // A second rejected evaluation has no synthetic slots left to remove, then a
+        // fresh accepted fill may recreate them and be cleared again without drift.
+        let count_after_clear = vol.voxel_count;
+        assert_eq!(vol.fill_marker_holes(&[marker([0.0, 0.0, -1.0])], 2.0), 0);
+        assert_eq!(vol.voxel_count, count_after_clear);
+        assert!(vol.fill_marker_holes(&[marker([0.0, 0.0, 1.0])], 2.0) > 0);
+        assert_eq!(vol.fill_marker_holes(&[marker([0.0, 0.0, -1.0])], 2.0), 0);
+        assert_eq!(
+            vol.voxel_count,
+            vol.chunks
+                .values()
+                .flatten()
+                .filter(|voxel| voxel.weight > 0.0)
+                .count()
+        );
+        let mut cycled = Vec::new();
+        vol.write_snapshot(&mut cycled).unwrap();
+        TsdfVolume::read_snapshot(cycled.as_slice()).unwrap();
     }
 
     #[test]
@@ -1736,6 +3171,62 @@ mod saturation_tests {
                 "tilted filled vertex {v:?} deviated by {plane_err} mm"
             );
         }
+    }
+
+    #[test]
+    fn metric_noise_rejects_isolated_or_same_frame_but_accepts_supported_fine_hits() {
+        let mut v = TsdfVolume::new(0.1);
+        let hit = Voxel {
+            weight: 1.,
+            obs_frames: 1,
+            last_seen: 7,
+            ..Default::default()
+        };
+        v.set_metric_noise(true);
+        assert!(!v.supported([0; 3], hit, 2., 2));
+        for k in [[1, 0, 0], [0, 1, 0]] {
+            v.insert_voxel(k, hit);
+        }
+        assert!(!v.supported([0; 3], hit, 2., 2));
+        for k in [[1, 0, 0], [0, 1, 0]] {
+            v.insert_voxel(
+                k,
+                Voxel {
+                    last_seen: 8,
+                    ..hit
+                },
+            );
+        }
+        assert!(v.supported([0; 3], hit, 2., 2));
+        for k in [[1, 0, 0], [0, 1, 0]] {
+            v.insert_voxel(
+                k,
+                Voxel {
+                    last_seen: 8,
+                    weight: 0.001,
+                    ..hit
+                },
+            );
+        }
+        assert!(!v.supported([0; 3], hit, 2., 2));
+        v.set_metric_noise(false);
+        assert!(!v.supported([0; 3], hit, 2., 2));
+    }
+
+    #[test]
+    fn metric_noise_area_not_triangle_count() {
+        let mut mesh = TsdfMesh::default();
+        mesh.vertices = vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [2., 0., 0.],
+            [2.01, 0., 0.],
+            [2., 0.01, 0.],
+        ];
+        mesh.indices = vec![[0, 1, 2], [3, 4, 5]];
+        mesh.filter_metric_islands();
+        assert_eq!(mesh.indices.len(), 1);
     }
 
     #[test]
@@ -1888,7 +3379,10 @@ mod saturation_tests {
 
     #[test]
     fn fill_marker_holes_dirty_updates_live_and_real_scans_override_synthetic() {
-        assert_eq!(std::mem::size_of::<Voxel>(), 32);
+        // 36 bytes = 32-byte core (sdf/weight/residual/rgb/last_seen/obs_frames/synthetic)
+        // + 4-byte view-direction mask. Pinned so accidental quality-field regressions
+        // that bloat the hot-path integration memory surface in tests.
+        assert_eq!(std::mem::size_of::<Voxel>(), 36);
 
         let mut vol = TsdfVolume::new(1.0);
         let mut pts = Vec::new();
@@ -1922,6 +3416,10 @@ mod saturation_tests {
             .get_voxel([0, 0, 0])
             .expect("center voxel should be filled");
         assert!(center_vox.synthetic);
+        assert_eq!(
+            center_vox.obs_frames, 0,
+            "fill is renderable but unmeasured"
+        );
 
         // Drain dirty chunks; repeated dirty fill with no new scans is a no-op.
         let dirty = vol.take_dirty_chunks();
@@ -1957,7 +3455,8 @@ mod saturation_tests {
             }
         }
         for _ in 0..2 {
-            vol.integrate_points_world(&pts, &nrms, None, 2.5);
+            vol.integrate_points_world(&pts, &nrms, None, None, 2.5)
+                .unwrap();
         }
 
         let filled = vol.fill_marker_holes(
@@ -2013,6 +3512,7 @@ mod saturation_tests {
                 rgb: [128.0; 3],
                 last_seen: 1,
                 obs_frames: 2,
+                view_mask: 0,
                 synthetic: true,
             },
         );

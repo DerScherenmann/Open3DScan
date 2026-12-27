@@ -1,0 +1,4 @@
+numpy==2.5.5
+scipy==1.18.1
+libigl==2.6.3
+fast-simplification==0.2.0

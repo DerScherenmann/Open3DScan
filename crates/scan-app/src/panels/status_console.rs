@@ -110,6 +110,23 @@ impl StatusConsolePanel {
             });
         });
 
+        if let Some(report) = &snap.capture_integrity_report {
+            egui::CollapsingHeader::new("Capture Integrity Report")
+                .id_salt("console_capture_integrity")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("console_capture_report_scroll")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(report).monospace().size(11.0));
+                        });
+                    if ui.small_button("Copy Integrity Report").clicked() {
+                        ui.ctx().copy_text(report.clone());
+                    }
+                });
+        }
+
         if let Some(job) = &snap.active_job {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -119,12 +136,15 @@ impl StatusConsolePanel {
                         .strong()
                         .color(ACCENT_CYAN),
                 );
-                let frac = job.fraction.unwrap_or(0.5);
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .desired_height(14.0)
-                        .show_percentage(),
-                );
+                if let Some(frac) = job.fraction {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_height(14.0)
+                            .show_percentage(),
+                    );
+                } else {
+                    ui.spinner();
+                }
             });
         }
 
@@ -185,5 +205,21 @@ fn copy_to_linux_clipboard(text: &str) {
             let _ = child.wait();
             return;
         }
+    }
+}
+#[cfg(test)]
+mod capture_report_tests {
+    use super::*;
+    #[test]
+    fn headless_console_exposes_capture_integrity_report() {
+        let mut panel = StatusConsolePanel::default();
+        let ctx = egui::Context::default();
+        let snap = AppStateSnapshot {
+            capture_integrity_report: Some("RawRecordReplay: PASS; RGB: MISSING".into()),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.ui(ui, &snap));
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::epaint::Shape::Text(t) if t.galley.text().contains("RawRecordReplay: PASS; RGB: MISSING"))));
     }
 }

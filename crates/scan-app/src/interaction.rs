@@ -3,6 +3,8 @@
 
 use egui::Color32;
 use scan_api::SceneNodeId;
+mod surface;
+pub(crate) use surface::axis_name;
 
 /// A 3D point picked by clicking a marker or surface point in the viewport.
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +25,9 @@ pub enum SinglePickMode {
     SelectMarkers,
     /// Click up to 3 points or markers to define the X-Z base plane in Coordinate System Align.
     CoordThreePoint,
+    /// Single or staged surface picks; surface.plane selects a datum fit.
+    MetrologyCyl,
+    PrecisionWall,
 }
 
 /// State for the split-screen two-scan marker/point-pair alignment workflow.
@@ -99,15 +104,59 @@ pub fn pair_color(index: usize) -> Color32 {
     PALETTE[index % PALETTE.len()]
 }
 
+#[cfg(feature = "experimental-t14")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VoxelDisplay {
+    #[default]
+    Off,
+    Reference,
+    Reconstructed,
+    Live,
+}
+
+/// Parameters the viewport pick sends with a cylinder measurement seed
+/// (AP 1b first slice). Owned by the metrology panel, consumed one-shot by
+/// the click.
+#[derive(Debug, Clone, Copy)]
+pub struct MetrologyPickParams {
+    /// Sigma-exclusion factor of the final fit (0 = use all points).
+    pub sigma_factor: f32,
+    /// Hold the radius at this nominal value (mm), e.g. a reamed bore.
+    pub held_radius_mm: Option<f32>,
+    /// Axial evaluation window `[inset_lo, inset_hi]` in mm from the
+    /// region's two axial ends (excludes chamfer, counterbore, bottom).
+    pub window_inset_mm: Option<[f32; 2]>,
+}
+
+impl Default for MetrologyPickParams {
+    fn default() -> Self {
+        Self {
+            sigma_factor: 0.0,
+            held_radius_mm: None,
+            window_inset_mm: None,
+        }
+    }
+}
+
 /// Shared interactive state between workflow panels (`EditPanel`, `AlignPanel`) and `ViewportWidget`.
 #[derive(Debug, Default)]
 pub struct ViewportInteraction {
+    pub(crate) surface: surface::SurfacePick,
+    pub(crate) hole_tool: crate::hole_tool::HoleTool,
+    #[cfg(feature = "experimental-t14")]
+    pub voxel_display: VoxelDisplay,
+    #[cfg(feature = "experimental-t14")]
+    pub focus_voxels: bool,
     pub single_pick_mode: SinglePickMode,
+    pub precision_overlay: Option<(scan_api::PrecisionRecipe, bool)>,
+    pub feature_overlay: Option<(scan_api::FeatureRecipe, bool, Option<usize>)>,
     pub floor_pick_points: Vec<PickedPoint>,
     pub floor_flip_normal: bool,
     pub selected_markers: Vec<usize>,
     pub coord_pick_points: Vec<PickedPoint>,
     pub coord_flip_up: bool,
+    /// Parameters sent with the next metrology cylinder seed click.
+    pub metrology_pick_params: MetrologyPickParams,
     /// Optional live transform preview `(target_node, preview_mat4)` while dragging Coord Align sliders.
     pub preview_transform: Option<(SceneNodeId, [[f32; 4]; 4])>,
     /// Force coordinate grid & X/Y/Z axes visible (e.g. during Coordinate System alignment).

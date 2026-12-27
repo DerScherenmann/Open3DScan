@@ -21,6 +21,7 @@ impl ViewportWidget {
         backend: &dyn ScannerBackend,
         snap: &AppStateSnapshot,
         interaction: &mut ViewportInteraction,
+        shading: ShadingMode,
     ) -> Rect {
         self.split_left_pane
             .ensure_initialized(render_state, 400, 600);
@@ -66,6 +67,7 @@ impl ViewportWidget {
             backend,
             snap,
             interaction.split_align.left_node,
+            shading,
             snap_to_markers,
             self.show_markers,
             true,
@@ -86,6 +88,7 @@ impl ViewportWidget {
             backend,
             snap,
             interaction.split_align.right_node,
+            shading,
             snap_to_markers,
             self.show_markers,
             false,
@@ -142,6 +145,7 @@ fn render_split_pane(
     backend: &dyn ScannerBackend,
     snap: &AppStateSnapshot,
     node_id: Option<SceneNodeId>,
+    shading: ShadingMode,
     snap_to_markers: bool,
     show_markers: bool,
     is_left: bool,
@@ -151,7 +155,7 @@ fn render_split_pane(
 ) -> Option<PickedPoint> {
     let aspect = rect.width() / rect.height().max(1.0);
     let response = ui.interact(rect, egui::Id::unique(id_salt), Sense::click_and_drag());
-    pane.handle_camera_input(ui, &response);
+    pane.handle_camera_input(ui, &response, false);
 
     let node = node_id.and_then(|id| snap.scene.iter().find(|n| n.id == id));
     let local_markers = node_id
@@ -165,11 +169,6 @@ fn render_split_pane(
         )
     } else {
         (Vec::new(), Vec::new())
-    };
-    let shading = if snap.shading_mode == ShadingMode::ScanQuality {
-        ShadingMode::Solid
-    } else {
-        snap.shading_mode
     };
 
     pane.render_into_rect(

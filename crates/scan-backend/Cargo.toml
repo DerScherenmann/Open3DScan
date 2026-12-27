@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Preserved checkpoint only. Not part of the capture-first release candidate.
+experimental-t14 = []
+
+[[example]]
+name = "reconstruct_precision"
+required-features = ["experimental-t14"]
+
 [dependencies]
+flate2 = "1.1.11"
 pollster = "1.0"
 scan-api = { path = "../scan-api" }
 scan-cal = { path = "../scan-cal" }
@@ -13,3 +23,5 @@ scan-driver = { path = "../scan-driver" }
 scan-geom = { path = "../scan-geom" }
 scan-io = { path = "../scan-io" }
 scan-slam = { path = "../scan-slam" }
+serde_json = "1.0.154"
+sha2 = "0.10"

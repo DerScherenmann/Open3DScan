@@ -168,9 +168,20 @@ impl<M: RelocMatch> RelocTracker<M> {
 /// Hand-repositioning continuity constraint between a pending pose and its
 /// re-verification: bounded translation jump and rotation jump.
 fn poses_continuous(cand: &Pose3, m: &Pose3, tuning: &RelocTuning) -> bool {
-    let d = [m.t[0] - cand.t[0], m.t[1] - cand.t[1], m.t[2] - cand.t[2]];
-    let dt_mm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if dt_mm > tuning.max_dt_mm {
+    let d_cam = [m.t[0] - cand.t[0], m.t[1] - cand.t[1], m.t[2] - cand.t[2]];
+    let dt_cam = (d_cam[0] * d_cam[0] + d_cam[1] * d_cam[1] + d_cam[2] * d_cam[2]).sqrt();
+    // Also evaluate displacement at working-distance pivot (275 mm) so rotating a turntable
+    // around the scanned object does not trigger a false translation jump from camera lever arm.
+    let pivot = [0.0, 0.0, 275.0];
+    let p_cand = cand.transform_point(pivot);
+    let p_m = m.transform_point(pivot);
+    let d_piv = [
+        p_m[0] - p_cand[0],
+        p_m[1] - p_cand[1],
+        p_m[2] - p_cand[2],
+    ];
+    let dt_piv = (d_piv[0] * d_piv[0] + d_piv[1] * d_piv[1] + d_piv[2] * d_piv[2]).sqrt();
+    if dt_cam.min(dt_piv) > tuning.max_dt_mm {
         return false;
     }
     let trace_rel = (0..3)

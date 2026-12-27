@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use scan_api::{DiscoveredScannerInfo, ScanMode, ScannerCapabilities, ScannerId, TrackingMode};
 use scan_cal::ScannerCalibration;
-use scan_cal::orbbec_flash::{nir_stereo_calibration, parse_laser_flash_blob};
+use scan_cal::orbbec_flash::{nir_stereo_calibration, parse_imu_calib_blob, parse_laser_flash_blob};
 
 use crate::traits::{
     CameraNode, CameraRole, CaptureRecord, DiscoveredScanner, EmitterState, RecordSink,
@@ -23,10 +23,11 @@ use crate::traits::{
 };
 use crate::transport::hid::{ButtonEvent, HidImu, ImuSample};
 use crate::transport::orbbec_xu::{
+    PROP_ACCEL_FULL_SCALE, PROP_ACCEL_ODR, PROP_ACCEL_SWITCH, PROP_EMITTER_DRIVE_MIN, PROP_RAW_IMU_CALIB,
     OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_BUTTON_LED, PROP_EMITTER_ENABLE, PROP_IR_LED_ENABLE,
-    PROP_LASER_ENABLE, PROP_LASER_EXPOSURE, PROP_LASER_STREAM_SYNC, PROP_LASER_STROBE,
-    PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE, PROP_SYNC_CONFIG, PROP_VERSION_INFO,
-    PROP_WHITE_LED_LEVEL, RingLedState, WorkMode,
+    PROP_LASER_ENABLE, PROP_LASER_ENABLE_V14, PROP_LASER_EXPOSURE, PROP_LASER_STREAM_SYNC,
+    PROP_LASER_STROBE, PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE, PROP_SYNC_CONFIG,
+    PROP_VERSION_INFO, PROP_WHITE_LED_LEVEL, RingLedState, WorkMode, emitter_result,
 };
 use crate::transport::rle::decode_mjpg_gray;
 use crate::transport::texture::{RgbKeyframe, yuyv_to_rgb8};
@@ -125,32 +126,29 @@ impl ScannerDriver for OrbbecFamilyDriver {
     }
 
     fn probe(&self, usb: &UsbDeviceInfo) -> io::Result<DiscoveredScanner> {
-        let cameras = self.map_cameras(usb);
-        let hidraw_path = self
-            .spec
-            .hid_interface
-            .and_then(|iface| usb.hid_for_interface(iface))
-            .map(|h| h.dev_path.clone());
-
-        let mut firmware_version = "—".to_string();
-        let mut hardware_version = "—".to_string();
-        let mut sdk_version = "—".to_string();
-
-        if let Some(ir1) = cameras.iter().find(|c| c.role == CameraRole::Ir1)
+        let mut dev = self.describe(usb);
+        if let Some(ir1) = dev.camera(CameraRole::Ir1)
             && let Ok(xu) = XuHandle::open(&ir1.dev_path)
         {
             let client = OrbbecXuClient::with_unit(&xu, self.spec.xu_unit_id);
             if let Ok(ver) = client.get_struct(PROP_VERSION_INFO) {
-                firmware_version = cstr(&ver[..ver.len().min(16)]);
+                dev.firmware_version = cstr(&ver[..ver.len().min(16)]);
                 if ver.len() >= 32 {
-                    hardware_version = cstr(&ver[16..32]);
+                    dev.hardware_version = cstr(&ver[16..32]);
                 }
                 if ver.len() >= 48 {
-                    sdk_version = cstr(&ver[32..48]);
+                    dev.sdk_version = cstr(&ver[32..48]);
                 }
             }
         }
+        Ok(dev)
+    }
 
+    fn describe(&self, usb: &UsbDeviceInfo) -> DiscoveredScanner {
+        let cameras = self.map_cameras(usb);
+        let hidraw_path = self.spec.hid_interface
+            .and_then(|iface| usb.hid_for_interface(iface))
+            .map(|h| h.dev_path.clone());
         let product_name = if usb.product.is_empty() {
             self.spec.display_name.to_string()
         } else if usb.manufacturer.is_empty() {
@@ -159,7 +157,7 @@ impl ScannerDriver for OrbbecFamilyDriver {
             format!("{} {}", usb.manufacturer, usb.product)
         };
 
-        Ok(DiscoveredScanner {
+        DiscoveredScanner {
             info: DiscoveredScannerInfo {
                 id: ScannerId(usb.stable_id()),
                 driver_id: self.spec.driver_id.clone(),
@@ -171,10 +169,10 @@ impl ScannerDriver for OrbbecFamilyDriver {
             usb: usb.clone(),
             cameras,
             hidraw_path,
-            firmware_version,
-            hardware_version,
-            sdk_version,
-        })
+            firmware_version: "—".into(),
+            hardware_version: "—".into(),
+            sdk_version: "—".into(),
+        }
     }
 
     fn load_calibration(
@@ -194,6 +192,19 @@ impl ScannerDriver for OrbbecFamilyDriver {
         let xu = XuHandle::open(&ir1.dev_path).map_err(|e| e.to_string())?;
         let client = OrbbecXuClient::with_unit(&xu, self.spec.xu_unit_id);
 
+        // Factory IMU calibration (prop 4036). Non-fatal: devices without a parseable
+        // blob fall back to the integrator's online gyro-bias learning.
+        let imu_raw = client.read_raw_data(PROP_RAW_IMU_CALIB).ok();
+        let imu = imu_raw
+            .as_ref()
+            .and_then(|raw| {
+                parse_imu_calib_blob(raw)
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+            })
+            .map(|p| p.to_imu_calibration())
+            .unwrap_or_default();
+
         if mode_spec.work_mode != WorkMode::LaserLines {
             let params = client
                 .read_raw_data(PROP_RAW_BASELINE)
@@ -201,21 +212,28 @@ impl ScannerDriver for OrbbecFamilyDriver {
             let table = client
                 .read_raw_data(PROP_RAW_CALIB_TABLE)
                 .map_err(|e| e.to_string())?;
-            let calibration =
+            let mut calibration =
                 nir_stereo_calibration(&params, &table, mode_spec.width, mode_spec.height)?;
-            Ok((
-                calibration,
-                vec![(PROP_RAW_BASELINE, params), (PROP_RAW_CALIB_TABLE, table)],
-            ))
+            calibration.imu = imu;
+            let mut records = vec![(PROP_RAW_BASELINE, params), (PROP_RAW_CALIB_TABLE, table)];
+            if let Some(raw) = imu_raw {
+                records.push((PROP_RAW_IMU_CALIB, raw));
+            }
+            Ok((calibration, records))
         } else {
             let blob = client
                 .read_flash(self.spec.laser_flash_addr, self.spec.laser_flash_len)
                 .map_err(|e| e.to_string())?;
-            let calibration = parse_laser_flash_blob(&blob)?
+            let mut calibration = parse_laser_flash_blob(&blob)?
                 .into_iter()
                 .next()
                 .ok_or_else(|| "missing laser calibration".to_string())?;
-            Ok((calibration, vec![(self.spec.laser_flash_addr, blob)]))
+            calibration.imu = imu;
+            let mut records = vec![(self.spec.laser_flash_addr, blob)];
+            if let Some(raw) = imu_raw {
+                records.push((PROP_RAW_IMU_CALIB, raw));
+            }
+            Ok((calibration, records))
         }
     }
 
@@ -224,6 +242,11 @@ impl ScannerDriver for OrbbecFamilyDriver {
         dev: &DiscoveredScanner,
         cfg: SessionConfig,
     ) -> io::Result<Box<dyn ScannerSession>> {
+        self.start_session_cancellable(dev, cfg, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn start_session_cancellable(&self, dev: &DiscoveredScanner, cfg: SessionConfig, stop: Arc<AtomicBool>) -> io::Result<Box<dyn ScannerSession>> {
+        ensure_running(&stop)?;
         if !self.spec.verified {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -242,7 +265,7 @@ impl ScannerDriver for OrbbecFamilyDriver {
                 ),
             )
         })?;
-        let session = OrbbecSession::start(dev, &self.spec, mode_spec, cfg)?;
+        let session = OrbbecSession::start(dev, &self.spec, mode_spec, cfg, stop)?;
         Ok(Box::new(session))
     }
 
@@ -286,16 +309,55 @@ enum UsbCtrlCmd {
     ExposureUs(u32),
     Gain(u32),
     LedLevel(u8),
+    WhiteLedLevel(u8),
     Stop,
+}
+
+fn control_result(health: &Mutex<SessionHealth>, operation: &str, result: io::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            health.lock().unwrap().recording_error.get_or_insert_with(|| format!("USB control {operation} failed: {error}"));
+            false
+        }
+    }
+}
+
+fn ensure_running(stop: &AtomicBool) -> io::Result<()> {
+    if stop.load(Ordering::Acquire) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "Capture stopped"))
+    } else {
+        Ok(())
+    }
+}
+
+fn await_usb_control(rx: &mpsc::Receiver<UsbCtrlCmd>, stop: &AtomicBool) -> Option<UsbCtrlCmd> {
+    while !stop.load(Ordering::Acquire) {
+        match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+            Ok(cmd) => return (!stop.load(Ordering::Acquire)).then_some(cmd),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {},
+        }
+    }
+    None
 }
 
 struct OrbbecSession {
     stop: Arc<AtomicBool>,
+    finalized: bool,
+    emitter_io: Arc<Mutex<()>>,
+    emitter_off_confirmed: Arc<AtomicBool>,
     ir1_dev_path: PathBuf,
     xu_unit_id: u8,
     work_mode: WorkMode,
+    /// Parsed firmware version `(major, minor, patch)` from `dev.info.firmware_version`.
+    /// Gates FW-specific prop behavior: the legacy laser-enable prop (239) is only
+    /// written on FW < 1.5 — FW 1.5+ uses the owner's `PROP_LASER_ENABLE_V14` (152) only.
+    fw: (u32, u32, u32),
+    drive_policy: bool,
     enable_blue_markers: bool,
-    enable_white_leds: bool,
+    white_led_level: Arc<AtomicU8>,
+    stream_synced: AtomicBool,
     imu_rx: Receiver<(SessionPacket, Instant)>,
     rx: Receiver<(SessionPacket, Instant)>,
     buttons: Receiver<(ButtonEvent, Instant)>,
@@ -310,20 +372,166 @@ fn send_packet(
     tx: &mpsc::SyncSender<(SessionPacket, Instant)>,
     health: &Mutex<SessionHealth>,
     packet: SessionPacket,
+    rejection: Option<(&SharedSink, u8, u32, i64)>,
 ) {
     if tx.try_send((packet, Instant::now())).is_err() {
         health.lock().unwrap().dropped_packets += 1;
+        if let Some((sink, stream, sequence, timestamp_us)) = rejection {
+            // Reason 3 is downstream queue backpressure; the original survives.
+            reject_frame(sink, health, stream, sequence, timestamp_us, 3);
+        }
     }
 }
 
 fn record(sink: &SharedSink, health: &Mutex<SessionHealth>, rec: CaptureRecord) {
+    record_batch(sink, health, [rec]);
+}
+
+fn record_batch(
+    sink: &SharedSink,
+    health: &Mutex<SessionHealth>,
+    records: impl IntoIterator<Item = CaptureRecord>,
+) {
     let mut sink = sink.lock().unwrap();
-    if let Some(writer) = sink.as_mut()
-        && let Err(e) = writer(rec)
-    {
-        health.lock().unwrap().recording_error = Some(format!("Raw recording stopped: {e}"));
-        *sink = None;
+    if let Some(writer) = sink.as_mut() {
+        for rec in records {
+            if let Err(e) = writer(rec) {
+                health.lock().unwrap().recording_error =
+                    Some(format!("Raw recording stopped: {e}"));
+                *sink = None;
+                break;
+            }
+        }
     }
+}
+
+/// Submit originals before every validation/preview operation. Timing kind 13
+/// keeps kernel timestamps distinct from receipt time and marks exposure time
+/// unavailable (schema flags bit 1 is deliberately clear).
+fn record_camera_frame(
+    sink: &SharedSink,
+    health: &Mutex<SessionHealth>,
+    kind: u8,
+    frame: &crate::transport::v4l2::CapturedFrame,
+) -> bool {
+    if sink.lock().unwrap().is_some() {
+        let original = CaptureRecord {
+            kind,
+            width: frame.format.width as u16,
+            height: frame.format.height as u16,
+            fourcc: frame.format.pixelformat,
+            sequence: frame.sequence,
+            timestamp_us: frame.timestamp_us,
+            payload: frame.data.clone(),
+        };
+        let mut payload = vec![1, kind, 1, 0];
+        payload.extend_from_slice(&frame.sequence.to_le_bytes());
+        payload.extend_from_slice(&frame.host_receipt_us.to_le_bytes());
+        payload.extend_from_slice(&frame.timestamp_us.to_le_bytes());
+        payload.extend_from_slice(&frame.transport_flags.to_le_bytes());
+        let timing = CaptureRecord {
+            kind: 13,
+            width: 0,
+            height: 0,
+            fourcc: 0,
+            sequence: frame.sequence,
+            timestamp_us: frame.host_receipt_us,
+            payload,
+        };
+        // A stop/detach cannot split the original and its timing companion.
+        record_batch(sink, health, [original, timing]);
+    }
+    if frame.transport_flags & 0x40 != 0 || frame.data.is_empty() {
+        reject_frame(sink, health, kind, frame.sequence, frame.host_receipt_us, 1);
+        return false;
+    }
+    true
+}
+
+// V4L2 can return many tiny, invalid buffers in a single camera period.
+// Only advance on decoded images, never on a sequence number or host receipt.
+#[derive(Default)]
+struct Ir1Cadence(Option<i64>);
+
+impl Ir1Cadence {
+    fn observe(&mut self, timestamp_us: i64, fps: u32) -> u64 {
+        let previous = self.0;
+        self.0 = (timestamp_us > 0).then_some(timestamp_us);
+        let Some(last) = previous.filter(|&t| t < timestamp_us) else { return 0 };
+        let elapsed = (timestamp_us - last) as u64;
+        let periods = elapsed.saturating_mul(u64::from(fps)).saturating_add(500_000) / 1_000_000;
+        periods.saturating_sub(1)
+    }
+}
+
+fn decode_camera_gray(
+    sink: &SharedSink,
+    health: &Mutex<SessionHealth>,
+    stream: u8,
+    frame: &crate::transport::v4l2::CapturedFrame,
+) -> Option<Vec<u8>> {
+    // Laser IR2 carries JPEG, not the byte-swapped IR1 codec. A fragment
+    // must not be interpreted as RLE or joined to the next sequence.
+    let result = if stream == 2 && frame.format.pixelformat == FOURCC_MJPG
+        && (frame.format.width, frame.format.height) == (1920, 1200)
+        && !frame.data.starts_with(&[0xff, 0xd8, 0xff])
+    {
+        Err(format!("missing JPEG header ({} bytes)", frame.data.len()))
+    } else if frame.format.pixelformat == FOURCC_MJPG {
+        decode_mjpg_gray(
+            &frame.data,
+            frame.format.width as usize,
+            frame.format.height as usize,
+        )
+    } else if frame.data.len() == (frame.format.width * frame.format.height) as usize {
+        Ok(frame.data.clone())
+    } else {
+        Err("incorrect GREY frame length".into())
+    };
+    match result {
+        Ok(gray) => Some(gray),
+        Err(error) => {
+            reject_frame(
+                sink,
+                health,
+                stream,
+                frame.sequence,
+                frame.host_receipt_us,
+                0,
+            );
+            let mut health = health.lock().unwrap();
+            health.decode_errors += 1;
+            health.last_decode_error = Some(format!("IR{stream} #{}: {error}", frame.sequence));
+            None
+        }
+    }
+}
+
+fn reject_frame(
+    sink: &SharedSink,
+    health: &Mutex<SessionHealth>,
+    stream: u8,
+    sequence: u32,
+    timestamp_us: i64,
+    reason: u16,
+) {
+    health.lock().unwrap().rejected_frames += 1;
+    let mut payload = vec![stream];
+    payload.extend_from_slice(&sequence.to_le_bytes());
+    payload.extend_from_slice(&reason.to_le_bytes());
+    record(
+        sink,
+        health,
+        CaptureRecord {
+            kind: 12,
+            width: 0,
+            height: 0,
+            fourcc: 0,
+            sequence,
+            timestamp_us,
+            payload,
+        },
+    );
 }
 
 impl OrbbecSession {
@@ -332,7 +540,13 @@ impl OrbbecSession {
         spec: &OrbbecScannerSpec,
         mode_spec: ModeSpec,
         cfg: SessionConfig,
+        stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        // Validate before even opening an XU handle: no mode/emitter writes on rejection.
+        let (enable_white_leds, stream_rgb) = rgb_capture_policy(
+            mode_spec.work_mode, cfg.enable_rgb, cfg.tracking_mode,
+            spec.capabilities.has_rgb && dev.camera(CameraRole::Rgb).is_some(),
+        )?;
         let ir1_path = dev
             .camera(CameraRole::Ir1)
             .ok_or_else(|| io::Error::other("IR1 camera missing"))?
@@ -340,19 +554,22 @@ impl OrbbecSession {
             .clone();
         let xu = XuHandle::open(&ir1_path)?;
         let client = OrbbecXuClient::with_unit(&xu, spec.xu_unit_id);
-        let stop = Arc::new(AtomicBool::new(false));
         let (imu_tx, imu_rx) = mpsc::sync_channel(2048);
         // Keep the camera packet queue tightly bounded (~240 ms max at 50 fps) so slow
         // reconstruction frames never build a multi-second / gigabyte FIFO backlog.
-        let (tx, rx) = mpsc::sync_channel(24);
+        let (tx, rx) = mpsc::sync_channel(64);
         let (button_tx, buttons) = mpsc::channel();
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<UsbCtrlCmd>(32);
         let ctrl_settle_until_us = Arc::new(AtomicI64::new(0));
 
-        let enable_blue_markers = cfg.tracking_mode == TrackingMode::Marker;
-        let enable_white_leds = cfg.enable_rgb || cfg.tracking_mode == TrackingMode::Texture;
-        let stream_rgb =
-            enable_white_leds && spec.capabilities.has_rgb && dev.camera(CameraRole::Rgb).is_some();
+        let auto_markers = cfg.tracking_mode == TrackingMode::Marker;
+        let enable_blue_markers = if cfg.scan_mode == ScanMode::BlueLaser7Line
+            && dev.info.driver_id == "creality-raptor"
+        {
+            cfg.blue_marker_light.unwrap_or(auto_markers)
+        } else {
+            auto_markers
+        };
 
         let ir2_path = dev
             .camera(CameraRole::Ir2)
@@ -360,13 +577,23 @@ impl OrbbecSession {
             .dev_path
             .clone();
 
+        // The upstream drive sequence and dual-GREY timing were measured on FW 1.5.7.
+        // Do not change the separately tested 1.4.8/1.5.9 transport and marker controls.
+        let fw = OrbbecXuClient::parse_fw_version(&dev.firmware_version);
+        let drive_policy = fw == (1, 5, 7) && dev.info.driver_id == "creality-raptor";
         let mut session = Self {
             stop,
+            finalized: false,
+            emitter_io: Default::default(),
+            emitter_off_confirmed: Default::default(),
             ir1_dev_path: ir1_path.clone(),
             xu_unit_id: spec.xu_unit_id,
             work_mode: mode_spec.work_mode,
+            fw,
+            drive_policy,
             enable_blue_markers,
-            enable_white_leds,
+            white_led_level: Arc::new(AtomicU8::new(u8::from(enable_white_leds))),
+            stream_synced: AtomicBool::new(true),
             imu_rx,
             rx,
             buttons,
@@ -387,6 +614,10 @@ impl OrbbecSession {
             let ir2_ctrl = ir2_path.clone();
             let unit_id = spec.xu_unit_id;
             let settle_us: i64 = if mode_spec.fps <= 30 { 140_000 } else { 90_000 };
+            let health = Arc::clone(&session.health);
+            let stop = session.stop.clone();
+            let emitter_io = session.emitter_io.clone();
+            let confirmed = session.emitter_off_confirmed.clone();
             session.workers.push(
                 thread::Builder::new()
                     .name("raptor-usb-ctrl".into())
@@ -394,46 +625,53 @@ impl OrbbecSession {
                         let mut xu_handle: Option<XuHandle> = None;
                         let mut ir1_cam: Option<V4l2Camera> = None;
                         let mut ir2_cam: Option<V4l2Camera> = None;
-                        while let Ok(first) = ctrl_rx.recv() {
+                        while let Some(first) = await_usb_control(&ctrl_rx, &stop) {
                             let mut latest_exp = None;
                             let mut latest_gain = None;
                             let mut latest_led = None;
+                            let mut latest_white_led = None;
                             let mut stop_now = false;
                             let mut apply = |cmd: UsbCtrlCmd| match cmd {
                                 UsbCtrlCmd::ExposureUs(us) => latest_exp = Some(us),
                                 UsbCtrlCmd::Gain(g) => latest_gain = Some(g),
                                 UsbCtrlCmd::LedLevel(lvl) => latest_led = Some(lvl),
+                                UsbCtrlCmd::WhiteLedLevel(lvl) => latest_white_led = Some(lvl),
                                 UsbCtrlCmd::Stop => stop_now = true,
                             };
                             apply(first);
                             while let Ok(next) = ctrl_rx.try_recv() {
                                 apply(next);
                             }
-                            if stop_now {
+                            if stop_now || stop.load(Ordering::Acquire) {
                                 break;
                             }
                             let mut exp_wrote = false;
                             if let Some(us) = latest_exp {
                                 if !laser_mode {
-                                    // NIR speckle modes expose sensor exposure via V4L2
-                                    // `exposure_time_absolute` (100..=3000 µs) on IR1; IR2 slaves.
+                                    // NIR speckle modes expose sensor exposure via
+                                    // V4L2 `exposure_time_absolute` (100..=3000 µs)
+                                    // on IR1; IR2 slaves. Prop 2026 (emitter drive)
+                                    // is written once at session init only — the
+                                    // same mid-session re-latch hazard applies.
                                     if ir1_cam.is_none() {
-                                        ir1_cam = V4l2Camera::open(&ir1_ctrl).ok();
+                                        ir1_cam = V4l2Camera::open(&ir1_ctrl).map_err(|error| { control_result(&health, "IR1 control open", Err(error)); }).ok();
                                     }
                                     if let Some(ref c1) = ir1_cam {
-                                        if c1.set_exposure_absolute(us.clamp(100, 3000)).is_ok() {
+                                        if control_result(&health, "IR1 exposure", c1.set_exposure_absolute(us.clamp(100, 3000))) {
                                             exp_wrote = true;
                                         } else {
                                             ir1_cam = None;
                                         }
                                     }
                                 }
-                                if xu_handle.is_none() {
-                                    xu_handle = XuHandle::open(&ir1_ctrl).ok();
+                                let write_drive = laser_mode || !drive_policy;
+                                if write_drive && xu_handle.is_none() {
+                                    xu_handle = XuHandle::open(&ir1_ctrl).map_err(|error| { control_result(&health, "XU control open", Err(error)); }).ok();
                                 }
-                                if let Some(ref xu) = xu_handle {
+                                if write_drive && let Some(ref xu) = xu_handle {
                                     let c = OrbbecXuClient::with_unit(xu, unit_id);
-                                    if c.set_int(PROP_LASER_EXPOSURE, us as i32).is_ok() {
+                                    let us = if drive_policy { us.max(PROP_EMITTER_DRIVE_MIN) } else { us };
+                                    if control_result(&health, "XU exposure", c.set_int(PROP_LASER_EXPOSURE, us as i32)) {
                                         if laser_mode {
                                             exp_wrote = true;
                                         }
@@ -444,29 +682,43 @@ impl OrbbecSession {
                             }
                             if let Some(g) = latest_gain {
                                 if ir1_cam.is_none() {
-                                    ir1_cam = V4l2Camera::open(&ir1_ctrl).ok();
+                                    ir1_cam = V4l2Camera::open(&ir1_ctrl).map_err(|error| { control_result(&health, "IR1 control open", Err(error)); }).ok();
                                 }
                                 if let Some(ref c1) = ir1_cam
-                                    && c1.set_gain(g).is_err()
+                                    && !control_result(&health, "IR1 gain", c1.set_gain(g))
                                 {
                                     ir1_cam = None;
                                 }
                                 if ir2_cam.is_none() {
-                                    ir2_cam = V4l2Camera::open(&ir2_ctrl).ok();
+                                    ir2_cam = V4l2Camera::open(&ir2_ctrl).map_err(|error| { control_result(&health, "IR2 control open", Err(error)); }).ok();
                                 }
                                 if let Some(ref c2) = ir2_cam
-                                    && c2.set_gain(g).is_err()
+                                    && !control_result(&health, "IR2 gain", c2.set_gain(g))
                                 {
                                     ir2_cam = None;
                                 }
                             }
                             if let Some(lvl) = latest_led {
                                 if xu_handle.is_none() {
-                                    xu_handle = XuHandle::open(&ir1_ctrl).ok();
+                                    xu_handle = XuHandle::open(&ir1_ctrl).map_err(|error| { control_result(&health, "XU control open", Err(error)); }).ok();
                                 }
                                 if let Some(ref xu) = xu_handle {
                                     let c = OrbbecXuClient::with_unit(xu, unit_id);
-                                    if c.set_int(PROP_LED_LEVEL, i32::from(lvl.min(6))).is_err() {
+                                    if !control_result(&health, "ring LED", c.set_int(PROP_LED_LEVEL, i32::from(lvl.min(6)))) {
+                                        xu_handle = None;
+                                    }
+                                }
+                            }
+                            if let Some(lvl) = latest_white_led {
+                                if xu_handle.is_none() {
+                                    xu_handle = XuHandle::open(&ir1_ctrl).map_err(|error| { control_result(&health, "XU control open", Err(error)); }).ok();
+                                }
+                                if let Some(ref xu) = xu_handle {
+                                    let c = OrbbecXuClient::with_unit(xu, unit_id);
+                                    let v = i32::from(lvl.min(4));
+                                    if !control_result(&health, "white LED", c.set_int(PROP_WHITE_LED_LEVEL, v))
+                                        || !control_result(&health, "IR LED", c.set_int(PROP_IR_LED_ENABLE, i32::from(v > 0)))
+                                    {
                                         xu_handle = None;
                                     }
                                 }
@@ -476,27 +728,68 @@ impl OrbbecSession {
                                     .fetch_max(monotonic_us() + settle_us, Ordering::Release);
                             }
                         }
+                        // This executes on the capture side even while the backend is busy.
+                        let _guard = emitter_io.lock().unwrap();
+                        let off = XuHandle::open(&ir1_ctrl)
+                            .and_then(|xu| OrbbecXuClient::with_unit(&xu, unit_id).try_stop_emitters());
+                        match off {
+                            Ok(()) => confirmed.store(true, Ordering::Release),
+                            Err(e) => health.lock().unwrap().fatal_error = Some(format!("Emitter shutdown not confirmed: {e}")),
+                        }
                     })
                     .expect("failed to spawn raptor-usb-ctrl thread"),
             );
         }
 
-        client.set_work_mode_by_name(&mode_spec.work_mode_name, mode_spec.work_mode)?;
+        // Work mode switch: STRICT-then-FALLBACK is the proven mechanism on ALL firmware
+        // versions — this device family rejects the dynamic work-mode list probe (prop
+        // 4037) with status=0x0002, so the verified hardcoded payloads are what actually
+        // works (verified on FW 1.4.8 and 1.5.9). Do NOT gate this per firmware version.
+        {
+            let _guard = session.emitter_io.lock().unwrap();
+            ensure_running(&session.stop)?;
+            if drive_policy {
+                if client.current_work_mode_name().map_or(true, |name| name == mode_spec.work_mode.as_str()) {
+                    let hop = if laser_mode { WorkMode::ChipScaleSpeckle } else { WorkMode::LaserLines };
+                    ensure_running(&session.stop)?;
+                    client.set_work_mode_by_name(hop.as_str(), hop)?;
+                    thread::sleep(std::time::Duration::from_millis(spec.mode_switch_settle_ms));
+                }
+                ensure_running(&session.stop)?;
+                client.set_int(PROP_LASER_EXPOSURE, cfg.exposure_us.max(PROP_EMITTER_DRIVE_MIN) as i32)?;
+                ensure_running(&session.stop)?;
+            }
+            client.set_work_mode_by_name(&mode_spec.work_mode_name, mode_spec.work_mode)?;
+        }
         thread::sleep(std::time::Duration::from_millis(spec.mode_switch_settle_ms));
 
-        for (prop, value) in [
+        {
+        let _guard = session.emitter_io.lock().unwrap();
+        let mut init = vec![
             (85, 0),
             (81, 0),
             (PROP_SYNC_CONFIG, 0x4743_5000),
-            (PROP_LASER_STREAM_SYNC, 1),
-            (160, 25),
-            (161, 20),
-            (PROP_IR_LED_ENABLE, i32::from(enable_white_leds)),
-            (PROP_BLUE_LASER_MODE, i32::from(enable_blue_markers)),
-            (PROP_LASER_EXPOSURE, cfg.exposure_us as i32),
-            (PROP_WHITE_LED_LEVEL, i32::from(enable_white_leds)),
-        ] {
+        ];
+        if !drive_policy {
+            init.push((PROP_LASER_STREAM_SYNC, 1));
+        }
+        init.extend([(160, 25), (161, 20)]);
+        if drive_policy {
+            init.extend([(PROP_ACCEL_ODR, 8), (PROP_ACCEL_FULL_SCALE, 2)]);
+            init.extend(emitter_led_props(true, laser_mode, RingLedState::PulsatingGreen));
+        } else {
+            init.extend([
+                (PROP_IR_LED_ENABLE, i32::from(enable_white_leds)),
+                (PROP_BLUE_LASER_MODE, i32::from(enable_blue_markers)),
+                (PROP_LASER_EXPOSURE, cfg.exposure_us as i32),
+                (PROP_ACCEL_ODR, 8), (PROP_ACCEL_FULL_SCALE, 2),
+                (PROP_WHITE_LED_LEVEL, i32::from(enable_white_leds)),
+            ]);
+        }
+        for (prop, value) in init {
+            ensure_running(&session.stop)?;
             client.set_int(prop, value)?;
+        }
         }
 
         let paths = vec![(true, ir1_path), (false, ir2_path)];
@@ -510,9 +803,16 @@ impl OrbbecSession {
             if cfg.gain > 0 {
                 let _ = cam.set_gain(cfg.gain);
             }
-            // LaserLines 1920x1200 @ 50 fps uses hardware-compressed MJPG (RLE on IR1, JPEG on IR2)
-            // so dual-IR bandwidth stays ~2 MB/s instead of 230 MB/s uncompressed GREY (which tears).
-            let fourcc = if laser_mode { FOURCC_MJPG } else { FOURCC_GREY };
+            // LaserLines 1920x1200 @ 50 fps: uncompressed GREY on both IR sensors.
+            // Evidence (captures/black_test.raptor-raw, 2026-12-07): GREY streams
+            // 50 fps on IR1 AND IR2 with |dt| p50 = 0.03 ms — every frame pairs
+            // inside the 5 ms stereo tolerance. Hardware MJPG instead delivers
+            // IR2 at only 25 fps with a ~5.6 ms phase offset (captures/
+            // laser-fps-test.raptor-raw, 2026-12-08: 0/151 frames pairable),
+            // collapsing stereo pairing to a few fps. The old "~2 MB/s MJPG"
+            // rationale was wrong: IR1 RLE alone is ~1.6 MB/frame (~80 MB/s),
+            // and USB3 (5 Gbps) carries the 230 MB/s GREY dual-IR load fine.
+            let fourcc = if laser_mode && !drive_policy { FOURCC_MJPG } else { FOURCC_GREY };
             let actual = cam.set_format(mode_spec.width, mode_spec.height, fourcc)?;
             if actual.width != mode_spec.width
                 || actual.height != mode_spec.height
@@ -529,57 +829,28 @@ impl OrbbecSession {
             let tx = tx.clone();
             let ready = ready_tx.clone();
             let (w, h) = (mode_spec.width, mode_spec.height);
+            let fps = mode_spec.fps;
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
+                let mut cadence = Ir1Cadence::default();
                 let result = cam.stream_loop(&stop, |frame| {
+                    if !record_camera_frame(&recorder, &health, if ir1 { 1 } else { 2 }, &frame) {
+                        return;
+                    }
+                    let Some(gray8) =
+                        decode_camera_gray(&recorder, &health, if ir1 { 1 } else { 2 }, &frame)
+                    else {
+                        return;
+                    };
                     if first {
                         let _ = ready.send(());
                         first = false;
                     }
-                    if recorder.lock().unwrap().is_some() {
-                        record(
-                            &recorder,
-                            &health,
-                            CaptureRecord {
-                                kind: if ir1 { 1 } else { 2 },
-                                width: w as u16,
-                                height: h as u16,
-                                fourcc,
-                                sequence: frame.sequence,
-                                timestamp_us: frame.timestamp_us,
-                                payload: frame.data.clone(),
-                            },
-                        );
-                    }
-                    let gray8 = if fourcc == FOURCC_MJPG {
-                        match decode_mjpg_gray(&frame.data, w as usize, h as usize) {
-                            Ok(g) => g,
-                            Err(err) => {
-                                // Linux uvcvideo bulk mode occasionally emits short 12/24 KB RLE
-                                // split fragments on IR1 between complete 50 fps frames; skip them
-                                // silently and only count real JPEG or non-fragment decode errors.
-                                if !ir1 || frame.data.starts_with(&[0xff, 0xd8, 0xff]) {
-                                    let mut health = health.lock().unwrap();
-                                    health.rejected_frames += 1;
-                                    health.decode_errors += 1;
-                                    health.last_decode_error =
-                                        Some(format!("{}: {err}", path.display()));
-                                }
-                                return;
-                            }
-                        }
-                    } else {
-                        if frame.data.len() != (w * h) as usize {
-                            let mut health = health.lock().unwrap();
-                            health.rejected_frames += 1;
-                            health.decode_errors += 1;
-                            health.last_decode_error =
-                                Some(format!("{}: incorrect GREY frame length", path.display()));
-                            return;
-                        }
-                        frame.data
-                    };
                     let packet = if ir1 {
+                        let missing = cadence.observe(frame.timestamp_us, fps);
+                        if missing > 0 {
+                            health.lock().unwrap().ir1_missing_estimate += missing;
+                        }
                         SessionPacket::Ir1 {
                             sequence: frame.sequence,
                             timestamp_us: frame.timestamp_us,
@@ -597,7 +868,7 @@ impl OrbbecSession {
                             gray8,
                         }
                     };
-                    send_packet(&tx, &health, packet);
+                    send_packet(&tx, &health, packet, Some((&recorder, if ir1 { 1 } else { 2 }, frame.sequence, frame.host_receipt_us)));
                 });
                 if let Err(e) = result {
                     health.lock().unwrap().fatal_error = Some(format!("{}: {e}", path.display()));
@@ -627,28 +898,23 @@ impl OrbbecSession {
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
                 let result = cam.stream_loop(&stop, |frame| {
+                    if !record_camera_frame(&recorder, &health, 3, &frame) {
+                        return;
+                    }
+                    if frame.data.len() != 1280 * 800 * 2 {
+                        reject_frame(
+                            &recorder,
+                            &health,
+                            3,
+                            frame.sequence,
+                            frame.host_receipt_us,
+                            1,
+                        );
+                        return;
+                    }
                     if first {
                         let _ = ready.send(());
                         first = false;
-                    }
-                    if recorder.lock().unwrap().is_some() {
-                        record(
-                            &recorder,
-                            &health,
-                            CaptureRecord {
-                                kind: 3,
-                                width: 1280,
-                                height: 800,
-                                fourcc: FOURCC_YUYV,
-                                sequence: frame.sequence,
-                                timestamp_us: frame.timestamp_us,
-                                payload: frame.data.clone(),
-                            },
-                        );
-                    }
-                    if frame.data.len() != 1280 * 800 * 2 {
-                        health.lock().unwrap().rejected_frames += 1;
-                        return;
                     }
                     send_packet(
                         &tx,
@@ -659,6 +925,7 @@ impl OrbbecSession {
                             timestamp_us: frame.timestamp_us,
                             rgb8: yuyv_to_rgb8(&frame.data, 1280, 800),
                         }),
+                        Some((&recorder, 3, frame.sequence, frame.host_receipt_us)),
                     );
                 });
                 if let Err(e) = result {
@@ -669,10 +936,14 @@ impl OrbbecSession {
 
         let expected_cams = 2 + usize::from(stream_rgb);
         for got in 0..expected_cams {
-            if ready_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_err()
-            {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                ensure_running(&session.stop)?;
+                match ready_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                    Err(_) => {},
+                }
                 let fatal = session.health.lock().unwrap().fatal_error.clone();
                 let detail = match fatal {
                     Some(err) => {
@@ -686,8 +957,12 @@ impl OrbbecSession {
             }
         }
 
-        client.set_int(2022, 8)?;
-        client.set_int(2024, 2)?;
+        if !drive_policy {
+            session.with_xu(|client| {
+                client.set_int(PROP_ACCEL_ODR, 8)?;
+                client.set_int(PROP_ACCEL_FULL_SCALE, 2)
+            })?;
+        }
         if cfg.gain > 0 {
             let _ = session.set_gain(cfg.gain);
         }
@@ -707,6 +982,7 @@ impl OrbbecSession {
                 while !stop.load(Ordering::Relaxed) {
                     match hid.read_packet_timeout(&mut buf, 50) {
                         Ok(Some(n)) => {
+                            let host_receipt_us = monotonic_us();
                             record(
                                 &recorder,
                                 &health,
@@ -716,17 +992,18 @@ impl OrbbecSession {
                                     height: 0,
                                     fourcc: u32::from_le_bytes(*b"HID1"),
                                     sequence,
-                                    timestamp_us: monotonic_us(),
+                                    timestamp_us: host_receipt_us,
                                     payload: buf[..n].to_vec(),
                                 },
                             );
-                            sequence = sequence.wrapping_add(1);
+
                             if let Some(ev) = ButtonEvent::decode_raw(&buf[..n]) {
                                 let _ = button_tx.send((ev, Instant::now()));
                             }
                             for sample in ImuSample::decode_batch(&buf[..n]) {
-                                send_packet(&imu_tx, &health, SessionPacket::Imu(sample));
+                                send_packet(&imu_tx, &health, SessionPacket::Imu(sample), Some((&recorder, 4, sequence, host_receipt_us)));
                             }
+                            sequence = sequence.wrapping_add(1);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -747,14 +1024,142 @@ impl OrbbecSession {
     }
 
     fn with_xu<T>(&self, f: impl FnOnce(&OrbbecXuClient<'_>) -> io::Result<T>) -> io::Result<T> {
+        let _guard = self.emitter_io.lock().unwrap();
+        ensure_running(&self.stop)?;
         let xu = XuHandle::open(&self.ir1_dev_path)?;
         let client = OrbbecXuClient::with_unit(&xu, self.xu_unit_id);
         f(&client)
     }
+
+    fn emitter_commands(&self, state: EmitterState, sync_changed: bool) -> Vec<(u32, i32)> {
+        let active = state != EmitterState::PausedOff;
+        let laser = active && self.work_mode == WorkMode::LaserLines;
+        if self.drive_policy {
+            let ring = match state {
+                EmitterState::Scanning if laser => RingLedState::StaticBlue,
+                EmitterState::Scanning => RingLedState::StaticLightBlue,
+                _ => RingLedState::StaticGreen,
+            };
+            let mut props = emitter_led_props(active, laser, ring).to_vec();
+            props.push((PROP_LASER_ENABLE_V14, i32::from(laser)));
+            return props;
+        }
+        let white_lvl = if active && self.work_mode != WorkMode::LaserLines {
+            i32::from(self.white_led_level.load(Ordering::Relaxed).min(4))
+        } else {
+            0
+        };
+        // FW gating: the legacy laser-enable prop (239) is the pre-1.5 switch. On FW 1.5+
+        // only the owner's PROP_LASER_ENABLE_V14 (152) is written — deprecated props are
+        // never sent to newer firmware, and 1.4.x keeps its verified dual-write behavior.
+        let write_legacy_laser = self.fw < (1, 5, 0);
+        [
+            (PROP_WHITE_LED_LEVEL, white_lvl),
+            (PROP_IR_LED_ENABLE, i32::from(white_lvl > 0)),
+            (
+                PROP_BLUE_LASER_MODE,
+                i32::from(active && self.enable_blue_markers),
+            ),
+            (PROP_LASER_STREAM_SYNC, i32::from(active)),
+            (PROP_EMITTER_ENABLE, i32::from(active)),
+            (PROP_LASER_ENABLE_V14, i32::from(laser)),
+            (PROP_LASER_STROBE, i32::from(laser)),
+            // Keep prop 183 = 0 so the ring LED stays static (1 enables fast flashing)
+            (PROP_BUTTON_LED, 0),
+            (
+                PROP_LED_LEVEL,
+                match state {
+                    EmitterState::Scanning if laser => RingLedState::StaticBlue,
+                    EmitterState::Scanning => RingLedState::StaticLightBlue,
+                    _ => RingLedState::StaticGreen,
+                } as i32,
+            ),
+        ]
+        .into_iter()
+        .chain(if write_legacy_laser {
+            Some((PROP_LASER_ENABLE, i32::from(laser)))
+        } else {
+            None
+        })
+        // Redundant mid-stream sync writes disrupt FW 1.4.8 IR1 DMA line phase.
+        .filter(|(prop, _)| *prop != PROP_LASER_STREAM_SYNC || sync_changed)
+        .collect()
+    }
+
+    fn queue_control(&self, command: UsbCtrlCmd) -> io::Result<()> {
+        self.ctrl_tx.try_send(command).map_err(|error| {
+            let kind = match error {
+                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
+                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe,
+            };
+            let message = format!("USB control queue: {error}");
+            self.health.lock().unwrap().recording_error.get_or_insert(message.clone());
+            io::Error::new(kind, message)
+        })
+    }
+}
+
+/// Emitter / illumination property table applied at work-mode entry and on every
+/// emitter state change.
+///
+/// Re-derived 2026-12-08 from a fresh decompilation of the official app's
+/// `lib_orbbec_scan.dll` (Ghidra) plus live wire verification on FW 1.5.7 — see
+/// `docs/protocol/raptor-emitter-policy.md` for the full evidence chain:
+/// - **Official scan-mode config sequence** (`configScanMode`): write SDK bool
+///   properties 38/39/77/139 = 1, stop both depth sensors, then switch the depth
+///   work mode by name (prop 1043 via the prop-4037 mode list). **The firmware
+///   clears the laser emitter props on every work-mode switch** (live: 158/151/2020
+///   read back 0 right after a switch; prop 3 persists) — emitters must be
+///   (re)armed strictly after the mode switch, which session init + this table do.
+/// - **A real mode transition re-initialises the emitter subsystem**: after an
+///   emitter teardown or a stale same-mode state, writing 158 = 1 reads back armed
+///   but never projects (live A/B 2026-12-08). `start_session` therefore guarantees
+///   a real transition (hop via another mode when already at the target) before
+///   arming. Transitions also heal the residue of harmful mid-session writes
+///   (live: 157/2026 poisoning recovers after a transition).
+/// - **Official stream start** (`RaptorSerialDeviceHandle::startStream`): sets the
+///   Pioneer IR frame light type of IR sensors 6/7 to 0xffff (auto); no further
+///   XU emitter writes — consistent with firmware owning the speckle pattern.
+/// - **Blue-laser work mode**: prop 158 (7-line pattern) + prop 151 (strobe) ON,
+///   NIR emitter (prop 3) OFF. The combined emitter drive (prop 2026) is written
+///   ONCE, before the final work-mode switch — never mid-session (see below).
+/// - **NIR work modes** (Chip Scale / Sensor Binned): prop 3 ON while scanning
+///   (live: 7298 px >100 at drive 2403 vs 1818 with prop 3 off); 151/157/158 OFF.
+///   Prop 2026 also scales NIR speckle brightness — the same floor applies.
+/// - **Props 192/239 stay 0**: a live probe (2026-12-08) showed they produce no
+///   emission visible to the IR sensors (white/aux fill for the RGB path); the
+///   official app keeps them off in laser-mode steady state.
+/// - **Prop 157 must NEVER be written once the sync config (prop 5) is applied**:
+///   a 157=0 write after the base props permanently collapses laser output to
+///   ~10% (live L2/L6), and 157=0 + 3=0 together kill projection outright
+///   (M1/M3: 266 px vs 10600). A 157 pulse (157=1 → hold → 157=0) kills it even
+///   harder (T2q: 277 px). The flood stays at its firmware default (0); RGB
+///   keyframes use ambient light, exactly like the official app.
+/// - **Prop 2026 must be written before the final work-mode switch, never
+///   mid-session**: any 2026 write after the base props are applied re-latches
+///   the emitter subsystem and permanently dims the laser to ~22% (live Q1-Q3,
+///   R1q/R2q, S2q), regardless of value or re-arm toggles. A sub-1600 value
+///   latches the emitters fully dead until the next transition (R3q/R6q).
+///   `start_session` writes it pre-switch; auto-exposure never writes it in
+///   laser mode; the TUI brightness keys are the only mid-session writer and
+///   clamp to `PROP_EMITTER_DRIVE_MIN`.
+/// - Ring/button LEDs: we keep the ring static (183 = 0) and drive 164 from the
+///   emitter state.
+fn emitter_led_props(active: bool, laser: bool, ring: RingLedState) -> [(u32, i32); 6] {
+    [
+        (PROP_BLUE_LASER_MODE, i32::from(laser)),
+        (PROP_ACCEL_SWITCH, i32::from(active)),
+        (PROP_EMITTER_ENABLE, i32::from(active && !laser)),
+        (PROP_LASER_STROBE, i32::from(laser)),
+        // Keep prop 183 = 0 so the ring LED stays static (1 enables fast flashing)
+        (PROP_BUTTON_LED, 0),
+        (PROP_LED_LEVEL, ring as i32),
+    ]
 }
 
 impl ScannerSession for OrbbecSession {
     fn try_recv_timed(&self) -> Option<(SessionPacket, Instant)> {
+        ensure_running(&self.stop).ok()?;
         if let Ok((button, queued)) = self.buttons.try_recv() {
             return Some((SessionPacket::Button(button), queued));
         }
@@ -766,53 +1171,32 @@ impl ScannerSession for OrbbecSession {
 
     fn set_emitter_state(&self, state: EmitterState) -> io::Result<()> {
         let active = state != EmitterState::PausedOff;
-        let laser = active && self.work_mode == WorkMode::LaserLines;
         self.with_xu(|client| {
-            for (prop, value) in [
-                (
-                    PROP_WHITE_LED_LEVEL,
-                    i32::from(active && self.enable_white_leds),
-                ),
-                (
-                    PROP_IR_LED_ENABLE,
-                    i32::from(active && self.enable_white_leds),
-                ),
-                (
-                    PROP_BLUE_LASER_MODE,
-                    i32::from(active && self.enable_blue_markers),
-                ),
-                (PROP_LASER_STREAM_SYNC, i32::from(active)),
-                (PROP_EMITTER_ENABLE, i32::from(active)),
-                (PROP_LASER_ENABLE, i32::from(laser)),
-                (PROP_LASER_STROBE, i32::from(laser)),
-                // Keep prop 183 = 0 so the ring LED stays static (1 enables fast flashing)
-                (PROP_BUTTON_LED, 0),
-                (
-                    PROP_LED_LEVEL,
-                    match state {
-                        EmitterState::Scanning if laser => RingLedState::StaticBlue,
-                        EmitterState::Scanning => RingLedState::StaticLightBlue,
-                        _ => RingLedState::StaticGreen,
-                    } as i32,
-                ),
-            ] {
-                if let Err(e) = client.set_int(prop, value) {
+            let sync_changed = self.stream_synced.load(Ordering::Acquire) != active;
+            for (prop, value) in self.emitter_commands(state, sync_changed) {
+                ensure_running(&self.stop)?;
+                if let Err(e) = emitter_result(prop, client.set_int(prop, value)) {
                     client.stop_emitters();
+                    // Shutdown also clears stream sync. A retry must restore it.
+                    self.stream_synced.store(false, Ordering::Release);
                     return Err(e);
                 }
             }
+            self.stream_synced.store(active, Ordering::Release);
             Ok(())
         })
     }
 
+    fn fixed_laser_drive(&self) -> bool {
+        self.drive_policy && self.work_mode == WorkMode::LaserLines
+    }
+
     fn set_exposure_us(&self, exposure_us: u32) -> io::Result<()> {
-        let _ = self.ctrl_tx.try_send(UsbCtrlCmd::ExposureUs(exposure_us));
-        Ok(())
+        self.queue_control(UsbCtrlCmd::ExposureUs(exposure_us))
     }
 
     fn set_gain(&self, gain: u32) -> io::Result<()> {
-        let _ = self.ctrl_tx.try_send(UsbCtrlCmd::Gain(gain));
-        Ok(())
+        self.queue_control(UsbCtrlCmd::Gain(gain))
     }
 
     fn control_settle_until_us(&self) -> i64 {
@@ -820,14 +1204,46 @@ impl ScannerSession for OrbbecSession {
     }
 
     fn set_laser_enabled(&self, enabled: bool) -> io::Result<()> {
+        // Prop 158 gates the 7-line blue laser pattern on FW 1.5.7; FW 1.4.8
+        // also requires prop 152 (ignore status=0x0002 when unsupported).
+        // Prop 239 is the aux enable (handled by `emitter_led_props`).
         self.with_xu(|c| {
-            c.set_int(PROP_LASER_ENABLE, i32::from(enabled))?;
-            c.set_int(PROP_BLUE_LASER_MODE, i32::from(enabled))
+            // Legacy prop only on pre-1.5 firmware (FW gating — see set_emitter_state).
+            let mut result = Ok(());
+            for (prop, value) in [
+                (PROP_LASER_ENABLE, i32::from(enabled)),
+                (PROP_LASER_ENABLE_V14, i32::from(enabled)),
+                (PROP_LASER_STROBE, i32::from(enabled)),
+                (PROP_BLUE_LASER_MODE, i32::from(if self.drive_policy { enabled } else { self.enable_blue_markers })),
+            ] {
+                if prop == PROP_LASER_ENABLE && self.fw >= (1, 5, 0) {
+                    continue;
+                }
+                // On disable, attempt every write but retain the first error.
+                result = result.and(emitter_result(prop, c.set_int(prop, value)));
+                if enabled && result.is_err() {
+                    break;
+                }
+            }
+            result
         })
     }
 
     fn set_led_level(&self, level: u8) -> io::Result<()> {
-        let _ = self.ctrl_tx.try_send(UsbCtrlCmd::LedLevel(level.min(6)));
+        self.queue_control(UsbCtrlCmd::LedLevel(level.min(6)))
+    }
+
+    fn set_white_led_level(&self, level: u8) -> io::Result<()> {
+        if self.drive_policy {
+            return if level == 0 { Ok(()) } else { Err(io::Error::other("Flood control unavailable on FW 1.5.7")) };
+        }
+        if self.work_mode == WorkMode::LaserLines && level > 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "White/IR flood illumination is disabled in blue laser modes; RGB capture remains available"));
+        }
+        let clamped = level.min(4);
+        self.queue_control(UsbCtrlCmd::WhiteLedLevel(clamped))?;
+        self.white_led_level.store(clamped, Ordering::Relaxed);
         Ok(())
     }
 
@@ -840,22 +1256,32 @@ impl ScannerSession for OrbbecSession {
     }
 
     fn stop(&mut self) {
-        if self.stop.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let _ = self.ctrl_tx.send(UsbCtrlCmd::Stop);
-        let shutdown = XuHandle::open(&self.ir1_dev_path)
-            .and_then(|xu| OrbbecXuClient::with_unit(&xu, self.xu_unit_id).try_stop_emitters());
-        if let Err(e) = shutdown {
-            self.health.lock().unwrap().fatal_error =
-                Some(format!("Emitter shutdown not confirmed: {e}"));
-        }
+        if std::mem::replace(&mut self.finalized, true) { return; }
+        self.stop.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.try_send(UsbCtrlCmd::Stop);
         for handle in self.workers.drain(..) {
             if handle.join().is_err() {
-                self.health.lock().unwrap().fatal_error = Some("Capture worker panicked".into());
+                self.health.lock().unwrap().fatal_error.get_or_insert("Capture worker panicked".into());
             }
         }
+        if !self.emitter_off_confirmed.load(Ordering::Acquire) {
+            let shutdown = XuHandle::open(&self.ir1_dev_path)
+                .and_then(|xu| OrbbecXuClient::with_unit(&xu, self.xu_unit_id).try_stop_emitters());
+            match shutdown {
+                Ok(()) => self.emitter_off_confirmed.store(true, Ordering::Release),
+                Err(e) => self.health.lock().unwrap().fatal_error = Some(format!("Emitter shutdown not confirmed: {e}")),
+            }
+        }
+        // Reset hardware stream sync after V4L2 STREAMOFF so the next session starts with a
+        // clean MX6600 IR1 line phase instead of inheriting a wrapped DMA readout offset.
+        if let Ok(xu) = XuHandle::open(&self.ir1_dev_path) {
+            let _ =
+                OrbbecXuClient::with_unit(&xu, self.xu_unit_id).set_int(PROP_LASER_STREAM_SYNC, 0);
+        }
         self.set_record_sink(None);
+        if self.emitter_off_confirmed.load(Ordering::Acquire) {
+            eprintln!("Capture transport workers joined; emitter-off commands acknowledged");
+        }
     }
 }
 
@@ -880,16 +1306,356 @@ pub fn creality_sibling_specs() -> Vec<OrbbecScannerSpec> {
         .collect()
 }
 
+// FW 1.5.9 production A/B/A: starting continuous RGB suppresses IR1 laser stripes
+// and corrupts IR2 even with flood off. Mechanism unknown; reject, never silently omit.
+fn rgb_capture_policy(mode: WorkMode, requested: bool, tracking: TrackingMode, available: bool) -> io::Result<(bool, bool)> {
+    let rgb = requested || tracking == TrackingMode::Texture;
+    if mode == WorkMode::LaserLines && rgb {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "RGB unavailable in LaserLines: continuous RGB startup suppresses laser stripes/corrupts IR on tested Raptor FW 1.5.9; request enable_rgb=false and non-Texture tracking (capture remains RGB MISSING/incomplete)"));
+    }
+    Ok((rgb && mode != WorkMode::LaserLines, rgb && available))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blue_rgb_capture_is_rejected_after_hardware_disproved_passive_rgb_hypothesis() {
+        let specs = crate::profiles::load_builtin_orbbec_specs();
+        for mode in [ScanMode::BlueLaser7Line, ScanMode::BlueLaserCrossLines] {
+            let modes: Vec<_> = specs.iter().filter_map(|s| s.mode_spec(mode)).collect();
+            assert!(!modes.is_empty());
+            for m in modes { assert_eq!(m.work_mode, WorkMode::LaserLines); }
+        }
+        for tracking in [TrackingMode::Marker, TrackingMode::Texture] {
+            // Replaces the old passive-RGB assertion: real FW 1.5.9 A/B/A
+            // disproved compatibility even with both flood properties off.
+            let error = rgb_capture_policy(WorkMode::LaserLines, true, tracking, true).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("RGB unavailable"));
+        }
+        assert!(rgb_capture_policy(WorkMode::LaserLines, false, TrackingMode::Texture, true).is_err());
+        assert_eq!(rgb_capture_policy(WorkMode::LaserLines, false, TrackingMode::Marker, true).unwrap(), (false, false));
+    }
+
     use super::*;
+    use crate::transport::orbbec_xu::{PROP_AUX_ENABLE, PROP_AUX_LEVEL, PROP_IR_LED_ENABLE};
+
+    /// The emitter table must match the official CrealityScan LED policy observed
+    /// on the wire (usbmon trace 2026-12-06) plus the live write-safety rules from
+    /// the 2026-12-08 sweep: laser mode = 158+151 on / 3 off; NIR mode = 3 on /
+    /// rest off. Prop 157 must be ABSENT: writing it after the sync config
+    /// permanently collapses laser output (10%, or dead together with 3=0).
+    /// Props 192/239 are deliberately absent: inert for illumination on FW 1.5.7
+    /// (live emitter probe 2026-12-08) and 0 in every official steady state.
+    #[test]
+    fn emitter_led_props_match_official_policy() {
+        let get = |table: [(u32, i32); 6], prop: u32| {
+            table
+                .iter()
+                .find(|(id, _)| *id == prop)
+                .map(|(_, v)| *v)
+        };
+
+        // Blue-laser scanning.
+        let laser = emitter_led_props(true, true, RingLedState::StaticBlue);
+        assert_eq!(get(laser, PROP_BLUE_LASER_MODE), Some(1));
+        assert_eq!(get(laser, PROP_LASER_STROBE), Some(1));
+        assert_eq!(get(laser, PROP_EMITTER_ENABLE), Some(0));
+        assert_eq!(get(laser, PROP_ACCEL_SWITCH), Some(1));
+        assert_eq!(get(laser, PROP_BUTTON_LED), Some(0));
+        // 157 must NEVER be written post-sync-config (kills/dims the laser).
+        assert!(get(laser, PROP_IR_LED_ENABLE).is_none());
+        // 192/239 must not be written by the steady-state table.
+        assert!(get(laser, PROP_AUX_LEVEL).is_none());
+        assert!(get(laser, PROP_AUX_ENABLE).is_none());
+
+        // NIR scanning (Chip Scale / Sensor Binned).
+        let nir = emitter_led_props(true, false, RingLedState::StaticLightBlue);
+        assert_eq!(get(nir, PROP_EMITTER_ENABLE), Some(1));
+        assert_eq!(get(nir, PROP_BLUE_LASER_MODE), Some(0));
+        assert_eq!(get(nir, PROP_LASER_STROBE), Some(0));
+        assert!(get(nir, PROP_IR_LED_ENABLE).is_none());
+
+        // Paused: every emitter off.
+        let off = emitter_led_props(false, false, RingLedState::StaticGreen);
+        assert_eq!(get(off, PROP_EMITTER_ENABLE), Some(0));
+        assert_eq!(get(off, PROP_BLUE_LASER_MODE), Some(0));
+        assert_eq!(get(off, PROP_ACCEL_SWITCH), Some(0));
+    }
+
+    #[test]
+    fn incompatible_rgb_is_rejected_before_missing_camera_or_xu_open_offline() {
+        // No camera nodes or usable transport: an attempted open would fail differently.
+        let spec = crate::profiles::load_builtin_orbbec_specs().into_iter()
+            .find(|s| s.driver_id == "creality-raptor").unwrap();
+        let dev = DiscoveredScanner {
+            info: scan_api::DiscoveredScannerInfo {
+                id: scan_api::ScannerId("offline-no-hardware".into()), driver_id:spec.driver_id.clone(),
+                product_name:"offline".into(), usb_speed_mbps:String::new(), verified:true,
+                capabilities:spec.capabilities.clone(),
+            },
+            usb: UsbDeviceInfo { vid:0, pid:0, bus_num:0, dev_num:0, speed_mbps:String::new(),
+                manufacturer:String::new(), product:String::new(), serial:None, sysfs_dir:PathBuf::new(),
+                video_nodes:vec![], hid_nodes:vec![] },
+            cameras:vec![], hidraw_path:None, firmware_version:"1.5.9".into(),
+            hardware_version:String::new(), sdk_version:String::new(),
+        };
+        for mode in spec.modes.iter().filter(|m| m.work_mode == WorkMode::LaserLines).map(|m| m.scan_mode) {
+            let cfg = SessionConfig { scan_mode:mode, enable_rgb:true, ..Default::default() };
+            let error = match OrbbecSession::start(&dev, &spec, spec.mode_spec(mode).unwrap(), cfg, Arc::new(AtomicBool::new(false))) {
+                Err(error) => error, Ok(_) => panic!("incompatible config accepted"),
+            };
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("RGB unavailable"));
+        }
+    }
+
+    fn offline_session(mode: WorkMode) -> (OrbbecSession, mpsc::Receiver<UsbCtrlCmd>) {
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(4);
+        let (_, imu_rx) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let (_, buttons) = mpsc::channel();
+        (OrbbecSession {
+            stop: Arc::new(AtomicBool::new(false)), finalized: true, emitter_io: Default::default(),
+            emitter_off_confirmed: Default::default(), ir1_dev_path:PathBuf::new(), xu_unit_id:0,
+            work_mode:mode, fw:(1,5,9), drive_policy:false, enable_blue_markers:true,
+            white_led_level:Arc::new(AtomicU8::new(4)), stream_synced:AtomicBool::new(false),
+            imu_rx, rx, buttons, ctrl_tx, ctrl_settle_until_us:Arc::new(AtomicI64::new(0)),
+            workers:vec![], health:Arc::new(Mutex::new(SessionHealth::default())),
+            recorder:Arc::new(Mutex::new(None)),
+        }, ctrl_rx)
+    }
+
+    #[test]
+    fn ir1_cadence_counts_missing_intervals_not_fragment_buffers() {
+        let mut cadence = Ir1Cadence::default();
+        assert_eq!(cadence.observe(9059955696, 50), 0);
+        // Only decoded frames advance the clock. 38 rejected buffers in between.
+        assert_eq!(cadence.observe(9060015716, 50), 2);
+        assert_eq!(cadence.observe(9060035716, 50), 0);
+        assert_eq!(cadence.observe(9060075727, 50), 1);
+        assert_eq!(cadence.observe(9060075727, 50), 0);
+        assert_eq!(cadence.observe(0, 50), 0);
+        assert_eq!(cadence.observe(9123456789, 50), 0);
+    }
+
+    #[test]
+    fn cancelled_session_neither_drains_old_controls_nor_reopens_emitter_io() {
+        let (session, rx) = offline_session(WorkMode::LaserLines);
+        session.set_exposure_us(1200).unwrap();
+        session.stop.store(true, Ordering::Release);
+        assert!(await_usb_control(&rx, &session.stop).is_none());
+        assert!(matches!(rx.try_recv(), Ok(UsbCtrlCmd::ExposureUs(1200))));
+        let error = session.set_emitter_state(EmitterState::Scanning).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(session.try_recv_timed().is_none());
+    }
+
+    #[test]
+    fn upstream_drive_policy_is_separate_from_marker_override_and_never_queues_flood() {
+        let (mut session, rx) = offline_session(WorkMode::LaserLines);
+        session.enable_blue_markers = false;
+        assert!(!session.fixed_laser_drive());
+        assert!(session.emitter_commands(EmitterState::Scanning, false).contains(&(PROP_BLUE_LASER_MODE, 0)));
+        session.fw = (1, 5, 7);
+        session.drive_policy = true;
+        assert!(session.fixed_laser_drive());
+        session.set_white_led_level(0).unwrap();
+        assert!(session.set_white_led_level(2).is_err());
+        assert!(rx.try_recv().is_err());
+        for state in [EmitterState::Scanning, EmitterState::PausedOff] {
+            let plan = session.emitter_commands(state, true);
+            assert!(!plan.iter().any(|(p, _)| matches!(*p, PROP_IR_LED_ENABLE | PROP_LASER_EXPOSURE | PROP_AUX_ENABLE)));
+            let on = i32::from(state == EmitterState::Scanning);
+            assert!(plan.contains(&(PROP_BLUE_LASER_MODE, on)));
+            assert!(plan.contains(&(PROP_LASER_STROBE, on)));
+            assert!(plan.contains(&(PROP_EMITTER_ENABLE, 0)));
+        }
+    }
+
+    #[test]
+    fn blue_emitter_plan_preserves_laser_but_never_floods_on_arm_or_resume() {
+        let (mut session, _rx) = offline_session(WorkMode::LaserLines);
+        for fw in [(1,4,8), (1,5,9)] {
+            session.fw = fw;
+            for state in [EmitterState::ArmedPreview, EmitterState::Scanning, EmitterState::PausedOff] {
+                for changed in [false, true] {
+                    let cmds = session.emitter_commands(state, changed);
+                    let active = state != EmitterState::PausedOff;
+                    for prop in [PROP_WHITE_LED_LEVEL, PROP_IR_LED_ENABLE] {
+                        assert!(cmds.contains(&(prop, 0)), "blue flood must remain off, including stale requested level");
+                    }
+                    for prop in [PROP_LASER_ENABLE_V14, PROP_LASER_STROBE, PROP_BLUE_LASER_MODE] {
+                        assert!(cmds.contains(&(prop, i32::from(active))));
+                    }
+                    assert_eq!(cmds.iter().any(|(p,_)| *p == PROP_LASER_STREAM_SYNC), changed);
+                    assert_eq!(cmds.iter().any(|(p,_)| *p == PROP_LASER_ENABLE), fw < (1,5,0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blue_manual_white_level_is_rejected_without_queueing_or_state_change() {
+        let (session, rx) = offline_session(WorkMode::LaserLines);
+        assert_eq!(session.set_white_led_level(2).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.white_led_level.load(Ordering::Relaxed), 4);
+        session.set_white_led_level(0).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), UsbCtrlCmd::WhiteLedLevel(0)));
+    }
+
+    #[test]
+    fn nir_rgb_and_texture_keep_existing_flood_and_manual_control_behavior() {
+        for mode in [WorkMode::ChipScaleSpeckle, WorkMode::SensorBinnedSpeckle] {
+            assert_eq!(rgb_capture_policy(mode, true, TrackingMode::Marker, true).unwrap(), (true, true));
+            assert_eq!(rgb_capture_policy(mode, false, TrackingMode::Texture, true).unwrap(), (true, true));
+            assert_eq!(rgb_capture_policy(mode, false, TrackingMode::Marker, true).unwrap(), (false, false));
+            assert_eq!(rgb_capture_policy(mode, true, TrackingMode::Marker, false).unwrap(), (true, false));
+            let (session, rx) = offline_session(mode);
+            session.set_white_led_level(3).unwrap();
+            assert!(matches!(rx.try_recv().unwrap(), UsbCtrlCmd::WhiteLedLevel(3)));
+            for state in [EmitterState::ArmedPreview, EmitterState::Scanning, EmitterState::PausedOff] {
+                let cmds = session.emitter_commands(state, true);
+                let active = state != EmitterState::PausedOff;
+                assert!(cmds.contains(&(PROP_WHITE_LED_LEVEL, if active {3} else {0})));
+                assert!(cmds.contains(&(PROP_IR_LED_ENABLE, i32::from(active))));
+                assert!(cmds.contains(&(PROP_LASER_ENABLE_V14, 0)));
+                assert!(cmds.contains(&(PROP_LASER_STROBE, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn asynchronous_control_write_failure_invalidates_capture_without_hiding_cause() {
+        let health = Mutex::new(SessionHealth::default());
+        assert!(!control_result(&health, "IR2 gain", Err(io::Error::other("injected ioctl failure"))));
+        assert!(control_result(&health, "IR1 gain", Ok(())));
+        assert!(!control_result(&health, "IR1 exposure", Err(io::Error::other("second failure"))));
+        let error = health.lock().unwrap().recording_error.clone().unwrap();
+        assert!(error.contains("IR2 gain") && error.contains("injected ioctl failure"));
+        assert!(!error.contains("second failure"));
+    }
+
+    #[test]
+    fn full_control_queue_is_visible_in_return_value_and_capture_health() {
+        let (ctrl_tx, _ctrl_rx) = mpsc::sync_channel(1);
+        let (_, imu_rx) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let (_, buttons) = mpsc::channel();
+        let session = OrbbecSession {
+            // Prevent Drop from issuing any hardware calls in this offline fixture.
+            stop: Arc::new(AtomicBool::new(false)), finalized: true, emitter_io: Default::default(),
+            emitter_off_confirmed: Default::default(), ir1_dev_path:PathBuf::new(), xu_unit_id:0,
+            work_mode:WorkMode::ChipScaleSpeckle, fw:(1,5,9), drive_policy:false, enable_blue_markers:false,
+            white_led_level:Arc::new(AtomicU8::new(0)), stream_synced:AtomicBool::new(false),
+            imu_rx, rx, buttons, ctrl_tx, ctrl_settle_until_us:Arc::new(AtomicI64::new(0)),
+            workers:vec![], health:Arc::new(Mutex::new(SessionHealth::default())),
+            recorder:Arc::new(Mutex::new(None)),
+        };
+        session.set_exposure_us(1000).unwrap();
+        for result in [session.set_exposure_us(2000), session.set_gain(5), session.set_led_level(3), session.set_white_led_level(2)] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(session.white_led_level.load(Ordering::Relaxed), 0, "rejected command must not change accepted state");
+        assert!(session.health().recording_error.unwrap().contains("control queue"));
+    }
+
+    #[test]
+    fn p7_ir2_fragment_is_not_reported_as_corrupt_ir1_rle() {
+        use crate::transport::v4l2::{CapturedFrame, StreamFormat};
+        let frame = CapturedFrame {
+            format: StreamFormat { width: 1920, height: 1200, pixelformat: FOURCC_MJPG,
+                bytesperline: 0, sizeimage: 128 },
+            sequence: 2, timestamp_us: 4000, host_receipt_us: 4125, transport_flags: 0,
+            data: vec![0x8a, 0x72, 0xfd, 0xda, 0x43, 0xc9],
+        };
+        let sink: SharedSink = Arc::new(Mutex::new(None));
+        let health = Mutex::new(SessionHealth::default());
+        assert!(decode_camera_gray(&sink, &health, 2, &frame).is_none());
+        let h = health.lock().unwrap();
+        assert_eq!(h.rejected_frames, 1);
+        assert!(h.last_decode_error.as_deref().unwrap().contains("IR2 #2: missing JPEG"));
+    }
+
+    #[test]
+    fn short_ir1_fragment_is_archived_then_rejection_is_reported() {
+        use crate::transport::v4l2::{CapturedFrame, StreamFormat};
+        let frame = CapturedFrame {
+            format: StreamFormat {
+                width: 1920,
+                height: 1200,
+                pixelformat: FOURCC_MJPG,
+                bytesperline: 0,
+                sizeimage: 128,
+            },
+            sequence: 92,
+            timestamp_us: 4_000,
+            host_receipt_us: 4_125,
+            transport_flags: 0,
+            data: vec![0x01, 0x02, 0x03],
+        };
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let copy = captured.clone();
+        let sink: SharedSink = Arc::new(Mutex::new(Some(Box::new(move |r| {
+            copy.lock().unwrap().push(r);
+            Ok(())
+        }))));
+        let health = Mutex::new(SessionHealth::default());
+        assert!(record_camera_frame(&sink, &health, 1, &frame));
+        assert!(decode_camera_gray(&sink, &health, 1, &frame).is_none());
+        let records = captured.lock().unwrap();
+        assert_eq!(records[0].payload, frame.data);
+        assert_eq!(records[2].kind, 12);
+        assert_eq!(&records[2].payload[..1], &[1]);
+        assert_eq!(health.lock().unwrap().rejected_frames, 1);
+    }
+
+    #[test]
+    fn original_camera_bytes_and_honest_timing_survive_before_preview_drop() {
+        use crate::transport::v4l2::{CapturedFrame, StreamFormat};
+        let frame = CapturedFrame {
+            format: StreamFormat {
+                width: 1920,
+                height: 1200,
+                pixelformat: FOURCC_MJPG,
+                bytesperline: 0,
+                sizeimage: 128,
+            },
+            sequence: 91,
+            timestamp_us: 4_000,
+            host_receipt_us: 4_125,
+            transport_flags: 0x2040,
+            data: vec![0x52, 0x4c, 0x45, 0, 0xff],
+        };
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let copy = captured.clone();
+        let sink: SharedSink = Arc::new(Mutex::new(Some(Box::new(move |r| {
+            copy.lock().unwrap().push(r);
+            Ok(())
+        }))));
+        let health = Mutex::new(SessionHealth::default());
+        assert!(!record_camera_frame(&sink, &health, 1, &frame));
+        let records = captured.lock().unwrap();
+        assert_eq!(records[0].kind, 1);
+        assert_eq!(records[0].payload, frame.data);
+        assert_eq!(records[0].timestamp_us, 4_000);
+        assert_eq!(records[1].kind, 13);
+        assert_eq!(&records[1].payload[..4], &[1, 1, 1, 0]);
+        assert_eq!(&records[1].payload[8..16], &4_125i64.to_le_bytes());
+        assert_eq!(&records[1].payload[16..24], &4_000i64.to_le_bytes());
+        assert_eq!(&records[1].payload[24..28], &0x2040u32.to_le_bytes());
+        assert_eq!(records[2].kind, 12);
+        assert_eq!(health.lock().unwrap().rejected_frames, 1);
+    }
 
     #[test]
     fn queued_packets_keep_host_enqueue_time() {
         let (tx, rx) = mpsc::sync_channel(1);
         let health = Mutex::new(SessionHealth::default());
         let before = Instant::now();
-        send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()));
+        send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()), None);
         let (packet, queued) = rx.try_recv().unwrap();
         assert!(matches!(packet, SessionPacket::Imu(_)));
         assert!(queued >= before && queued <= Instant::now());
@@ -899,9 +1665,20 @@ mod tests {
     fn packet_overflow_is_counted() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let health = Mutex::new(SessionHealth::default());
-        send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()));
-        send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let copy = captured.clone();
+        let sink: SharedSink = Arc::new(Mutex::new(Some(Box::new(move |r| {
+            copy.lock().unwrap().push(r);
+            Ok(())
+        }))));
+        send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()), Some((&sink, 4, 17, 1000)));
+        send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()), Some((&sink, 4, 18, 2000)));
         assert_eq!(health.lock().unwrap().dropped_packets, 1);
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 1, "queue rejection must be archived, not merely logged to the UI");
+        assert_eq!(records[0].kind, 12);
+        assert_eq!(records[0].payload, vec![4, 18, 0, 0, 0, 3, 0]);
+        assert_eq!(records[0].timestamp_us, 2000);
     }
 
     #[test]

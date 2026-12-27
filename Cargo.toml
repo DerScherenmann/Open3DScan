@@ -11,6 +11,7 @@ members = [
     "crates/scan-backend",
     "crates/scan-cli",
     "crates/scan-app",
+    "crates/scan-setup",
 ]
 
 [workspace.package]
@@ -21,3 +22,32 @@ license = "MIT OR Apache-2.0"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# RAW recording starts while armed. Keep CRC verification and the bounded
+# writer queue intact: an unoptimized writer can exceed 20 ms per stereo pair.
+[profile.dev.package.scan-io]
+opt-level = 3
+
+# IR1 (RLE) and IR2 (JPEG) decode on independent camera threads. Keep both
+# and the downstream tracking/fusion path within the same 50 Hz budget.
+# Leave the UI unoptimized and retain debug assertions and debug symbols.
+[profile.dev.package.scan-driver]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.scan-cal]
+opt-level = 3
+
+[profile.dev.package.scan-compute]
+opt-level = 3
+
+[profile.dev.package.scan-slam]
+opt-level = 3
+
+[profile.dev.package.scan-backend]
+opt-level = 3

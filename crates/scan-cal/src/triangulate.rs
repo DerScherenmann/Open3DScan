@@ -578,6 +578,30 @@ pub fn estimate_laser_stereo_prior_z(
 /// Pixel-resolution ZNCC on calibrated rectified NIR images. Require a unique match
 /// and reverse consistency; coarse depth sampling misses narrow speckle correlation peaks.
 #[allow(clippy::too_many_arguments)]
+/// ZNCC match gates for [`stereo_speckle_to_points`]. The defaults reproduce the
+/// historical hardcoded thresholds; live callers pass their device/mode tuning so
+/// the CPU reference mirrors the Vulkan NIR matcher exactly (which reads the same
+/// gates from `NirStereoConfig`).
+#[derive(Debug, Clone, Copy)]
+pub struct SpeckleMatchGates {
+    pub min_zncc: f64,
+    pub min_separation: f64,
+    pub min_variance: f64,
+    pub max_reverse_err_px: f64,
+}
+
+impl Default for SpeckleMatchGates {
+    fn default() -> Self {
+        Self {
+            min_zncc: 0.8,
+            min_separation: 0.08,
+            min_variance: 200.0,
+            max_reverse_err_px: 1.0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn stereo_speckle_to_points(
     ir1: &[u8],
     ir2: &[u8],
@@ -587,6 +611,7 @@ pub fn stereo_speckle_to_points(
     stride_px: usize,
     z_min_mm: f64,
     z_max_mm: f64,
+    gates: SpeckleMatchGates,
 ) -> Vec<[f64; 3]> {
     let (w, h) = (width as usize, height as usize);
     if w < 16 || h < 16 || ir1.len() != w * h || ir2.len() != w * h {
@@ -612,7 +637,7 @@ pub fn stereo_speckle_to_points(
             if lo >= hi {
                 continue;
             }
-            let Some((xr, delta)) = unique_patch_match(ir1, ir2, w, y, x, lo, hi) else {
+            let Some((xr, delta)) = unique_patch_match(ir1, ir2, w, y, x, lo, hi, gates) else {
                 continue;
             };
             let rlo = (xr as f64 - offset + dmin).ceil().max(2.) as usize;
@@ -620,10 +645,10 @@ pub fn stereo_speckle_to_points(
                 .floor()
                 .min((w - 3) as f64)
                 .max(0.) as usize;
-            let Some((back, _)) = unique_patch_match(ir2, ir1, w, y, xr, rlo, rhi) else {
+            let Some((back, _)) = unique_patch_match(ir2, ir1, w, y, xr, rlo, rhi, gates) else {
                 continue;
             };
-            if back.abs_diff(x) > 1 {
+            if (back as f64 - x as f64).abs() > gates.max_reverse_err_px {
                 continue;
             }
             let disparity = x as f64 - (xr as f64 + delta) + offset;
@@ -685,6 +710,7 @@ pub fn rectified_stereo_parameters(
         .filter(|p| p[0] > 0. && p[1] > 0.)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unique_patch_match(
     a: &[u8],
     b: &[u8],
@@ -693,6 +719,7 @@ fn unique_patch_match(
     x: usize,
     lo: usize,
     hi: usize,
+    gates: SpeckleMatchGates,
 ) -> Option<(usize, f64)> {
     if lo > hi || hi >= w - 2 {
         return None;
@@ -700,13 +727,13 @@ fn unique_patch_match(
     let mut scores = Vec::with_capacity(hi - lo + 1);
     let mut best = (-1.0, lo);
     for xx in lo..=hi {
-        let score = patch_zncc(a, b, w, y, x, xx);
+        let score = patch_zncc(a, b, w, y, x, xx, gates);
         scores.push(score);
         if score > best.0 {
             best = (score, xx);
         }
     }
-    if best.0 < 0.8 {
+    if best.0 < gates.min_zncc {
         return None;
     }
     let second = scores
@@ -715,7 +742,7 @@ fn unique_patch_match(
         .filter(|(i, _)| (i + lo).abs_diff(best.1) > 2)
         .map(|(_, s)| *s)
         .fold(-1.0, f64::max);
-    if best.0 - second < 0.08 {
+    if best.0 - second < gates.min_separation {
         return None;
     }
     let k = best.1 - lo;
@@ -728,7 +755,7 @@ fn unique_patch_match(
     }
     Some((best.1, delta))
 }
-fn patch_zncc(a: &[u8], b: &[u8], w: usize, y: usize, x: usize, xx: usize) -> f64 {
+fn patch_zncc(a: &[u8], b: &[u8], w: usize, y: usize, x: usize, xx: usize, gates: SpeckleMatchGates) -> f64 {
     let (mut sa, mut sb, mut aa, mut bb, mut ab) = (0., 0., 0., 0., 0.);
     for yy in y - 2..=y + 2 {
         for dx in 0..5 {
@@ -743,7 +770,7 @@ fn patch_zncc(a: &[u8], b: &[u8], w: usize, y: usize, x: usize, xx: usize) -> f6
     }
     let va = aa - sa * sa / 25.;
     let vb = bb - sb * sb / 25.;
-    if va < 200. || vb < 200. {
+    if va < gates.min_variance || vb < gates.min_variance {
         return -1.;
     }
     (ab - sa * sb / 25.) / (va * vb).sqrt()
@@ -879,6 +906,8 @@ pub fn triangulate_stereo_laser(
 /// Triangulated 3D laser point tagged with its calibrated laser plane index and IR1 image row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TriangulatedLaserPoint {
+    /// Absolute IR2 column mismatch of the accepted match, in pixels (not depth σ).
+    pub match_error_px: f32,
     pub plane_index: u8,
     pub row: u32,
     pub point_mm: [f64; 3],
@@ -933,28 +962,73 @@ pub fn triangulate_stereo_laser_masked_labeled(
             u
         }
     };
-    // Precompute squared mask radii once per frame (O(B) instead of recomputing sqrt in inner loop).
-    // Mask only the bright reflective dot (+ 2 px transition) so surrounding surface laser points
-    // are preserved right up to the black ring without carving oversized holes around markers.
-    let mask_circles = |blobs: &[crate::board::DetectedBlob]| -> Vec<(f64, f64, f64)> {
-        blobs
-            .iter()
-            .map(|b| {
-                let r = (f64::from(b.area_px) / std::f64::consts::PI)
-                    .sqrt()
-                    .max(2.0);
-                let pad_r = r * 1.15 + 2.0;
-                (b.u, b.v, pad_r * pad_r)
-            })
-            .collect()
+    // Stereo-triangulate markers visible in both cameras into 3D exclusion spheres so that
+    // background markers (e.g. on a turntable behind the part) do NOT punch parallax holes
+    // into foreground geometry via blind 2D masking. Unmatched single-camera blobs still use
+    // a 2D fallback mask.
+    let stereo_matches = if !left_blobs.is_empty() && !right_blobs.is_empty() {
+        crate::board::triangulate_stereo_markers_sized_indexed(
+            left_blobs,
+            &[],
+            right_blobs,
+            &[],
+            &[],
+            cal,
+            3.0,
+            z_min_mm,
+            z_max_mm,
+        )
+    } else {
+        Vec::new()
     };
-    let ir1_masks = mask_circles(ir1_blobs);
-    let ir2_masks = mask_circles(ir2_blobs);
+    let mut matched_left = vec![false; left_blobs.len()];
+    let mut matched_right = vec![false; right_blobs.len()];
+    let mut marker_spheres_3d: Vec<([f64; 3], f64)> = Vec::with_capacity(stereo_matches.len());
+    for m in &stereo_matches {
+        if m.left < matched_left.len() {
+            matched_left[m.left] = true;
+        }
+        if m.right < matched_right.len() {
+            matched_right[m.right] = true;
+        }
+        let r_mm = (m.marker.diameter_mm * 0.5 + 1.5).clamp(2.5, 6.0);
+        marker_spheres_3d.push((m.marker.position_mm, r_mm * r_mm));
+    }
+    let (ir1_matched, ir2_matched) = if cal.frame_mapping.swap_cameras {
+        (&matched_right[..], &matched_left[..])
+    } else {
+        (&matched_left[..], &matched_right[..])
+    };
+    let mask_circles =
+        |blobs: &[crate::board::DetectedBlob], matched: &[bool]| -> Vec<(f64, f64, f64)> {
+            blobs
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| !matched.get(idx).copied().unwrap_or(false))
+                .map(|(_, b)| {
+                    let r = (f64::from(b.area_px) / std::f64::consts::PI)
+                        .sqrt()
+                        .max(2.0);
+                    let pad_r = r * 1.15 + 2.0;
+                    (b.u, b.v, pad_r * pad_r)
+                })
+                .collect()
+        };
+    let ir1_masks = mask_circles(ir1_blobs, ir1_matched);
+    let ir2_masks = mask_circles(ir2_blobs, ir2_matched);
     let is_masked = |u: f64, v: f64, masks: &[(f64, f64, f64)]| -> bool {
         masks.iter().any(|&(bu, bv, r2)| {
             let du = u - bu;
             let dv = v - bv;
             du * du + dv * dv <= r2
+        })
+    };
+    let is_masked_3d = |p: [f64; 3]| -> bool {
+        marker_spheres_3d.iter().any(|&(c, r2)| {
+            let dx = p[0] - c[0];
+            let dy = p[1] - c[1];
+            let dz = p[2] - c[2];
+            dx * dx + dy * dy + dz * dz <= r2
         })
     };
 
@@ -1004,6 +1078,9 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     continue;
                 };
                 if !(z_min_mm..=z_max_mm).contains(&p[2]) {
+                    continue;
+                }
+                if !marker_spheres_3d.is_empty() && is_masked_3d(p) {
                     continue;
                 }
                 let Some((u_proj, v)) = project_point(
@@ -1078,9 +1155,7 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     }
                     _ => None,
                 };
-                if let Some((residual, key)) = matched
-                    && residual <= 1.0
-                {
+                if let Some((residual, key)) = matched {
                     match best {
                         None => best = Some((residual, plane.index, p, key)),
                         Some((best_res, _, _, _)) if residual < best_res => {
@@ -1095,11 +1170,13 @@ pub fn triangulate_stereo_laser_masked_labeled(
                 }
             }
             if let Some((score, plane_index, point, key)) = best
-                && second_score - score > 1.0
+                && score <= 0.9
+                && second_score - score > 0.8
             {
                 matches.push((
                     key,
                     TriangulatedLaserPoint {
+                        match_error_px: score as f32,
                         plane_index,
                         row: peak.row,
                         point_mm: point,
@@ -1210,7 +1287,8 @@ mod stereo_regressions {
             }
         }
         let c = calibration();
-        let pts = stereo_speckle_to_points(&a, &b, 128, 64, &c, 8, 150., 650.);
+        let pts =
+            stereo_speckle_to_points(&a, &b, 128, 64, &c, 8, 150., 650., SpeckleMatchGates::default());
         assert!(pts.len() > 50, "{}", pts.len());
         for p in pts {
             assert!((p[2] - 200.).abs() < 2., "{:?}", p);
@@ -1219,7 +1297,10 @@ mod stereo_regressions {
             .map(|i| if i % 4 < 2 { 220 } else { 20 })
             .collect();
         assert!(
-            stereo_speckle_to_points(&repeated, &repeated, 128, 64, &c, 8, 100., 1000.).is_empty()
+            stereo_speckle_to_points(
+                &repeated, &repeated, 128, 64, &c, 8, 100., 1000., SpeckleMatchGates::default()
+            )
+            .is_empty()
         );
     }
     #[test]
@@ -1254,6 +1335,11 @@ mod stereo_regressions {
                 peak_intensity: 220,
             });
         }
+        let mut shifted = right.clone();
+        for peak in &mut shifted { peak.subpixel_col += 0.25; }
+        let labeled = triangulate_stereo_laser_masked_labeled(std::slice::from_ref(&left), &[shifted], &[], &[], &c, 100., 550.);
+        assert!(!labeled.is_empty());
+        assert!(labeled.iter().all(|p| (p.match_error_px - 0.25).abs() < 0.001));
         let pts = triangulate_stereo_laser(&[left], &[right], &c);
         // One ray has two equally plausible plane projections in this synthetic layout.
         assert_eq!(pts.len(), 3);
@@ -1358,6 +1444,7 @@ mod stereo_regressions {
             pts.push(TriangulatedLaserPoint {
                 plane_index: 0,
                 row: 100 + i * 4,
+                match_error_px: 0.1,
                 point_mm: [10.0, i as f64 * 0.8, 250.0],
             });
         }
@@ -1365,17 +1452,20 @@ mod stereo_regressions {
         pts.push(TriangulatedLaserPoint {
             plane_index: 0,
             row: 200,
+            match_error_px: 0.1,
             point_mm: [10.0, 80.0, 320.0],
         });
         // Isolated 2-row noise glitch on plane 1
         pts.push(TriangulatedLaserPoint {
             plane_index: 1,
             row: 120,
+            match_error_px: 0.1,
             point_mm: [20.0, 10.0, 260.0],
         });
         pts.push(TriangulatedLaserPoint {
             plane_index: 1,
             row: 124,
+            match_error_px: 0.1,
             point_mm: [20.0, 10.8, 260.0],
         });
         let filtered = filter_contiguous_laser_stripes(pts, 12, 5.0, 3);

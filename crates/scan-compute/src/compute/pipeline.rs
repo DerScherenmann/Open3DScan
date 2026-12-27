@@ -500,7 +500,12 @@ mod tests {
         let ctx = Arc::new(pollster::block_on(ComputeContext::new_vulkan()).unwrap());
         let profile = ComputeProfile {
             nir: NirStereoConfig {
-                stride: 8,
+                // At this fixture's ~333 mm depth and 100 px focal length,
+                // stride 8 separates neighbors by ~27 mm: the GPU point-cloud
+                // path intentionally rejects them with its 15 mm isolation
+                // filter. Use a connected plane to test matching parity rather
+                // than comparing that filter with the unfiltered CPU reference.
+                stride: 4,
                 ..Default::default()
             },
             ..Default::default()

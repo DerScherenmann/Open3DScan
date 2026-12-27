@@ -1,0 +1,20 @@
+{
+  "cargo test --workspace -- --nocapture": {"exit": 0, "passed": 219, "failed": 0, "ignored": 7, "note": "An unignored replay test explicitly skips because local recording/calibration is absent; not hardware/replay validation."},
+  "cargo test -p scan-compute vulkan_ -- --ignored --nocapture": {"exit": 0, "passed": 2},
+  "cargo test -p scan-backend live_nir_fuses_only_scanning_frames_and_publishes_final_surface -- --ignored --nocapture": {"exit": 0, "passed": 1, "scanner_access": false},
+  "cargo check --workspace": {"exit": 0},
+  "cargo clippy --workspace --all-targets": {"exit": 0, "note": "Existing workspace warnings remain; no warnings in newly added safety/sweep modules."},
+  "cargo build --release -p scan-app": {"exit": 0, "artifact": "target/release/scan-app"},
+  "final synthetic sweep": {"exit": 0, "requested_runs": 252, "completed_runs": 252},
+  "final sampled real sweep": {"exit": 0, "requested_runs": 15, "completed_runs": 15},
+  "final full-size real run": {"exit": 0, "requested_runs": 1, "completed_runs": 1, "input_points": 40168},
+  "original smoothing RED": {"test": "low_confidence_smoothing_must_not_generate_huge_triangles", "exit": 101, "observed_max_displacement_mm": 50222424, "evidence": "smoothing-before.csv and initial tool output"},
+  "hole fill RED": {"exit": 101, "observed_max_edge_mm": 16.970562, "log": "logs/goal-hole-red.log"},
+  "sliver RED": {"exit": 101, "log": "logs/goal-sliver-red.log"},
+  "orientation RED": {"exit": 101, "log": "logs/goal-flip-red.log"},
+  "green_geometry_tests": {"exit": 0, "log": "logs/goal-geom-green.log"},
+  "git diff --check": {"exit": 0},
+  "gui_interaction_tested": false,
+  "scanner_accessed": false,
+  "committed_or_pushed": false
+}

@@ -4,54 +4,78 @@
 
 mod coord_system;
 mod multi_scan;
+#[cfg(test)]
+mod tests;
 
 use super::PanelCtx;
-use crate::interaction::SinglePickMode;
-use crate::ui_kit::segmented_pills;
+use crate::app::ribbon::catalog::Tool;
 use coord_system::CoordSystemTool;
 use multi_scan::MultiScanTool;
+use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AlignTab {
-    CoordSystem,
-    MultiScan,
+fn text(de: bool) -> impl Fn(&'static str, &'static str) -> &'static str {
+    move |german, english| if de { german } else { english }
 }
 
+#[derive(Default)]
 pub struct AlignPanel {
-    tab: AlignTab,
     coord_system: CoordSystemTool,
     multi_scan: MultiScanTool,
 }
 
-impl Default for AlignPanel {
-    fn default() -> Self {
-        Self {
-            tab: AlignTab::CoordSystem,
-            coord_system: CoordSystemTool::default(),
-            multi_scan: MultiScanTool::default(),
+impl AlignPanel {
+    pub(crate) fn parameters(&self, tool: Tool) -> Value {
+        match tool {
+            Tool::Coordinates | Tool::Base | Tool::Transform => self.coord_system.parameters(tool),
+            Tool::Multi | Tool::Register | Tool::Merge => self.multi_scan.parameters(tool),
+            _ => json!({}),
         }
     }
-}
 
-impl AlignPanel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
-        let tabs = [
-            (AlignTab::CoordSystem, "Coordinate System"),
-            (AlignTab::MultiScan, "Multi-Scan Align"),
-        ];
-        if let Some(next) = segmented_pills(ui, self.tab, &tabs) {
-            self.tab = next;
-            ctx.interaction.single_pick_mode = SinglePickMode::None;
-            ctx.interaction.preview_transform = None;
-            if next == AlignTab::CoordSystem {
-                ctx.interaction.split_align.active = false;
+    pub(crate) fn restore(&mut self, tool: Tool, v: &Value) -> bool {
+        let Some(obj) = v.as_object() else {
+            return false;
+        };
+        match tool {
+            Tool::Coordinates | Tool::Base | Tool::Transform => {
+                self.coord_system.restore(tool, v, obj.len())
             }
+            Tool::Multi | Tool::Register | Tool::Merge => {
+                self.multi_scan.restore(tool, v, obj.len())
+            }
+            _ => false,
         }
-        ui.add_space(8.0);
+    }
 
-        match self.tab {
-            AlignTab::CoordSystem => self.coord_system.ui(ui, ctx),
-            AlignTab::MultiScan => self.multi_scan.ui(ui, ctx),
+    pub(crate) fn operation_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        tool: Tool,
+        de: bool,
+    ) {
+        match tool {
+            Tool::Coordinates | Tool::Base | Tool::Transform => {
+                self.coord_system.ui(ui, ctx, tool, de)
+            }
+            Tool::Multi | Tool::Register | Tool::Merge => self.multi_scan.ui(ui, ctx, tool, de),
+            _ => {}
+        }
+    }
+
+    // Multi-scan workflows commit from their own step-specific buttons.
+    pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
+        self.coord_system.apply(ctx, tool)
+    }
+
+    pub(crate) fn cancel_operation(&mut self, tool: Tool, ctx: &mut PanelCtx<'_>) {
+        match tool {
+            Tool::Coordinates | Tool::Base | Tool::Transform => self.coord_system.cancel(ctx, tool),
+            Tool::Multi => {
+                ctx.interaction.split_align.active = false;
+                ctx.interaction.split_align.clear_picks();
+            }
+            _ => {}
         }
     }
 }

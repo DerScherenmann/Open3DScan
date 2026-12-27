@@ -75,4 +75,4 @@ To switch modes via `SET_STRUCT_EXT` (`0x001c`, `prop 1043`), prepend `[0x00, 0x
 
 - **`prop 4024` (`0x0fb8`, 110 bytes)**: Packed 5×22-byte stream resolution scaling table (`src_w: u16, src_h: u16, dst_w: u16, dst_h: u16, ...` — e.g. `1280x800 -> 480x300`, `1280x800 -> 1280x800`, `1280x800 -> 960x600`, `1280x800 -> 1920x1200`). Not IMU calibration.
 - **`prop 1037` (`0x040d`, 58 bytes via `GET_STRUCT_PROP`)**: Hardware exposure/gain range struct starting with `[min_exp_us: u32, max_exp_us: u32, min_gain: u32, max_gain: u32]` (on Raptor FW `1.5.7`: `200`, `12000`, `1000`, `15000`).
-- **`prop 4036` (`0x0fc4`, 980 bytes via `0x0011`/`0x0012`/`0x0013`)**: Extended sensor/calibration binary block (requires further live verification before parsing).
+- **`prop 4036` (`0x0fc4`)**: Factory IMU calibration (`OBIMUCalibrateParams`, 976-byte `OBSingleIMUParams` records). Layout documented in `orbbec-xu-protocol.md`. The official app does not read it during init (usbmon-verified); our driver reads it non-fatally. An early probe noted 980 bytes — unverified; the raw blob is retained in recordings for offline reconciliation.

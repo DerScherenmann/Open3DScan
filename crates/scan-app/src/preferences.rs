@@ -1,0 +1,325 @@
+//! User preferences, stored separately from window geometry.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::controls::Controls;
+use scan_backend::CaptureProfile;
+use scan_compute::gpu::DeviceChoice;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    Deutsch,
+    English,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Design {
+    #[default]
+    Studio,
+    Contrast,
+    Graphite,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preferences {
+    pub render: DeviceChoice,
+    pub compute: DeviceChoice,
+    pub language: Language,
+    pub design: Design,
+    pub scale: f32,
+    pub compact: bool,
+    pub floating_tools: bool,
+    pub performance: u8,
+    pub capture: CaptureProfile,
+    pub controls: Controls,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            render: DeviceChoice::Auto,
+            compute: DeviceChoice::Auto,
+            language: Language::default(),
+            design: Design::default(),
+            scale: 1.0,
+            compact: false,
+            floating_tools: false,
+            performance: 0,
+            capture: CaptureProfile::HighEnd,
+            controls: Controls::default(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn text<'a>(&self, de: &'a str, en: &'a str) -> &'a str {
+        match self.language {
+            Language::Deutsch => de,
+            Language::English => en,
+        }
+    }
+
+    pub fn load() -> Self {
+        config_path().map_or_else(Self::default, |path| Self::load_from(&path))
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path().ok_or("Neither XDG_CONFIG_HOME nor HOME is available")?;
+        self.save_to(&path)
+            .map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path).map_or_else(|_| Self::default(), |text| Self::parse(&text))
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut prefs = Self {
+            controls: Controls::parse(text),
+            ..Self::default()
+        };
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            match (key.trim(), value.trim()) {
+                ("render", v) => prefs.render = parse_device(v),
+                ("compute", v) => prefs.compute = parse_device(v),
+                ("language", "en") => prefs.language = Language::English,
+                ("design", "contrast") => prefs.design = Design::Contrast,
+                ("design", "graphite") => prefs.design = Design::Graphite,
+                ("scale", v) => prefs.scale = v.parse().unwrap_or(1.0),
+                ("performance", v) => {
+                    prefs.performance = v.parse().ok().filter(|n: &u8| *n <= 5).unwrap_or(0)
+                }
+                ("floating_tools", "true") => prefs.floating_tools = true,
+                ("compact", v) => prefs.compact = v == "true",
+                ("capture", v) => prefs.capture = match v {
+                    "classic" => CaptureProfile::Classic,
+                    "laser-plus" => CaptureProfile::LaserPlus,
+                    _ => CaptureProfile::HighEnd,
+                },
+                _ => {}
+            }
+        }
+        prefs.normalized()
+    }
+
+    fn normalized(mut self) -> Self {
+        if self.render == DeviceChoice::Cpu {
+            self.render = DeviceChoice::Auto;
+        }
+        self.scale = if self.scale.is_nan() {
+            1.0
+        } else {
+            self.scale.clamp(0.8, 1.5)
+        };
+        self
+    }
+
+    fn serialize(&self) -> String {
+        let prefs = self.clone().normalized();
+        let design = match prefs.design {
+            Design::Studio => "studio",
+            Design::Contrast => "contrast",
+            Design::Graphite => "graphite",
+        };
+        format!(
+            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nfloating_tools={}\nperformance={}\ncapture={}\n{}",
+            device_name(&prefs.render),
+            device_name(&prefs.compute),
+            prefs.text("de", "en"),
+            prefs.scale,
+            prefs.compact,
+            prefs.floating_tools,
+            prefs.performance,
+            match prefs.capture {
+                CaptureProfile::Classic => "classic",
+                CaptureProfile::LaserPlus => "laser-plus",
+                CaptureProfile::HighEnd => "high-end",
+            },
+            prefs.controls.serialize(),
+        )
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        save_atomic(path, self.serialize().as_bytes())
+    }
+}
+
+pub(crate) fn save_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    // Exclusive creation keeps concurrent saves independent, even after a crash.
+    let (tmp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".preferences-{}-{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = file
+        .write_all(data)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(crate) fn config_path() -> Option<PathBuf> {
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let root = absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".config")))?;
+    Some(root.join("creality-raptor-reverse/preferences.conf"))
+}
+
+fn device_name(choice: &DeviceChoice) -> String {
+    match choice {
+        DeviceChoice::Auto => "auto".into(),
+        DeviceChoice::Cpu => "cpu".into(),
+        DeviceChoice::Adapter { vendor, device } => format!("{vendor}:{device}"),
+    }
+}
+
+fn parse_device(value: &str) -> DeviceChoice {
+    if value == "cpu" {
+        DeviceChoice::Cpu
+    } else if let Some((vendor, device)) = value.split_once(':')
+        && let (Ok(vendor), Ok(device)) = (vendor.parse(), device.parse())
+    {
+        DeviceChoice::Adapter { vendor, device }
+    } else {
+        DeviceChoice::Auto
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_survive_preferences_roundtrip() {
+        let prefs = Preferences::parse("navigation=left,right,-1.5\nhotkey.fit=Alt+F");
+        assert!(prefs.serialize().contains("navigation=left,right,-1.5\n"));
+        assert!(prefs.serialize().contains("hotkey.fit=Alt+F\n"));
+        assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
+    }
+
+    #[test]
+    fn defaults_and_translation() {
+        let mut prefs = Preferences::default();
+        assert_eq!(prefs.render, DeviceChoice::Auto);
+        assert_eq!(prefs.compute, DeviceChoice::Auto);
+        assert_eq!(prefs.language, Language::Deutsch);
+        assert_eq!(prefs.design, Design::Studio);
+        assert_eq!(prefs.scale, 1.0);
+        assert!(!prefs.compact);
+        assert_eq!(prefs.text("Ja", "Yes"), "Ja");
+        prefs.language = Language::English;
+        assert_eq!(prefs.text("Ja", "Yes"), "Yes");
+    }
+
+    #[test]
+    fn laser_plus_round_trip_preserves_inspector_and_preview() {
+        let prefs = Preferences::parse("performance=3\ncapture=laser-plus\nfloating_tools=true\n");
+        assert_eq!(prefs.capture, scan_backend::CaptureProfile::LaserPlus);
+        assert!(prefs.floating_tools);
+        assert_eq!(prefs.performance, 3);
+        assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
+    }
+
+    #[test]
+    fn classic_capture_is_opt_in_and_independent_of_preview() {
+        for value in ["performance=1", "capture=unknown", "capture=high-end"] {
+            assert_eq!(Preferences::parse(value).capture, CaptureProfile::HighEnd);
+        }
+        let prefs = Preferences::parse("performance=5\ncapture=classic\n");
+        assert_eq!(prefs.capture, CaptureProfile::Classic);
+        assert_eq!(prefs.performance, 5);
+        assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
+    }
+    #[test]
+    fn performance_round_trip_and_default() {
+        assert!(
+            Preferences::default()
+                .serialize()
+                .contains("performance=0\n")
+        );
+        for i in 1..=5 {
+            let s = format!("performance={i}\n");
+            assert!(Preferences::parse(&s).serialize().contains(&s));
+        }
+        assert_eq!(Preferences::parse("performance=66"), Preferences::default());
+    }
+    #[test]
+    fn floating_inspector_survives_preferences_roundtrip() {
+        let saved = Preferences::parse("floating_tools=true").serialize();
+        assert!(saved.contains("floating_tools=true\n"));
+    }
+
+    #[test]
+    fn save_replaces_file_without_changing_old_readers() {
+        let dir = std::env::temp_dir().join(format!("scan-prefs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config/preferences.conf");
+        assert_eq!(Preferences::load_from(&path), Preferences::default());
+        let mut prefs = Preferences {
+            render: DeviceChoice::Adapter {
+                vendor: 1,
+                device: u32::MAX,
+            },
+            compute: DeviceChoice::Cpu,
+            language: Language::English,
+            design: Design::Graphite,
+            scale: 1.25,
+            compact: true,
+            floating_tools: true,
+            performance: 4,
+            capture: CaptureProfile::Classic,
+            controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),
+        };
+        prefs.save_to(&path).unwrap();
+        let old = dir.join("old");
+        fs::hard_link(&path, &old).unwrap();
+        let first = prefs.clone();
+        prefs.design = Design::Contrast;
+        prefs.compute = prefs.render.clone();
+        prefs.save_to(&path).unwrap();
+        assert_eq!(Preferences::load_from(&path), prefs);
+        assert_eq!(Preferences::load_from(&old), first);
+        assert!(prefs.save_to(&dir.join("config")).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_render_and_scale_are_sanitized_in_both_directions() {
+        for (scale, expected) in [(0.1, 0.8), (2.0, 1.5), (f32::NAN, 1.0)] {
+            let parsed = Preferences::parse(&format!(
+                "render=cpu\nscale={scale}\ncompute=12:x\ncompact=true"
+            ));
+            assert_eq!(parsed.render, DeviceChoice::Auto);
+            assert_eq!(parsed.compute, DeviceChoice::Auto);
+            assert_eq!(parsed.scale, expected);
+            assert!(parsed.compact);
+            let prefs = Preferences {
+                render: DeviceChoice::Cpu,
+                scale,
+                ..Preferences::default()
+            };
+            let saved = prefs.serialize();
+            assert!(saved.contains("render=auto\n"));
+            assert!(saved.contains(&format!("scale={expected}\n")));
+        }
+    }
+}

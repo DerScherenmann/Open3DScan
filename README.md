@@ -18,15 +18,11 @@ Clean-room, open-source, Linux-first 3D scanning, editing, alignment, meshing, t
 - C++20 compiler (`g++` or `clang++`) and `ar`
 - Vulkan drivers (e.g. `mesa` / RADV on AMD, ANV on Intel, or NVIDIA Vulkan)
 
-### 1. Install USB & HID udev Rules (Required Once)
+### Scanner setup (no terminal required)
 
-Grants non-root access to `/dev/hidraw*` (IMU) and disables USB autosuspend for 60 fps stability:
+Run the native desktop release as your normal user. Connect a first-generation CR-Scan Raptor and open **Preferences → Hardware** or **Scanners → Set up scanner**. The wizard checks USB, video, HIDRAW and the USB device's actual power state. If prompted, install the bundled helper package, approve the device-specific rule through Polkit, then reconnect the scanner. On Bazzite, restart after staging the helper RPM. This does not change global USB power management. Never launch the app with sudo.
 
-```bash
-sudo cp tools/udev/99-creality-raptor.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-```
+[Setup guide and packaging](docs/hardware/scanner-setup.md) · [HTML roadmap](docs/roadmap.html)
 
 ---
 

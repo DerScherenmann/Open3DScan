@@ -4,7 +4,7 @@
 use egui::{Rect, Sense, Vec2};
 use scan_api::{
     AppStateSnapshot, DetectedMarker, EditCmd, ScanSessionState, ScannerBackend, SceneNodeId,
-    SceneNodeKind, SelectionTool, ShadingMode, UiCommand,
+    SceneNodeKind, SelectionTool, UiCommand,
 };
 use scan_compute::camera::mat4_mul;
 
@@ -32,6 +32,7 @@ impl ViewportWidget {
         time_secs: f64,
         show_selection_tools: bool,
         interaction: &mut ViewportInteraction,
+        shading: super::toolbar::ShadingControls<'_>,
     ) -> Rect {
         let avail = ui.available_size().max(Vec2::new(64.0, 64.0));
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -42,29 +43,36 @@ impl ViewportWidget {
                 .iter()
                 .any(|n| n.id == *id && n.kind == SceneNodeKind::PointCloud)
         });
-        let selected_count = active_cloud_id
-            .and_then(|id| backend.point_cloud_buffer(id))
-            .map(|b| b.selected.iter().filter(|&&s| s).count())
-            .unwrap_or(0);
+        let selected_count = self.selected_point_count(snap.project_epoch, active_cloud_id, backend);
 
-        let pick_mode = interaction.single_pick_mode;
-        let selection_active = show_selection_tools
+        let preview = snap.timeline_preview.is_some();
+        let pick_mode = if preview { SinglePickMode::None } else { interaction.single_pick_mode };
+        let hole_mode = !preview && interaction.hole_tool.active;
+        let selection_active = show_selection_tools && !preview
             && snap.selection_tool != SelectionTool::None
-            && pick_mode == SinglePickMode::None;
+            && pick_mode == SinglePickMode::None && !hole_mode;
         let shift_held = ui.input(|i| i.modifiers.shift);
-        let scanner_pose_active = snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
+        let scanner_pose_active = !show_selection_tools && snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
 
-        let user_moved_camera = self.main_pane.handle_camera_input(ui, &response);
+        let user_moved_camera = self
+            .main_pane
+            .handle_camera_input(ui, &response, selection_active || hole_mode);
+        let brushing = selection_active && matches!(snap.selection_tool, SelectionTool::Brush { .. });
+        if !brushing || user_moved_camera {
+            self.brush = None;
+        }
         if user_moved_camera {
             self.clear_active_stroke();
+        } else if brushing {
+            self.update_brush(&response, snap, backend, active_cloud_id, shift_held, commands);
         } else if response.dragged_by(egui::PointerButton::Primary)
             && selection_active
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.handle_selection_drag(snap, backend, active_cloud_id, rect, aspect, pos, commands);
+            self.handle_selection_drag(snap, pos);
         }
 
-        if response.drag_stopped_by(egui::PointerButton::Primary) && selection_active {
+        if response.drag_stopped_by(egui::PointerButton::Primary) && selection_active && !brushing {
             self.commit_selection_stroke(
                 snap,
                 backend,
@@ -82,16 +90,20 @@ impl ViewportWidget {
         }
 
         // Follow scanner pose during Armed/Scanning; detach on Pause/Stop or user orbit.
-        let user_dragging = response.dragged_by(egui::PointerButton::Primary)
-            || response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Secondary);
-        if self.follow_scan
+        let user_dragging = response.dragged();
+        if !show_selection_tools && self.follow_scan
             && let Some(sp) = snap.scanner_pose
             && sp.attach_viewport
         {
+            let rolled_up = roll_up_vector(
+                sp.eye_mm,
+                sp.target_mm,
+                sp.up_mm,
+                self.scanner_cam_roll_quarters,
+            );
             self.main_pane
                 .camera
-                .set_look_at(sp.eye_mm, sp.target_mm, sp.up_mm, 0.25);
+                .set_look_at(sp.eye_mm, sp.target_mm, rolled_up, 0.25);
         } else if self.follow_scan
             && snap.scanner_pose.is_none()
             && !user_dragging
@@ -111,7 +123,7 @@ impl ViewportWidget {
         let mut nodes_to_render = Vec::new();
         let mut scene_markers: Vec<DetectedMarker> = Vec::new();
         for node in &snap.scene {
-            if !node.visible {
+            if !self.offline_preview.map_or(node.visible, |source| node.id == source) {
                 continue;
             }
             let model = if let Some((pid, pmat)) = interaction.preview_transform
@@ -128,18 +140,44 @@ impl ViewportWidget {
             }
         }
 
-        let markers_to_draw: &[DetectedMarker] = if !is_live_scan && !scene_markers.is_empty() {
+        let markers_to_draw: &[DetectedMarker] = if show_selection_tools || (!is_live_scan && !scene_markers.is_empty()) {
             &scene_markers
         } else {
             &snap.markers
         };
-        let render_grid = (self.show_grid || interaction.force_grid) && show_selection_tools;
-        let effective_shading =
-            if show_selection_tools && snap.shading_mode == ShadingMode::ScanQuality {
-                ShadingMode::Solid
+        #[cfg(feature = "experimental-t14")]
+        let voxel_display = {
+            use crate::interaction::VoxelDisplay;
+            let display = if !show_selection_tools && interaction.voxel_display == VoxelDisplay::Live
+                && matches!(snap.device.live_resolution, scan_api::ResolutionMode::Adaptive { .. })
+            {
+                VoxelDisplay::Live
+            } else if show_selection_tools && !is_live_scan && !scanner_pose_active
+                && interaction.voxel_display != VoxelDisplay::Live
+            {
+                interaction.voxel_display
             } else {
-                snap.shading_mode
+                VoxelDisplay::Off
             };
+            let pane = &mut self.main_pane;
+            let previous_near = pane.camera.near;
+            if std::mem::take(&mut interaction.focus_voxels)
+                && super::voxels::focus(&mut pane.camera, display, snap, &nodes_to_render)
+            {
+                pane.voxel_saved_near.get_or_insert(previous_near);
+                self.follow_scan = false;
+            }
+            if display == VoxelDisplay::Off {
+                if let Some(near) = pane.voxel_saved_near.take() {
+                    pane.camera.near = near;
+                    pane.camera.distance = pane.camera.distance.max(15.0);
+                }
+            } else if pane.voxel_saved_near.is_some() {
+                pane.camera.near = (pane.camera.distance * 0.08).clamp(0.004, 1.0);
+            }
+            display
+        };
+        let render_grid = (self.show_grid || interaction.force_grid) && show_selection_tools;
 
         self.main_pane.render_into_rect(
             ui,
@@ -150,15 +188,73 @@ impl ViewportWidget {
             &nodes_to_render,
             markers_to_draw,
             self.show_markers,
-            self.show_laser_lines,
-            effective_shading,
+            !show_selection_tools && self.show_laser_lines,
+            shading.mode,
             render_grid,
         );
 
         let painter = ui.painter_at(rect);
+        if show_selection_tools && !preview && !hole_mode && !is_live_scan && snap.fusion_preview.is_none()
+            && interaction.feature_overlay.is_none() && interaction.precision_overlay.is_none() {
+            super::measurements::draw(&painter,rect,&self.main_pane.camera,backend,snap,interaction,&nodes_to_render);
+        }
+        if !hole_mode && !is_live_scan
+            && let Some((recipe,original,focus)) = interaction.feature_overlay
+            && snap.active_node == Some(recipe.source)
+            && let Some(map) = snap.feature_maps.iter().find(|m| m.source == recipe.source && m.hash == recipe.hash)
+            && let Some((_,model)) = nodes_to_render.iter().find(|(n,_)| n.id == recipe.source)
+            && let Some(cloud) = backend.point_cloud_buffer(recipe.source)
+            && cloud.positions.len() == map.labels.len()
+        {
+            use super::picking::{project_to_screen, transform_point};
+            for (&p,&label) in cloud.positions.iter().zip(map.labels.iter()).step_by(map.labels.len().div_ceil(15000).max(1)) {
+                let idx = (label as usize).wrapping_sub(1);
+                let proposal = recipe.proposal(map,idx,p);
+                let pos = if original { p } else { proposal.map_or(p,|q| q.0) };
+                let color = if focus == Some(idx) { egui::Color32::YELLOW }
+                    else if proposal.is_none() { egui::Color32::from_gray(115) }
+                    else { match map.regions[idx].shape {
+                        scan_api::FeatureShape::Plane {..} => egui::Color32::from_rgb(70,150,255),
+                        scan_api::FeatureShape::Cylinder {..} => egui::Color32::from_rgb(28,232,193),
+                    }};
+                if let Some(screen) = project_to_screen(&self.main_pane.camera,rect,aspect,transform_point(*model,pos)) {
+                    painter.circle_filled(screen,if focus == Some(idx) {3.} else {1.7},color);
+                }
+            }
+        }
+        if !hole_mode && !is_live_scan
+            && let Some((recipe, original)) = interaction.precision_overlay
+            && let Some(preview) = snap.precision_preview.as_ref().filter(|p| p.recipe == recipe)
+            && let Some(report) = snap.cylinder_measurements.get(recipe.report)
+            && snap.active_node == Some(report.node)
+            && let Some((_, model)) = nodes_to_render.iter().find(|(n, _)| n.id == report.node)
+            && backend.point_cloud_buffer(report.node).is_some_and(|c| c.revision == preview.revision)
+        {
+            use super::picking::{project_to_screen, transform_point};
+            for &(before, after, error) in preview.samples.iter() {
+                let world = transform_point(*model, if original { before } else { after });
+                if let Some(pos) = project_to_screen(&self.main_pane.camera, rect, aspect, world) {
+                    let color = match error {
+                        None => egui::Color32::GRAY,
+                        Some(e) if e.abs() <= recipe.limit_mm * 0.1 => egui::Color32::LIGHT_GREEN,
+                        Some(e) if e < 0. => egui::Color32::LIGHT_BLUE,
+                        _ => egui::Color32::LIGHT_RED,
+                    };
+                    painter.circle_filled(pos, 2.2, color);
+                }
+            }
+        }
+        if hole_mode
+            && let Some(node) = crate::hole_tool::HoleTool::target(snap)
+            && let Some(mesh) = backend.mesh_buffer(node.id)
+        {
+            interaction.hole_tool.viewport(&painter, &response, &self.main_pane.camera, node, mesh);
+        }
+        #[cfg(feature = "experimental-t14")]
+        super::voxels::draw(&painter, &self.main_pane.camera, rect, voxel_display, snap, &nodes_to_render);
 
-        // Interactive 3D picking (Floor 3-Point, Marker Selection, Coord 3-Point)
-        if show_selection_tools && pick_mode != SinglePickMode::None {
+        // Interactive 3D picking (Floor 3-Point, Marker Selection, Coord 3-Point, Cylinder seed)
+        if show_selection_tools && pick_mode != SinglePickMode::None && !hole_mode {
             self.handle_single_pick_mode(
                 &painter,
                 &response,
@@ -167,6 +263,7 @@ impl ViewportWidget {
                 backend,
                 snap,
                 interaction,
+                commands,
             );
         }
 
@@ -197,6 +294,9 @@ impl ViewportWidget {
         }
 
         if show_selection_tools {
+            if let Some(stroke) = &self.brush {
+                stroke.paint(&painter);
+            }
             paint_selection_stroke(
                 &painter,
                 snap.selection_tool,
@@ -204,19 +304,23 @@ impl ViewportWidget {
                 self.drag_end,
                 &self.lasso_points,
                 response.hover_pos(),
+                self.brush.as_ref().map_or(shift_held, |s| s.deselect),
             );
         }
 
-        paint_tracking_banner(
-            &painter,
-            rect,
-            snap.device.session_state,
-            snap.device.tracking_health,
-            snap.device.tracking_mode,
-            !show_selection_tools,
-            !snap.scene.is_empty(),
-            time_secs,
-        );
+        if !show_selection_tools {
+            paint_tracking_banner(
+                &painter,
+                rect,
+                snap.device.session_state,
+                snap.device.tracking_health,
+                snap.device.tracking_issue,
+                snap.device.tracking_mode,
+                !show_selection_tools,
+                !snap.scene.is_empty(),
+                time_secs,
+            );
+        }
 
         self.ui_floating_toolbar(
             ui,
@@ -226,22 +330,13 @@ impl ViewportWidget {
             show_selection_tools,
             active_cloud_id,
             selected_count,
+            shading,
         );
 
         rect
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_selection_drag(
-        &mut self,
-        snap: &AppStateSnapshot,
-        backend: &dyn ScannerBackend,
-        active_cloud_id: Option<SceneNodeId>,
-        rect: Rect,
-        aspect: f32,
-        pos: egui::Pos2,
-        commands: &mut Vec<UiCommand>,
-    ) {
+    fn handle_selection_drag(&mut self, snap: &AppStateSnapshot, pos: egui::Pos2) {
         match snap.selection_tool {
             SelectionTool::Box => {
                 if self.drag_start.is_none() {
@@ -258,29 +353,7 @@ impl ViewportWidget {
                     self.lasso_points.push(pos);
                 }
             }
-            SelectionTool::Brush { radius_px } => {
-                if let Some(target) = active_cloud_id
-                    && let Some(node) = snap.scene.iter().find(|n| n.id == target)
-                    && let Some(buf) = backend.point_cloud_buffer(target)
-                {
-                    let hits = hit_test_points(
-                        &self.main_pane.camera,
-                        rect,
-                        aspect,
-                        node.transform,
-                        &buf.positions,
-                        |p| p.distance(pos) <= radius_px,
-                    );
-                    if !hits.is_empty() {
-                        commands.push(UiCommand::Edit(EditCmd::SelectPoints {
-                            target,
-                            indices: hits,
-                            additive: true,
-                        }));
-                    }
-                }
-            }
-            SelectionTool::None => {}
+            SelectionTool::Brush { .. } | SelectionTool::None => {}
         }
     }
 
@@ -292,7 +365,7 @@ impl ViewportWidget {
         active_cloud_id: Option<SceneNodeId>,
         rect: Rect,
         aspect: f32,
-        shift_held: bool,
+        deselect: bool,
         commands: &mut Vec<UiCommand>,
     ) {
         let Some(target) = active_cloud_id else {
@@ -304,6 +377,7 @@ impl ViewportWidget {
         let Some(buf) = backend.point_cloud_buffer(target) else {
             return;
         };
+        let additive = self.selection_additive;
         match snap.selection_tool {
             SelectionTool::Box => {
                 if let (Some(a), Some(b)) = (self.drag_start, self.drag_end) {
@@ -319,7 +393,8 @@ impl ViewportWidget {
                     commands.push(UiCommand::Edit(EditCmd::SelectPoints {
                         target,
                         indices: hits,
-                        additive: shift_held,
+                        additive,
+                        deselect,
                     }));
                 }
             }
@@ -337,7 +412,8 @@ impl ViewportWidget {
                     commands.push(UiCommand::Edit(EditCmd::SelectPoints {
                         target,
                         indices: hits,
-                        additive: shift_held,
+                        additive,
+                        deselect,
                     }));
                 }
             }
@@ -355,6 +431,7 @@ impl ViewportWidget {
         backend: &dyn ScannerBackend,
         snap: &AppStateSnapshot,
         interaction: &mut ViewportInteraction,
+        commands: &mut Vec<UiCommand>,
     ) {
         let pick_mode = interaction.single_pick_mode;
         if let Some(target_id) = snap.active_node
@@ -438,6 +515,39 @@ impl ViewportWidget {
                             interaction.coord_pick_points.push(pt);
                         }
                     }
+                    SinglePickMode::PrecisionWall => {
+                        if let Some(pt) = pick_point_or_marker(&self.main_pane.camera, rect, aspect,
+                            model, backend, target_id, &[], click_pos, false) {
+                            commands.push(UiCommand::Metrology(scan_api::MetrologyCmd::PickPrecision {
+                                target: target_id, seed_mm: pt.pos_mm, project_epoch: snap.project_epoch,
+                            }));
+                            interaction.single_pick_mode = SinglePickMode::None;
+                        }
+                    }
+                    SinglePickMode::MetrologyCyl => {
+                        if !node.visible || snap.active_job.is_some() { return; }
+                        if let Some(pt) = pick_point_or_marker(
+                            &self.main_pane.camera,
+                            rect,
+                            aspect,
+                            model,
+                            backend,
+                            target_id,
+                            &markers,
+                            click_pos,
+                            false,
+                        ) {
+                            let Some(rev)=backend.point_cloud_buffer(target_id).map(|c|c.revision)
+                                .or_else(||backend.mesh_buffer(target_id).map(|m|m.revision)) else {return};
+                            let pick=&mut interaction.surface;
+                            pick.add(snap.project_epoch,target_id,rev,pt.pos_mm);
+                            if !pick.multi && let Some(cmd)=pick.command(snap,interaction.metrology_pick_params){
+                                commands.push(UiCommand::Metrology(cmd));
+                                pick.seeds.clear();
+                                interaction.single_pick_mode = SinglePickMode::None;
+                            }
+                        }
+                    }
                     SinglePickMode::None => {}
                 }
             }
@@ -454,22 +564,64 @@ impl ViewportWidget {
         }
 
         let banner_msg = match pick_mode {
+            SinglePickMode::PrecisionWall => "Präzision · Zylinderwand anklicken (Esc zum Abbrechen)".into(),
             SinglePickMode::FloorThreePoint => format!(
-                "FLOOR PLANE PICK ({}/3) — click 3 floor points or markers (Esc to cancel)",
+                "FLOOR PLANE PICK ({}/3) — click 3 floor points or markers",
                 interaction.floor_pick_points.len()
             ),
             SinglePickMode::SelectMarkers => format!(
-                "MARKER SELECTION ({} selected) — click 3D markers to toggle (Esc to finish)",
+                "MARKER SELECTION ({} selected) — click 3D markers to toggle",
                 interaction.selected_markers.len()
             ),
             SinglePickMode::CoordThreePoint => format!(
-                "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Z plane (Esc to cancel)",
+                "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Z plane",
                 interaction.coord_pick_points.len()
             ),
+            SinglePickMode::MetrologyCyl => {
+                match (self.german,interaction.surface.plane) {
+                    (true,true)=>"Ebene · Fläche anklicken", (true,false)=>"Zylinder · Wand anklicken",
+                    (false,true)=>"Plane · click a surface", (false,false)=>"Cylinder · click a wall",
+                }.to_string()
+            }
             SinglePickMode::None => String::new(),
         };
         if !banner_msg.is_empty() {
+            let banner_msg = crate::controls::hint(
+                painter.ctx(), &banner_msg, &[crate::controls::Action::Cancel],
+            );
             paint_info_banner(painter, rect, &banner_msg, ACCENT_CYAN);
+        }
+    }
+}
+
+/// Roll a camera's `up` vector in 90° clockwise steps around the `(target - eye)` viewing axis.
+fn roll_up_vector(eye: [f32; 3], target: [f32; 3], up: [f32; 3], quarters: u8) -> [f32; 3] {
+    match quarters % 4 {
+        0 => up,
+        2 => [-up[0], -up[1], -up[2]],
+        q => {
+            let fx = target[0] - eye[0];
+            let fy = target[1] - eye[1];
+            let fz = target[2] - eye[2];
+            let fl = (fx * fx + fy * fy + fz * fz).sqrt();
+            if fl < 1e-6 {
+                return up;
+            }
+            let (fx, fy, fz) = (fx / fl, fy / fl, fz / fl);
+            // right = forward × up
+            let rx = fy * up[2] - fz * up[1];
+            let ry = fz * up[0] - fx * up[2];
+            let rz = fx * up[1] - fy * up[0];
+            let rl = (rx * rx + ry * ry + rz * rz).sqrt();
+            if rl < 1e-6 {
+                return up;
+            }
+            let (rx, ry, rz) = (rx / rl, ry / rl, rz / rl);
+            if q == 1 {
+                [-rx, -ry, -rz]
+            } else {
+                [rx, ry, rz]
+            }
         }
     }
 }

@@ -103,7 +103,7 @@ pub fn run(
             } else {
                 (prev, &blobs)
             };
-            let pts = triangulate_nir_markers(a, b, &cal);
+            let pts = triangulate_nir_markers(a, b, &cal, REPLAY_Z_MIN_MM, REPLAY_Z_MAX_MM);
             let result = map.track_or_relocalize(&pts, pose, 2.5, 2.5, 4, 8.0);
             stats.pairs += 1;
             if let Some(ref m) = result {

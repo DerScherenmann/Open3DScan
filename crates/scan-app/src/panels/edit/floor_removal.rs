@@ -1,170 +1,178 @@
-//! Floor Removal tool: Auto RANSAC plane removal + 3-Point Plane via cursor or clickable 3D markers.
+//! Automatic floor detection or a plane explicitly defined by three viewport picks.
+use super::{EditCmd, PanelCtx, SceneNodeId, SinglePickMode, Value, json, number, tr};
+use crate::interaction::PickedPoint;
+use crate::ui_kit::{fields, secondary_button};
 
-use egui::RichText;
-use scan_api::{EditCmd, SceneNodeId, UiCommand};
+const DISTANCE: std::ops::RangeInclusive<f64> = 0.2..=20.0;
 
-use crate::interaction::{PickedPoint, SinglePickMode};
-use crate::panels::PanelCtx;
-use crate::theme::{ACCENT_CYAN, STATUS_GREEN, TEXT_MUTED};
-use crate::ui_kit::{card, labeled_slider, primary_button, secondary_button, section_title};
-
-pub struct FloorRemovalTool {
-    floor_distance_mm: f32,
-    floor_remove_below: bool,
+pub(super) struct FloorRemovalTool {
+    distance_mm: f64,
+    remove_below: bool,
+    manual: bool,
 }
-
 impl Default for FloorRemovalTool {
     fn default() -> Self {
         Self {
-            floor_distance_mm: 2.5,
-            floor_remove_below: true,
+            distance_mm: 2.5,
+            remove_below: true,
+            manual: false,
         }
     }
 }
 
+pub(super) fn clear(ctx: &mut PanelCtx<'_>) {
+    let state = &mut ctx.interaction;
+    state.floor_pick_points.clear();
+    state.floor_flip_normal = false;
+    if state.single_pick_mode == SinglePickMode::FloorThreePoint {
+        state.single_pick_mode = SinglePickMode::None;
+    }
+}
+
 impl FloorRemovalTool {
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &mut PanelCtx<'_>,
-        target_id: Option<SceneNodeId>,
-    ) {
-        card(ui, |ui| {
-            section_title(ui, "Floor Removal");
-            ui.add_space(4.0);
+    pub(super) fn parameters(&self) -> Value {
+        json!({"distance_mm":self.distance_mm,"remove_below":self.remove_below,"manual":self.manual})
+    }
 
-            labeled_slider(
-                ui,
-                "Floor Plane Tolerance",
-                &mut self.floor_distance_mm,
-                0.2..=20.0,
-                |v| format!("{v:.1} mm"),
-            );
-            if primary_button(ui, "Auto Remove Floor (RANSAC)", target_id.is_some()).clicked()
-                && let Some(target) = target_id
-            {
-                ctx.commands.push(UiCommand::Edit(EditCmd::AutoRemoveFloor {
-                    target,
-                    distance_mm: self.floor_distance_mm,
-                }));
-            }
+    pub(super) fn restore(&mut self, v: &Value) -> bool {
+        let (Some(distance_mm), Some(remove_below), Some(manual)) = (
+            number(&v["distance_mm"], DISTANCE),
+            v["remove_below"].as_bool(),
+            v["manual"].as_bool(),
+        ) else {
+            return false;
+        };
+        if !v.as_object().is_some_and(|o| o.len() == 3) {
+            return false;
+        }
+        *self = Self {
+            distance_mm,
+            remove_below,
+            manual,
+        };
+        true
+    }
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            ui.label(
-                RichText::new("3-Point Plane (Click Surface or Markers)")
-                    .strong()
-                    .size(11.5),
-            );
-            ui.label(
-                RichText::new(
-                    "Click 3 points or 3D markers on the floor to define an exact cut plane.",
-                )
-                .size(10.8)
-                .color(TEXT_MUTED),
-            );
-            ui.add_space(4.0);
-
-            let picking_floor = ctx.interaction.single_pick_mode == SinglePickMode::FloorThreePoint;
-            let pick_btn_label = if picking_floor {
-                format!(
-                    "Picking Floor ({}/3) — Click to Stop",
-                    ctx.interaction.floor_pick_points.len()
-                )
-            } else {
-                format!(
-                    "Pick 3 Floor Points ({}/3)",
-                    ctx.interaction.floor_pick_points.len()
-                )
-            };
-            if ui
-                .add_enabled(
-                    target_id.is_some(),
-                    egui::Button::new(RichText::new(pick_btn_label).size(11.5))
-                        .selected(picking_floor)
-                        .min_size(egui::vec2(ui.available_width(), 26.0)),
-                )
-                .clicked()
-            {
-                ctx.interaction.single_pick_mode = if picking_floor {
-                    SinglePickMode::None
-                } else {
-                    SinglePickMode::FloorThreePoint
-                };
-            }
-
-            if !ctx.interaction.floor_pick_points.is_empty() {
-                ui.add_space(4.0);
-                for (i, pt) in ctx.interaction.floor_pick_points.iter().enumerate() {
-                    let src = match pt.marker_index {
-                        Some(mi) => format!("Marker #{}", mi + 1),
-                        None => "Surface".into(),
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "F{} ({src}): ({:.1}, {:.1}, {:.1}) mm",
-                            i + 1,
-                            pt.pos_mm[0],
-                            pt.pos_mm[1],
-                            pt.pos_mm[2]
-                        ))
-                        .monospace()
-                        .size(10.2)
-                        .color(ACCENT_CYAN),
-                    );
-                }
-            }
-
-            ui.add_space(4.0);
-            ui.checkbox(
-                &mut self.floor_remove_below,
-                "Remove plane & everything below (+Up arrow kept)",
-            );
-
-            let plane_opt = compute_floor_plane(
-                &ctx.interaction.floor_pick_points,
-                ctx.interaction.floor_flip_normal,
-            );
-            ui.columns(2, |cols| {
-                if secondary_button(&mut cols[0], "Flip Side", plane_opt.is_some()).clicked() {
-                    ctx.interaction.floor_flip_normal = !ctx.interaction.floor_flip_normal;
-                }
-                if secondary_button(
-                    &mut cols[1],
-                    "Clear Points",
-                    !ctx.interaction.floor_pick_points.is_empty(),
-                )
-                .clicked()
-                {
-                    ctx.interaction.floor_pick_points.clear();
-                }
+    pub(super) fn command(&self, ctx: &PanelCtx<'_>, target: SceneNodeId) -> Option<EditCmd> {
+        let distance_mm = self.distance_mm as f32;
+        if !self.manual {
+            return Some(EditCmd::AutoRemoveFloor {
+                target,
+                distance_mm,
             });
-            ui.add_space(4.0);
-            let can_cut = target_id.is_some() && plane_opt.is_some();
-            if primary_button(ui, "Cut 3-Point Floor Plane", can_cut).clicked()
-                && let (Some(target), Some((normal, d))) = (target_id, plane_opt)
-            {
-                ctx.commands
-                    .push(UiCommand::Edit(EditCmd::RemoveFloorPlane {
-                        target,
-                        plane_normal: normal,
-                        plane_d: d,
-                        distance_mm: self.floor_distance_mm,
-                        remove_below: self.floor_remove_below,
-                    }));
-                ctx.interaction.floor_pick_points.clear();
-                ctx.interaction.single_pick_mode = SinglePickMode::None;
-            }
-            if ctx.interaction.floor_pick_points.len() == 3 && plane_opt.is_some() {
-                ui.label(
-                    RichText::new("Green +Up arrow shows the kept object side.")
-                        .size(10.2)
-                        .color(STATUS_GREEN),
-                );
-            }
-        });
+        }
+        let (plane_normal, plane_d) = compute_floor_plane(
+            &ctx.interaction.floor_pick_points,
+            ctx.interaction.floor_flip_normal,
+        )?;
+        Some(EditCmd::RemoveFloorPlane {
+            target,
+            plane_normal,
+            plane_d,
+            distance_mm,
+            remove_below: self.remove_below,
+        })
+    }
+
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        fields::slider(
+            ui,
+            tr(de, "Ebenentoleranz", "Plane tolerance"),
+            &mut self.distance_mm,
+            DISTANCE,
+            |v| format!("{v:.1} mm"),
+        );
+        fields::choice(
+            ui,
+            &mut self.manual,
+            &[
+                (false, tr(de, "Automatisch (RANSAC)", "Automatic (RANSAC)")),
+                (true, tr(de, "Drei-Punkt-Ebene", "Three-point plane")),
+            ],
+        );
+        if !self.manual {
+            clear(ctx);
+            ui.small(tr(
+                de,
+                "Die größte erkannte Ebene wird entfernt.",
+                "Remove the dominant plane detected in the cloud.",
+            ));
+            return;
+        }
+        ui.small(tr(
+            de,
+            "Drei Bodenpunkte oder Marker im Modell anklicken.",
+            "Click three floor points or markers in the viewport.",
+        ));
+        let state = &mut ctx.interaction;
+        let picking = state.single_pick_mode == SinglePickMode::FloorThreePoint;
+        let label = if picking {
+            tr(de, "Auswahl stoppen", "Stop picking")
+        } else {
+            tr(de, "Punkte wählen", "Pick points")
+        };
+        if ui
+            .add(
+                egui::Button::new(format!("{label} ({}/3)", state.floor_pick_points.len()))
+                    .selected(picking),
+            )
+            .clicked()
+        {
+            state.single_pick_mode = if picking {
+                SinglePickMode::None
+            } else {
+                SinglePickMode::FloorThreePoint
+            };
+        }
+        for (i, pt) in state.floor_pick_points.iter().enumerate() {
+            let src = match pt.marker_index {
+                Some(m) => format!("Marker #{}", m + 1),
+                None => tr(de, "Oberfläche", "Surface").to_owned(),
+            };
+            let [x, y, z] = pt.pos_mm;
+            ui.small(format!("{} · {src}: {x:.1}, {y:.1}, {z:.1} mm", i + 1));
+        }
+        fields::toggle(
+            ui,
+            &mut self.remove_below,
+            tr(
+                de,
+                "Im Bereich auch unter der Ebene entfernen",
+                "Also remove points below the plane within the scope",
+            ),
+        );
+        let valid =
+            compute_floor_plane(&state.floor_pick_points, state.floor_flip_normal).is_some();
+        if state.floor_pick_points.len() == 3 && !valid {
+            fields::validation(
+                ui,
+                tr(
+                    de,
+                    "Drei Punkte wählen, die nicht auf einer Geraden liegen.",
+                    "Choose three points that are not on a line.",
+                ),
+            );
+        } else if valid && self.remove_below {
+            ui.small(tr(
+                de,
+                "Die Seite mit dem grünen Pfeil bleibt erhalten.",
+                "The green arrow points to the side to keep.",
+            ));
+        }
+        if self.remove_below
+            && secondary_button(ui, tr(de, "Seite wechseln", "Flip side"), valid).clicked()
+        {
+            state.floor_flip_normal = !state.floor_flip_normal;
+        }
+        if secondary_button(
+            ui,
+            tr(de, "Punkte zurücksetzen", "Clear points"),
+            !state.floor_pick_points.is_empty(),
+        )
+        .clicked()
+        {
+            clear(ctx);
+        }
     }
 }
 
@@ -183,7 +191,7 @@ fn compute_floor_plane(points: &[PickedPoint], flip: bool) -> Option<([f32; 3], 
         e1[0] * e2[1] - e1[1] * e2[0],
     ];
     let len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
-    if len < 1e-4 {
+    if !len.is_finite() || len < 1e-4 {
         return None;
     }
     let mut n = [cr[0] / len, cr[1] / len, cr[2] / len];
@@ -191,5 +199,5 @@ fn compute_floor_plane(points: &[PickedPoint], flip: bool) -> Option<([f32; 3], 
         n = [-n[0], -n[1], -n[2]];
     }
     let d = -(n[0] * p0[0] + n[1] * p0[1] + n[2] * p0[2]);
-    Some((n, d))
+    d.is_finite().then_some((n, d))
 }

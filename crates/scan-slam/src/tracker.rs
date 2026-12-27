@@ -1,6 +1,10 @@
 //! Real-time tracking: IMU orientation integrator, 3D marker/3-point Horn alignment,
 //! and 6-DoF Gauss-Newton Point-to-Plane ICP.
 
+mod hybrid;
+mod quality;
+pub use hybrid::HybridReference;
+pub use quality::MarkerQuality;
 use crate::math::{
     Pose3, add, cross, dot, exp_so3, norm, normalize, quat_mul, quat_normalize, quat_to_mat3,
     scale, solve_linear, sub,
@@ -891,6 +895,31 @@ struct MarkerKeyframe {
     obs: Vec<(usize, [f64; 3])>,
 }
 
+/// Trust multiplier applied per fair-chance frame a map marker goes unmatched while tracking
+/// is locked (`0.90^25 ≈ 0.07`). Slow by design: a genuinely occluded marker must survive
+/// multi-second blind spots without losing reference status permanently.
+const TRUST_MISS_DECAY: f32 = 0.90;
+/// Reserved for geometrically contradicted markers, never ordinary occlusion.
+const PRUNE_TRUST: f32 = 0.05;
+/// Trust restored per matched-inlier frame (`+0.15` recovers from ~0.1 to full in 6 frames).
+const TRUST_MATCH_GAIN: f32 = 0.15;
+/// Markers below this trust are excluded from global relocalization reference sets (global
+/// 360° hypothesis generation and verification pairing). Local tracking always keeps every
+/// marker matchable so demoted markers can re-earn trust.
+const REFERENCE_MIN_TRUST: f32 = 0.35;
+/// Half-FOV cone (degrees) for the fair-chance visibility heuristic: only markers plausibly
+/// inside the camera frustum can lose trust for being unmatched.
+const FAIR_CHANCE_FOV_DEG: f64 = 60.0;
+/// A minority fit (leaves > 40% of observations unmatched) is rejected when its RMS exceeds
+/// both an absolute floor and a multiple of the recent accepted-fit RMS (EMA). Healthy locked
+/// tracking sits at ~0.02-0.1 mm; a poisoned nearest-greedy assignment (phantom map markers
+/// stealing pairs after scene motion) shows up as a collapsed matched-ratio with degraded RMS
+/// while every surviving pair still sits inside the inlier tolerance. The absolute floor keeps
+/// the gate quiet on naturally noisy maps, the ratio catches snaps. Majority fits are always
+/// trusted so legitimate detection-regime changes adapt immediately instead of deadlocking.
+const RMS_GUARD_RATIO: f64 = 6.0;
+const RMS_GUARD_FLOOR_MM: f64 = 0.30;
+
 /// Persistent 3D world-space marker map ("Global Markers") for drift-free 6-DoF tracking,
 /// safe relocalization, and saving/loading static scan setups to disk.
 #[derive(Debug, Clone, Default)]
@@ -905,6 +934,17 @@ pub struct GlobalMarkerMap {
     /// Confirmation observations at insertion; coordinates remain fixed thereafter.
     /// Loaded markers use `u32::MAX`.
     pub obs_counts: Vec<u32>,
+    /// Per-marker reference trust in `0.0..=1.0` (1.0 = fully trusted), parallel to
+    /// `markers_world`. Decays on fair-chance misses while tracking is locked and is
+    /// restored by matched-inlier frames. Markers below [`REFERENCE_MIN_TRUST`] are excluded
+    /// from global relocalization reference sets until they re-earn trust.
+    trust: Vec<f32>,
+    evidence: Vec<quality::Evidence>,
+    frame_pairs: Vec<(usize, usize)>,
+    /// EMA of accepted-fit RMS in mm (`None` until the first accepted fit). Baseline for the
+    /// degraded-fit guard: a minority fit far worse than the recent norm must not silently
+    /// replace a healthy lock.
+    rms_ema: Option<f64>,
     pending: Vec<PendingMarker>,
     bundle_keyframes: Vec<MarkerKeyframe>,
 }
@@ -920,8 +960,107 @@ impl GlobalMarkerMap {
         self.view_dirs_world.clear();
         self.diameters_world.clear();
         self.obs_counts.clear();
+        self.trust.clear();
+        self.evidence.clear();
+        self.frame_pairs.clear();
+        self.rms_ema = None;
         self.pending.clear();
         self.bundle_keyframes.clear();
+    }
+
+    /// Remove geometrically discredited live markers. Rebuilds bundle
+    /// keyframes (drops observations of removed markers, shifts surviving indices) so no
+    /// stale indices remain. Returns the number of removed markers.
+    pub fn prune_dead_markers(&mut self) -> usize {
+        let dead: Vec<usize> = (0..self.len())
+            .filter(|&i| self.obs_counts.get(i) != Some(&u32::MAX)
+                && self.trust.get(i).copied().unwrap_or(1.0) <= PRUNE_TRUST)
+            .collect();
+        if dead.is_empty() {
+            return 0;
+        }
+        self.frame_pairs.clear();
+        self.evidence.resize_with(self.len(), quality::Evidence::default);
+        for &i in dead.iter().rev() {
+            self.evidence.remove(i);
+            self.markers_world.remove(i);
+            self.normals_world.remove(i);
+            self.view_dirs_world.remove(i);
+            self.diameters_world.remove(i);
+            self.obs_counts.remove(i);
+            self.trust.remove(i);
+        }
+        for kf in &mut self.bundle_keyframes {
+            kf.obs.retain(|(idx, _)| !dead.contains(idx));
+            for (idx, _) in kf.obs.iter_mut() {
+                let shift = dead.iter().filter(|&&d| d < *idx).count();
+                *idx -= shift;
+            }
+        }
+        self.bundle_keyframes.retain(|kf| kf.obs.len() >= 3);
+        dead.len()
+    }
+
+    /// Per-marker reference trust (`0.0..=1.0`), parallel to `markers_world`.
+    pub fn trusts(&self) -> &[f32] {
+        &self.trust
+    }
+
+    /// Whether marker `idx` may be used as a relocalization reference (global hypothesis
+    /// generation and verification pairing): frozen markers (loaded static setups) are always
+    /// trusted; live markers must hold [`REFERENCE_MIN_TRUST`]. Local tracking is never gated.
+    pub fn is_reference_candidate(&self, idx: usize) -> bool {
+        self.obs_counts.get(idx).copied() == Some(u32::MAX)
+            || self.trust.get(idx).copied().unwrap_or(1.0) >= REFERENCE_MIN_TRUST
+    }
+
+    /// Whether a fit RMS is consistent with the recent accepted-fit baseline. `None` baseline
+    /// (first fit, fresh map) always passes.
+    fn fit_passes_guard(&self, rms_mm: f64) -> bool {
+        match self.rms_ema {
+            Some(ema) => rms_mm <= (ema * RMS_GUARD_RATIO).max(RMS_GUARD_FLOOR_MM),
+            None => true,
+        }
+    }
+
+    /// Fair-chance trust update on a locked, tightly-tracked frame: markers that were matched
+    /// as inliers regain trust; markers that were plausibly visible (inside the FOV cone,
+    /// front-facing) yet unmatched lose trust slowly. Never called while relocalizing, so a
+    /// demoted marker can always re-earn trust through ordinary local tracking.
+    fn update_marker_trust(&mut self, pose: &Pose3, matched: &[usize]) {
+        if self.trust.len() != self.len() {
+            self.trust.resize(self.len(), 1.0);
+        }
+        let cam_pos = pose.t;
+        let forward = [pose.r[0][2], pose.r[1][2], pose.r[2][2]];
+        let cam_back = [-forward[0], -forward[1], -forward[2]];
+        let mut is_matched = vec![false; self.len()];
+        for &j in matched {
+            if j < self.len() {
+                is_matched[j] = true;
+            }
+        }
+        for (j, &m) in self.markers_world.iter().enumerate() {
+            if is_matched[j] {
+                self.trust[j] = (self.trust[j] + TRUST_MATCH_GAIN).min(1.0);
+                continue;
+            }
+            let v = sub(m, cam_pos);
+            let dist = norm(v);
+            if dist < 1e-6 {
+                continue;
+            }
+            // Fair chance only: plausibly inside the frustum and on the visible hemisphere.
+            if dot(scale(v, 1.0 / dist), forward) < FAIR_CHANCE_FOV_DEG.to_radians().cos() {
+                continue;
+            }
+            if dot(cam_back, self.front_hemisphere_dir(j)) <= 0.05 {
+                continue;
+            }
+            if self.obs_counts.get(j) != Some(&u32::MAX) {
+                self.trust[j] = (self.trust[j] * TRUST_MISS_DECAY).max(0.10);
+            }
+        }
     }
 
     /// Record a marker keyframe for global bundle adjustment (spaced by `>= 30 mm` or `>= 15°`,
@@ -1063,6 +1202,16 @@ impl GlobalMarkerMap {
         f.flush()
     }
 
+    /// Restore a fixed reference from metric point-cloud markers in optical axes.
+    pub fn insert_frozen(&mut self, position: [f64;3], normal: [f64;3], diameter: f64) {
+        self.markers_world.push(position);
+        self.normals_world.push(normal);
+        self.view_dirs_world.push(normal);
+        self.diameters_world.push(diameter);
+        self.obs_counts.push(u32::MAX);
+        self.trust.push(1.0);
+    }
+
     /// Load a saved Global Markers file; all loaded markers are frozen (`obs_count = u32::MAX`)
     /// so static setups lock immediately with zero drift.
     pub fn load_from_file(path: &std::path::Path) -> std::io::Result<Self> {
@@ -1078,17 +1227,13 @@ impl GlobalMarkerMap {
                 .filter_map(|t| t.parse::<f64>().ok())
                 .collect();
             if vals.len() >= 3 {
-                map.markers_world.push([vals[0], vals[1], vals[2]]);
                 let n = if vals.len() >= 6 {
                     normalize([vals[3], vals[4], vals[5]])
                 } else {
                     [0.0, 0.0, -1.0]
                 };
                 let d = vals.get(6).copied().filter(|v| *v > 0.5).unwrap_or(6.0);
-                map.normals_world.push(n);
-                map.view_dirs_world.push(n);
-                map.diameters_world.push(d);
-                map.obs_counts.push(u32::MAX);
+                map.insert_frozen([vals[0], vals[1], vals[2]], n, d);
             }
         }
         if map.is_empty() {
@@ -1188,6 +1333,87 @@ impl GlobalMarkerMap {
         })
     }
 
+    /// Front-hemisphere direction for marker `idx`: prefers the surface normal `normals_world[idx]`
+    /// (so 360° turntable rotation stays front-facing at all yaw angles!) whenever it agrees with
+    /// the immutable frame-0 viewing hemisphere (`dot(n, view_dir) > 0.1`), falling back to
+    /// `view_dirs_world[idx]` if display normals were flipped/corrupted.
+    fn front_hemisphere_dir(&self, idx: usize) -> [f64; 3] {
+        match (self.normals_world.get(idx), self.view_dirs_world.get(idx)) {
+            (Some(&n), Some(&vd)) => {
+                if dot(n, vd) > 0.1 {
+                    n
+                } else {
+                    vd
+                }
+            }
+            (Some(&n), None) => n,
+            (None, Some(&vd)) => vd,
+            (None, None) => [0.0, 0.0, -1.0],
+        }
+    }
+
+    /// One triple-seeded rigid fit of pre-computed `pairs` at `inlier_tol_mm`. Fits
+    /// independent triples across well-spread pairs so an outlier in `pairs[0]` cannot
+    /// poison every hypothesis when > 9 markers are visible; returns the best inlier set
+    /// (most inliers, then lowest RMS) and its RMS.
+    fn fit_pairs_locally(
+        &self,
+        obs_cam: &[[f64; 3]],
+        pairs: &[(usize, usize)],
+        inlier_tol_mm: f64,
+    ) -> (Vec<(usize, usize)>, f64) {
+        let mut best: Vec<(usize, usize)> = Vec::new();
+        let mut best_rms = f64::INFINITY;
+        if pairs.len() < 3 {
+            return (best, best_rms);
+        }
+        let seed_n = pairs.len().min(9);
+        let seed_idx: Vec<usize> = (0..seed_n).map(|idx| idx * pairs.len() / seed_n).collect();
+        for si in 0..seed_n {
+            let i = seed_idx[si];
+            for sj in (si + 1)..seed_n {
+                let j = seed_idx[sj];
+                for &k in &seed_idx[(sj + 1)..] {
+                    let src = [
+                        obs_cam[pairs[i].0],
+                        obs_cam[pairs[j].0],
+                        obs_cam[pairs[k].0],
+                    ];
+                    let dst = [
+                        self.markers_world[pairs[i].1],
+                        self.markers_world[pairs[j].1],
+                        self.markers_world[pairs[k].1],
+                    ];
+                    if let Some(candidate) = align_correspondences(&src, &dst) {
+                        let mut inliers = Vec::new();
+                        let mut sum_d2 = 0.0;
+                        for &(a, b) in pairs {
+                            let d = sub(
+                                candidate.transform_point(obs_cam[a]),
+                                self.markers_world[b],
+                            );
+                            let d2 = dot(d, d);
+                            if d2 <= inlier_tol_mm * inlier_tol_mm {
+                                inliers.push((a, b));
+                                sum_d2 += d2;
+                            }
+                        }
+                        if !inliers.is_empty() {
+                            let rms = (sum_d2 / inliers.len() as f64).sqrt();
+                            if inliers.len() > best.len()
+                                || (inliers.len() == best.len() && rms < best_rms)
+                            {
+                                best = inliers;
+                                best_rms = rms;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (best, best_rms)
+    }
+
     /// Read-only verification of a candidate relocalization pose against `obs_cam`.
     /// Unlike local tracking, this enforces the same strict global-relocalization consensus,
     /// front-hemisphere visibility, and tight RMS limits so confirmation frames cannot
@@ -1201,6 +1427,41 @@ impl GlobalMarkerMap {
         inlier_tol_mm: f64,
         min_inliers: usize,
     ) -> Option<MarkerMapMatch> {
+        if let Some(m) = self.verify_relocalize_inner(
+            obs_cam,
+            obs_diameters_mm,
+            candidate_pose,
+            inlier_tol_mm,
+            min_inliers,
+            false,
+        ) {
+            return Some(m);
+        }
+        // Bloom-immune fallback: exposure/ISO changes can flip 3 mm <-> 6 mm classification.
+        // Accept diameter-agnostic verification only on a strict >= 6 marker geometric lock.
+        if obs_diameters_mm.is_some() && obs_cam.len() >= 6 {
+            return self.verify_relocalize_inner(
+                obs_cam,
+                None,
+                candidate_pose,
+                inlier_tol_mm,
+                min_inliers.max(6),
+                true,
+            );
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_relocalize_inner(
+        &self,
+        obs_cam: &[[f64; 3]],
+        obs_diameters_mm: Option<&[f64]>,
+        candidate_pose: Pose3,
+        inlier_tol_mm: f64,
+        min_inliers: usize,
+        strict_untyped: bool,
+    ) -> Option<MarkerMapMatch> {
         let required = min_inliers.max(3);
         if self.markers_world.is_empty()
             || obs_cam.len() < required
@@ -1208,45 +1469,53 @@ impl GlobalMarkerMap {
         {
             return None;
         }
-        let reloc_tol = inlier_tol_mm.min(1.0);
+        let reloc_tol = if strict_untyped {
+            inlier_tol_mm.min(1.2)
+        } else {
+            inlier_tol_mm.min(1.6)
+        };
         let search_radius = (reloc_tol * 25.0).max(45.0);
-        let coarse =
-            self.unique_pairs_typed(obs_cam, obs_diameters_mm, &candidate_pose, search_radius);
+        let coarse = self.unique_pairs_typed(
+            obs_cam,
+            obs_diameters_mm,
+            &candidate_pose,
+            search_radius,
+            true,
+        );
         let min_global = if obs_cam.len() >= 4 {
             required.max(4)
         } else {
             required
         };
-        let consensus = if obs_cam.len() >= 5 {
-            min_global.max((obs_cam.len() * 2).div_ceil(3))
+        let frac_need = if obs_cam.len() >= 5 {
+            (obs_cam.len() * 2).div_ceil(3)
         } else {
-            min_global.max((obs_cam.len() * 3).div_ceil(5))
+            (obs_cam.len() * 3).div_ceil(5)
         };
+        let consensus = min_global.max(frac_need.min(6));
         if coarse.len() < consensus {
             return None;
         }
         let src: Vec<_> = coarse.iter().map(|&(i, _)| obs_cam[i]).collect();
         let dst: Vec<_> = coarse.iter().map(|&(_, j)| self.markers_world[j]).collect();
         let pose = align_correspondences(&src, &dst)?;
-        let pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, reloc_tol);
+        let pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, reloc_tol, true);
         if pairs.len() < consensus {
             return None;
         }
         let src: Vec<_> = pairs.iter().map(|&(i, _)| obs_cam[i]).collect();
         let dst: Vec<_> = pairs.iter().map(|&(_, j)| self.markers_world[j]).collect();
         let pose = align_correspondences(&src, &dst)?;
-        let pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, reloc_tol);
+        let pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, reloc_tol, true);
         if pairs.len() < consensus {
             return None;
         }
         let cam_back = [-pose.r[0][2], -pose.r[1][2], -pose.r[2][2]];
-        let front_ok = pairs.iter().all(|&(_, j)| {
-            self.view_dirs_world
-                .get(j)
-                .or_else(|| self.normals_world.get(j))
-                .is_none_or(|&vd| dot(cam_back, vd) > 0.10)
-        });
-        if !front_ok {
+        let front_count = pairs
+            .iter()
+            .filter(|&&(_, j)| dot(cam_back, self.front_hemisphere_dir(j)) > 0.05)
+            .count();
+        if front_count < consensus || front_count * 4 < pairs.len() * 3 {
             return None;
         }
         let rms_mm = (pairs
@@ -1258,10 +1527,15 @@ impl GlobalMarkerMap {
             .sum::<f64>()
             / pairs.len() as f64)
             .sqrt();
-        let rms_limit = match pairs.len() {
-            0..=3 => reloc_tol.min(0.35),
-            4 => reloc_tol.min(0.45),
-            _ => reloc_tol.min(0.65),
+        let rms_limit = if strict_untyped {
+            reloc_tol.min(0.65)
+        } else {
+            match pairs.len() {
+                0..=3 => reloc_tol.min(0.40),
+                4 => reloc_tol.min(0.60),
+                5..=6 => reloc_tol.min(0.85),
+                _ => reloc_tol.min(1.05),
+            }
         };
         if rms_mm > rms_limit {
             return None;
@@ -1289,63 +1563,74 @@ impl GlobalMarkerMap {
         required: usize,
         allow_global: bool,
     ) -> Option<(Pose3, Vec<usize>, f64, bool)> {
+        if let Some(res) = self.localize_pose_inner(
+            obs_cam,
+            obs_diameters_mm,
+            prev_pose,
+            gravity_prior,
+            edge_tol_mm,
+            inlier_tol_mm,
+            required,
+            allow_global,
+        ) {
+            return Some(res);
+        }
+        // Bloom-immune fallback when exposure/ISO changes flip 3 mm <-> 6 mm marker diameter
+        // classification: retry diameter-agnostic matching on strict >= 6 marker geometry.
+        if obs_diameters_mm.is_some() && obs_cam.len() >= 6 {
+            if let Some((pose, matched, rms, local)) = self.localize_pose_inner(
+                obs_cam,
+                None,
+                prev_pose,
+                gravity_prior,
+                edge_tol_mm.min(1.1),
+                inlier_tol_mm.min(1.2),
+                required.max(6),
+                allow_global,
+            ) && rms <= 0.65
+            {
+                return Some((pose, matched, rms, local));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn localize_pose_inner(
+        &self,
+        obs_cam: &[[f64; 3]],
+        obs_diameters_mm: Option<&[f64]>,
+        prev_pose: Option<Pose3>,
+        gravity_prior: Option<([f64; 3], [f64; 3], f64)>,
+        edge_tol_mm: f64,
+        inlier_tol_mm: f64,
+        required: usize,
+        allow_global: bool,
+    ) -> Option<(Pose3, Vec<usize>, f64, bool)> {
         let mut pose = None;
         let mut tracked_locally = false;
         if let Some(previous) = prev_pose {
             // Keep local search radius tight enough that a stutter on a regular 20 mm
             // calibration board cannot silently snap onto an adjacent grid column.
             let search_radius = (inlier_tol_mm * 14.0).max(35.0);
-            let pairs =
-                self.unique_pairs_typed(obs_cam, obs_diameters_mm, &previous, search_radius);
-            // Fit independent triples across well-spread pairs so an outlier in `pairs[0]`
-            // cannot poison every hypothesis when > 9 markers are visible.
-            let mut best: Vec<(usize, usize)> = Vec::new();
-            let mut best_rms = f64::INFINITY;
-            if pairs.len() >= required {
-                let seed_n = pairs.len().min(9);
-                let seed_idx: Vec<usize> =
-                    (0..seed_n).map(|idx| idx * pairs.len() / seed_n).collect();
-                for si in 0..seed_n {
-                    let i = seed_idx[si];
-                    for sj in (si + 1)..seed_n {
-                        let j = seed_idx[sj];
-                        for &k in &seed_idx[(sj + 1)..] {
-                            let src = [
-                                obs_cam[pairs[i].0],
-                                obs_cam[pairs[j].0],
-                                obs_cam[pairs[k].0],
-                            ];
-                            let dst = [
-                                self.markers_world[pairs[i].1],
-                                self.markers_world[pairs[j].1],
-                                self.markers_world[pairs[k].1],
-                            ];
-                            if let Some(candidate) = align_correspondences(&src, &dst) {
-                                let mut inliers = Vec::new();
-                                let mut sum_d2 = 0.0;
-                                for &(a, b) in &pairs {
-                                    let d = sub(
-                                        candidate.transform_point(obs_cam[a]),
-                                        self.markers_world[b],
-                                    );
-                                    let d2 = dot(d, d);
-                                    if d2 <= inlier_tol_mm * inlier_tol_mm {
-                                        inliers.push((a, b));
-                                        sum_d2 += d2;
-                                    }
-                                }
-                                if !inliers.is_empty() {
-                                    let rms = (sum_d2 / inliers.len() as f64).sqrt();
-                                    if inliers.len() > best.len()
-                                        || (inliers.len() == best.len() && rms < best_rms)
-                                    {
-                                        best = inliers;
-                                        best_rms = rms;
-                                    }
-                                }
-                            }
-                        }
-                    }
+            let pairs = self.unique_pairs_typed(
+                obs_cam,
+                obs_diameters_mm,
+                &previous,
+                search_radius,
+                false,
+            );
+            let (mut best, _best_rms) = self.fit_pairs_locally(obs_cam, &pairs, inlier_tol_mm);
+            // Majority-lost coarse retry: when the fit leaves a third of the paired
+            // observations unmatched, the stale pose is systematically off (the scene moved
+            // faster than one frame of gating assumes) and the outer markers cascade out of
+            // the inlier gate one after another. Refit once at doubled inlier tolerance so
+            // they re-enter under the corrected pose instead of losing the lock.
+            if best.len() * 3 < obs_cam.len() * 2 && obs_cam.len() >= 8 {
+                let (wide_best, _) =
+                    self.fit_pairs_locally(obs_cam, &pairs, (inlier_tol_mm * 2.0).min(8.0));
+                if wide_best.len() > best.len() {
+                    best = wide_best;
                 }
             }
             if best.len() >= required {
@@ -1355,33 +1640,74 @@ impl GlobalMarkerMap {
                 tracked_locally = pose.is_some();
             }
         }
-        let reloc_inlier_tol = inlier_tol_mm.min(1.0);
+        let reloc_inlier_tol = inlier_tol_mm.min(1.6);
         if pose.is_none() && allow_global {
-            // Use immutable viewing directions (not display surface normals) for
-            // front-hemisphere filtering, full diameter typing, gravity prior, and ambiguity rejection.
-            let view_dirs: Vec<[f64; 3]> = (0..self.len())
-                .map(|i| {
-                    self.view_dirs_world
-                        .get(i)
-                        .or_else(|| self.normals_world.get(i))
-                        .copied()
-                        .unwrap_or([0.0, 0.0, -1.0])
-                })
+            // Global 360° hypothesis generation offers only reference candidates as
+            // destinations: demoted (flaky/phantom) markers must neither seed wrong
+            // hypotheses nor starve the relocalization search budget.
+            let ref_idx: Vec<usize> = (0..self.len())
+                .filter(|&i| self.is_reference_candidate(i))
                 .collect();
-            let dst_diameters =
-                (!self.diameters_world.is_empty()).then_some(self.diameters_world.as_slice());
-            pose = crate::multiscan::auto_align_by_markers_constrained(
-                obs_cam,
-                obs_diameters_mm,
-                &self.markers_world,
-                dst_diameters,
-                Some(&view_dirs),
-                gravity_prior,
-                edge_tol_mm.min(0.85),
-                reloc_inlier_tol,
-                true,
-            )
-            .map(|m| m.pose);
+            if ref_idx.len() >= 3 {
+                // Prefer true surface normals (`normals_world`, e.g. upward turntable plane normal)
+                // over oblique frame-0 viewing rays (`view_dirs_world`) so 360° turntable rotation
+                // stays front-facing at all yaw angles while underside flips are still rejected.
+                let front_dirs: Vec<[f64; 3]> = ref_idx
+                    .iter()
+                    .map(|&i| self.front_hemisphere_dir(i))
+                    .collect();
+                let dst_markers: Vec<[f64; 3]> =
+                    ref_idx.iter().map(|&i| self.markers_world[i]).collect();
+                let dst_diameters = (!self.diameters_world.is_empty())
+                    .then(|| {
+                        ref_idx
+                            .iter()
+                            .map(|&i| self.diameters_world[i])
+                            .collect::<Vec<f64>>()
+                    });
+                // Two-pass hypothesis generation: pass 1 keeps the validated 1.4 mm edge
+                // gate. At rotated incidence the per-marker centroid noise alone reaches
+                // ~1-2 mm, so true triangle edges overshoot the gate and the search
+                // starves (live session 2026-12-20: reloc search ran 40 s with 10-16
+                // visible markers and never locked). Pass 2 widens ONLY the edge gate —
+                // every returned pose still passes the unchanged verify chain below
+                // (consensus, RMS limit, stranded check, gravity), so the wider net adds
+                // no wrong-lock risk, just extra candidates.
+                for edge_cap in [1.4_f64, 2.2] {
+                    pose = crate::multiscan::auto_align_by_markers_constrained(
+                        obs_cam,
+                        obs_diameters_mm,
+                        &dst_markers,
+                        dst_diameters.as_deref(),
+                        Some(&front_dirs),
+                        gravity_prior,
+                        edge_tol_mm.min(edge_cap),
+                        reloc_inlier_tol,
+                        true,
+                    )
+                    .map(|m| m.pose);
+                    if pose.is_some() {
+                        break;
+                    }
+                }
+                // TEMP-DEBUG [DBG-reloc]: why does the global search fail despite many
+                // visible markers? (live FW 1.5.9 session: 15-19 visible, map 21, no lock)
+                if allow_global && prev_pose.is_none() {
+                    static N: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n % 10 == 0 {
+                        eprintln!(
+                            "[DBG-reloc] global: obs={} map={} trusted={} hyp_found={} edge_caps=1.4+2.2 tol={:.2}",
+                            obs_cam.len(),
+                            self.len(),
+                            ref_idx.len(),
+                            pose.is_some(),
+                            reloc_inlier_tol
+                        );
+                    }
+                }
+            }
         }
         let mut pose = pose?;
         let verify_tol = if tracked_locally {
@@ -1389,10 +1715,23 @@ impl GlobalMarkerMap {
         } else {
             reloc_inlier_tol
         };
-        let mut pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, verify_tol);
+        // Global relocalization verification pairs only reference candidates, so a demoted
+        // (flaky) marker can neither inflate consensus nor steal a real observation via
+        // nearest-greedy pairing; local tracking keeps every marker matchable so demoted
+        // markers can re-earn trust.
+        let trusted_only = !tracked_locally;
+        let mut pairs = self.unique_pairs_typed(
+            obs_cam,
+            obs_diameters_mm,
+            &pose,
+            verify_tol,
+            trusted_only,
+        );
         // Local continuous tracking allows panning into new markers as long as `required` known
         // markers stay locked; global relocalization requires >= 4 matched markers when >= 4 are
-        // visible (and 60% majority consensus) to reject accidental single-triangle collisions.
+        // visible (and 67% majority consensus up to 6 markers). Once >= 6 distinct 3D markers agree
+        // within sub-mm RMS, a random rigid collision is geometrically impossible even when many
+        // newly visible unmapped markers are also in the frame (e.g. after Pause -> Resume).
         let consensus = if tracked_locally {
             required
         } else {
@@ -1401,36 +1740,117 @@ impl GlobalMarkerMap {
             } else {
                 required
             };
-            if obs_cam.len() >= 5 {
-                min_global.max((obs_cam.len() * 2).div_ceil(3))
+            let frac_need = if obs_cam.len() >= 5 {
+                (obs_cam.len() * 2).div_ceil(3)
             } else {
-                min_global.max((obs_cam.len() * 3).div_ceil(5))
-            }
+                (obs_cam.len() * 3).div_ceil(5)
+            };
+            min_global.max(frac_need.min(6))
         };
         if pairs.len() < consensus {
+            if allow_global && prev_pose.is_none() {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+                    eprintln!(
+                        "[DBG-reloc] v1fail: obs={} pairs={} cons={} tl={}",
+                        obs_cam.len(),
+                        pairs.len(),
+                        consensus,
+                        tracked_locally
+                    );
+                }
+            }
             return None;
         }
         let src: Vec<_> = pairs.iter().map(|&(i, _)| obs_cam[i]).collect();
         let dst: Vec<_> = pairs.iter().map(|&(_, j)| self.markers_world[j]).collect();
         pose = align_correspondences(&src, &dst)?;
-        pairs = self.unique_pairs_typed(obs_cam, obs_diameters_mm, &pose, verify_tol);
+        pairs = self.unique_pairs_typed(
+            obs_cam,
+            obs_diameters_mm,
+            &pose,
+            verify_tol,
+            trusted_only,
+        );
         if pairs.len() < consensus {
+            if allow_global && prev_pose.is_none() {
+                static N2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N2.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+                    eprintln!(
+                        "[DBG-reloc] v2fail: obs={} pairs={} cons={} tl={}",
+                        obs_cam.len(),
+                        pairs.len(),
+                        consensus,
+                        tracked_locally
+                    );
+                }
+            }
+            return None;
+        }
+        // A displaced disk can pull its own residual inside the local gate and
+        // spoil the RMS for every other marker. Exclude at most one pair, only
+        // if six or more other pairs independently contradict its position.
+        if tracked_locally && pairs.len() > consensus.max(6) && obs_diameters_mm.is_some()
+            && let Some((refined, excluded)) = self.isolate_displaced_disk(obs_cam, &pairs, pose, verify_tol)
+        {
+            pose = refined;
+            pairs.remove(excluded);
+        }
+        // Stranded-near-observation check: a healthy pose matches (almost) every
+        // observation that sits near the map. When MANY observations are near misses
+        // (within the near window of some map marker) relative to the matched count,
+        // the nearest-greedy assignment is poisoned (grid jump, phantom steal after
+        // scene motion) and the pose must be rejected. The ratio threshold is 2.4× —
+        // calibrated against both live failure shapes: a poisoned assignment strands
+        // ~3.9× near-misses (HWTest collapse, matched 7 / near 27), while the TRUE
+        // pose in the degraded rotated-incidence regime strands only ~1.8-2.0× (its
+        // residuals are detection noise spread 1.6-4.5 mm). Genuinely new markers
+        // (panning) sit far from the map and never trigger this. The window carries
+        // an absolute floor: at rotated incidence the per-marker centroid noise alone
+        // reaches ~2-3 mm, so a 2×-verify-tolerance window strands the TRUE pose's
+        // own observations and blocks relocalization outright.
+        let near_window_mm = (verify_tol * 2.0).max(4.5);
+        let near_count = obs_cam
+            .iter()
+            .filter(|&o| {
+                let w = pose.transform_point(*o);
+                self.markers_world.iter().any(|&q| {
+                    let d = sub(w, q);
+                    dot(d, d) < near_window_mm * near_window_mm
+                })
+            })
+            .count();
+        if near_count * 5 > pairs.len() * 12 && near_count > pairs.len() + 2 {
+            if allow_global && prev_pose.is_none() {
+                static N3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N3.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+                    eprintln!(
+                        "[DBG-reloc] stranded: obs={} matched={} near={} ratio={:.2} tl={}",
+                        obs_cam.len(),
+                        pairs.len(),
+                        near_count,
+                        near_count as f32 / pairs.len().max(1) as f32,
+                        tracked_locally
+                    );
+                }
+            }
             return None;
         }
         if !tracked_locally {
             let cam_back = [-pose.r[0][2], -pose.r[1][2], -pose.r[2][2]];
-            let front_ok = pairs.iter().all(|&(_, j)| {
-                self.view_dirs_world
-                    .get(j)
-                    .or_else(|| self.normals_world.get(j))
-                    .is_none_or(|&vd| dot(cam_back, vd) > 0.10)
-            });
-            if !front_ok {
+            let front_count = pairs
+                .iter()
+                .filter(|&&(_, j)| dot(cam_back, self.front_hemisphere_dir(j)) > 0.05)
+                .count();
+            if front_count < consensus || front_count * 4 < pairs.len() * 3 {
                 return None;
             }
         }
         // While continuously tracked (`prev_pose.is_some()`), reject impossible single-frame
         // symmetric flips or periodic grid jumps that would ghost the scan and duplicate markers.
+        // Measure translation jump at the observed marker centroid (not raw camera optical center
+        // `pose.t`), because orbiting a turntable at R ≈ 350 mm moves `pose.t` by >35 mm at just 6°
+        // while the observed object centroid moves < 5 mm!
         if let Some(previous) = prev_pose {
             let trace_rel = (0..3)
                 .map(|r| {
@@ -1440,7 +1860,16 @@ impl GlobalMarkerMap {
                 })
                 .sum::<f64>();
             let cos_angle = ((trace_rel - 1.0) * 0.5).clamp(-1.0, 1.0);
-            let trans_jump = norm(sub(pose.t, previous.t));
+            let mut c_obs = [0.0; 3];
+            for &(i, _) in &pairs {
+                c_obs = add(c_obs, obs_cam[i]);
+            }
+            let inv_n = 1.0 / pairs.len().max(1) as f64;
+            c_obs = [c_obs[0] * inv_n, c_obs[1] * inv_n, c_obs[2] * inv_n];
+            let trans_jump = norm(sub(
+                pose.transform_point(c_obs),
+                previous.transform_point(c_obs),
+            ));
             let (max_deg, max_trans) = if tracked_locally {
                 (25.0_f64, 35.0)
             } else {
@@ -1461,9 +1890,10 @@ impl GlobalMarkerMap {
             .sqrt();
         // Reject loose global relocalization fits that can teleport/rotate the camera on symmetric patterns.
         let global_rms_limit = match pairs.len() {
-            0..=3 => reloc_inlier_tol.min(0.35),
-            4 => reloc_inlier_tol.min(0.45),
-            _ => reloc_inlier_tol.min(0.65),
+            0..=3 => reloc_inlier_tol.min(0.40),
+            4 => reloc_inlier_tol.min(0.60),
+            5..=6 => reloc_inlier_tol.min(0.85),
+            _ => reloc_inlier_tol.min(1.05),
         };
         if !tracked_locally && rms_mm > global_rms_limit {
             return None;
@@ -1563,6 +1993,11 @@ impl GlobalMarkerMap {
         merge_radius_mm: f64,
         allow_global: bool,
     ) -> Option<MarkerMapMatch> {
+        self.frame_pairs.clear();
+        // Only remove disproved markers before computing new indices.
+        if self.trust.iter().any(|&t| t <= PRUNE_TRUST) {
+            self.prune_dead_markers();
+        }
         let required = min_inliers.max(3);
         if obs_cam.len() < required || obs_cam.iter().flatten().any(|v| !v.is_finite()) {
             self.pending.clear();
@@ -1586,20 +2021,23 @@ impl GlobalMarkerMap {
                 {
                     continue;
                 }
+                let diam = diameter_for(idx);
                 let prior = previous
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !used[*i])
-                    .filter(|(_, pm)| norm(sub(p, pm.mean_pos())) <= 1.0)
+                    .filter(|(_, pm)| {
+                        norm(sub(p, pm.mean_pos())) <= 2.5
+                            && (pm.diam_mm == 0.0 || diam == 0.0 || (pm.diam_mm - diam).abs() <= 1.0)
+                    })
                     .min_by(|(_, a), (_, b)| {
                         norm(sub(p, a.mean_pos())).total_cmp(&norm(sub(p, b.mean_pos())))
                     });
-                let diam = diameter_for(idx);
                 let next = if let Some((i, pm)) = prior {
                     used[i] = true;
                     PendingMarker {
                         pos_sum: add(pm.pos_sum, p),
-                        diam_mm: diam,
+                        diam_mm: if pm.diam_mm > 0.0 { pm.diam_mm } else { diam },
                         count: pm.count + 1,
                         misses: 0,
                     }
@@ -1657,6 +2095,8 @@ impl GlobalMarkerMap {
                 })
                 .collect();
             self.obs_counts.resize(self.len(), 5);
+            self.trust = vec![1.0; self.len()];
+            self.rms_ema = None;
             let seed_obs: Vec<(usize, [f64; 3])> = self
                 .markers_world
                 .iter()
@@ -1673,19 +2113,62 @@ impl GlobalMarkerMap {
             });
         }
 
-        let Some((pose, mut matched_indices, rms_mm, tracked_locally)) = self.localize_pose(
-            obs_cam,
-            obs_diameters_mm,
-            prev_pose,
-            gravity_prior,
-            edge_tol_mm,
-            inlier_tol_mm,
-            required,
-            allow_global,
-        ) else {
+        let Some((mut pose, mut matched_indices, mut rms_mm, mut tracked_locally)) =
+            self.localize_pose(
+                obs_cam,
+                obs_diameters_mm,
+                prev_pose,
+                gravity_prior,
+                edge_tol_mm,
+                inlier_tol_mm,
+                required,
+                allow_global,
+            )
+        else {
             self.pending.clear();
             return None;
         };
+        // Degraded-fit guard: a fit that leaves most observations unmatched (minority) must
+        // additionally agree with the recent RMS baseline — a poisoned nearest-greedy
+        // assignment (phantom map markers stealing pairs after scene motion) shows up as a
+        // collapsed matched-ratio with degraded RMS even though every surviving pair sits
+        // inside the inlier tolerance. Reject it; while global search is allowed, retry once
+        // against the clean, trust-gated reference set with no pose bias. Majority fits are
+        // always trusted so legitimate detection-regime changes (viewing angle, exposure)
+        // adapt immediately instead of deadlocking.
+        let majority_fit = matched_indices.len() * 5 >= obs_cam.len() * 3;
+        let mut fit_accepted = majority_fit || self.fit_passes_guard(rms_mm);
+        if !fit_accepted && tracked_locally && allow_global {
+            if let Some((p, mi, r, tl)) = self
+                .localize_pose_inner(
+                    obs_cam,
+                    obs_diameters_mm,
+                    None,
+                    gravity_prior,
+                    edge_tol_mm,
+                    inlier_tol_mm,
+                    required,
+                    true,
+                )
+                .filter(|&(_, ref mi, r, _)| {
+                    mi.len() * 5 >= obs_cam.len() * 3 || self.fit_passes_guard(r)
+                })
+            {
+                pose = p;
+                matched_indices = mi;
+                rms_mm = r;
+                tracked_locally = tl;
+                fit_accepted = true;
+            }
+        }
+        if !fit_accepted {
+            self.pending.clear();
+            return None;
+        }
+        self.rms_ema = Some(match self.rms_ema {
+            Some(ema) if tracked_locally => ema * 0.9 + rms_mm * 0.1,
+            _ => rms_mm,
+        });
         let matched_known = matched_indices.len();
         // No map mutation until a locally-tracked pose has passed consensus and residual checks.
         // Allow registering new markers while panning into new areas (no >50% known-ratio gate)
@@ -1708,6 +2191,8 @@ impl GlobalMarkerMap {
             matched_indices.extend(old_len..self.len());
         }
         if tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required {
+            self.update_marker_trust(&pose, &matched_indices);
+            self.observe_geometry(obs_cam, obs_diameters_mm, &pose, &matched_indices, inlier_tol_mm);
             let kf_obs: Vec<(usize, [f64; 3])> = obs_cam
                 .iter()
                 .filter_map(|&p_cam| {
@@ -1738,12 +2223,16 @@ impl GlobalMarkerMap {
         obs_diameters_mm: Option<&[f64]>,
         pose: &Pose3,
         radius: f64,
+        trusted_only: bool,
     ) -> Vec<(usize, usize)> {
         let mut edges = Vec::new();
         for (i, &p) in observations.iter().enumerate() {
             let d_obs = obs_diameters_mm.and_then(|ds| ds.get(i).copied());
             let world = pose.transform_point(p);
             for (j, &q) in self.markers_world.iter().enumerate() {
+                if trusted_only && !self.is_reference_candidate(j) {
+                    continue;
+                }
                 if let (Some(do_mm), Some(&dm_mm)) = (d_obs, self.diameters_world.get(j))
                     && (do_mm - dm_mm).abs() > 1.5
                 {
@@ -1818,7 +2307,10 @@ impl GlobalMarkerMap {
                     misses: 0,
                 }
             };
-            if next.count >= 6 && self.len() < 256 {
+            // Same persistence bar as the initial-seed path (`pending.count >= 5`): a
+            // transient blob (specular glint, laser artifact) must not become a permanent
+            // map marker after only ~60 ms of sightings.
+            if next.count >= 5 && self.len() < 256 {
                 let mean = next.mean_pos();
                 let v = sub(pose.t, mean);
                 let view_dir = if norm(v) > 1e-6 {
@@ -1838,6 +2330,7 @@ impl GlobalMarkerMap {
                 self.view_dirs_world.push(view_dir);
                 self.diameters_world.push(next.diam_mm);
                 self.obs_counts.push(next.count);
+                self.trust.push(1.0);
                 added += 1;
             } else if self.pending.len() < 256 {
                 self.pending.push(next);
@@ -2048,6 +2541,52 @@ mod tests {
     }
 
     #[test]
+    fn marker_index_stereo_and_multiview_contradiction() {
+        let mut points = [[0.,0.,300.],[40.,0.,310.],[0.,55.,300.],[60.,70.,320.],[90.,15.,305.],[95.,65.,280.],[25.,20.,300.]];
+        let mut map=GlobalMarkerMap::new();
+        for _ in 0..5 { map.track_or_relocalize(&points,None,1.,1.,4,8.); }
+        let frame=|map:&mut GlobalMarkerMap, points:[[f64;3];7], x:f64| {
+            let mut pose=Pose3::identity();pose.t[0]=x;
+            let obs=points.map(|p|pose.inverse().transform_point(p));
+            map.track_or_relocalize_with_diameters(&obs,Some(&[6.;7]),Some(pose),2.5,2.5,4,8.).unwrap();
+            map.observe_stereo(|i|Some(if i==1 {(1.2,0.6)}else{(0.1,1.)}));
+        };
+        for _ in 0..20 {frame(&mut map,points,0.);}
+        assert!(map.marker_quality(0).unwrap().score>map.marker_quality(1).unwrap().score);
+        points[6][0]+=2.8;
+        for _ in 0..40 {frame(&mut map,points,0.);}
+        assert_eq!(map.len(),7,"a single view is insufficient for deletion");
+        for _ in 0..5 {frame(&mut map,points,40.);}
+        assert_eq!(map.len(),6,"{:?} {:?}",map.trusts(),map.evidence.last());
+    }
+
+    #[test]
+    fn marker_index_measures_geometry_and_survives_occlusion() {
+        let points = [[0.,0.,300.],[40.,0.,310.],[0.,55.,300.],[60.,70.,320.],[90.,15.,305.],[95.,65.,280.]];
+        let mut map=GlobalMarkerMap::new();
+        for _ in 0..5 { map.track_or_relocalize(&points,None,1.,1.,4,8.); }
+        for i in 0..60 {
+            let mut observed=points;
+            observed[5][2]+=if i%2==0 {0.5} else {-0.5};
+            map.track_or_relocalize(&observed,Some(Pose3::identity()),1.,1.,4,8.).unwrap();
+        }
+        let solid=map.marker_quality(4).unwrap();
+        let jitter=map.marker_quality(5).unwrap();
+        assert!(solid.score>jitter.score && solid.position_rms_mm<jitter.position_rms_mm);
+        assert_eq!(solid.samples,60);
+        for _ in 0..120 {
+            map.track_or_relocalize(&points[..4],Some(Pose3::identity()),1.,1.,4,8.).unwrap();
+        }
+        assert_eq!(map.len(),6);
+        assert_eq!(map.marker_quality(4).unwrap().score,solid.score);
+        assert!(!map.is_reference_candidate(4));
+        assert!(map.recovery_view(8).is_reference_candidate(4));
+        assert!(!map.is_reference_candidate(4));
+        map.reset();
+        assert!(map.marker_quality(4).is_none());
+    }
+
+    #[test]
     fn marker_jitter_and_transient_outlier_do_not_grow_or_move_map() {
         let points = [
             [0.0, 0.0, 300.0],
@@ -2077,6 +2616,330 @@ mod tests {
             pose = Some(result.pose);
         }
         assert_eq!(map.markers_world, original);
+    }
+
+    #[test]
+    fn flaky_phantom_marker_decays_to_untrusted_reference() {
+        let points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 1.0, 1.0, 4, 8.0);
+        }
+        assert_eq!(map.len(), 5);
+        assert!(map.trusts().iter().all(|&t| t >= 1.0));
+
+        // A flaky phantom (specular glint, laser artifact) persists several consecutive
+        // frames while tracking is locked -> gets registered, then disappears for good.
+        let mut pose = Some(Pose3::identity());
+        for _ in 0..6 {
+            let mut observed = points.to_vec();
+            observed.push([140.0, 90.0, 300.0]);
+            let m = map
+                .track_or_relocalize(&observed, pose, 1.0, 1.0, 4, 8.0)
+                .expect("real markers stay locked while the phantom appears");
+            pose = Some(m.pose);
+        }
+        assert_eq!(map.len(), 6, "persistent phantom registered into the map");
+        let phantom = 5;
+
+        // 25 locked frames without the phantom: each is a fair-chance miss (phantom inside
+        // the FOV cone, front-facing, enough other markers matched) and must erode trust.
+        for _ in 0..25 {
+            let m = map
+                .track_or_relocalize(&points, pose, 1.0, 1.0, 4, 8.0)
+                .expect("tracking stays locked after the phantom vanishes");
+            pose = Some(m.pose);
+        }
+        assert!(
+            map.trusts()[phantom] < 0.35,
+            "phantom trust must decay below the reference threshold, got {}",
+            map.trusts()[phantom]
+        );
+        assert!(
+            !map.is_reference_candidate(phantom),
+            "demoted phantom must be excluded from relocalization reference sets"
+        );
+        assert!(
+            map.is_reference_candidate(0),
+            "consistently matched markers stay reference candidates"
+        );
+    }
+
+    #[test]
+    fn occluded_marker_temporarily_demedoted_but_re_earns_trust_and_stays_trackable() {
+        let points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 1.0, 1.0, 4, 8.0);
+        }
+        assert_eq!(map.len(), 5);
+        let occluded = 4; // [90.0, 15.0, 305.0]
+
+        // Marker 4 disappears for 20 frames; the remaining 4 keep the lock (required = 4).
+        // It is plausibly inside the FOV, so trust erodes - but local tracking (which is
+        // never gated by trust) must keep working through the whole blind spot.
+        let mut pose = Some(Pose3::identity());
+        for _ in 0..20 {
+            let m = map
+                .track_or_relocalize(&points[..4], pose, 1.0, 1.0, 4, 8.0)
+                .expect("tracking stays locked while one marker is occluded");
+            assert_eq!(m.matched_known, 4);
+            pose = Some(m.pose);
+        }
+        assert!(
+            map.trusts()[occluded] < 0.35,
+            "long occlusion inside the FOV demotes the marker, got {}",
+            map.trusts()[occluded]
+        );
+
+        // The marker reappears: a handful of matched-inlier frames must restore full trust,
+        // and its return must never duplicate the map entry.
+        for _ in 0..6 {
+            let m = map
+                .track_or_relocalize(&points, pose, 1.0, 1.0, 4, 8.0)
+                .expect("demoted marker must stay matchable via local tracking");
+            pose = Some(m.pose);
+        }
+        assert!(
+            map.trusts()[occluded] >= 0.99,
+            "matched-inlier frames must restore trust, got {}",
+            map.trusts()[occluded]
+        );
+        assert!(map.is_reference_candidate(occluded));
+        assert_eq!(map.len(), 5, "no duplicate registration on return");
+    }
+
+    #[test]
+    fn transient_phantom_needs_five_persistent_frames_to_register() {
+        let points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 1.0, 1.0, 4, 8.0);
+        }
+        assert_eq!(map.len(), 5);
+        let mut pose = Some(Pose3::identity());
+        // 3 consecutive frames with a phantom blob: the initial-seed path requires 5
+        // consistent frames, so registration during tracking must demand the same.
+        for _ in 0..3 {
+            let mut observed = points.to_vec();
+            observed.push([140.0, 90.0, 300.0]);
+            let m = map
+                .track_or_relocalize(&observed, pose, 1.0, 1.0, 4, 8.0)
+                .expect("tracking stays locked while the transient appears");
+            pose = Some(m.pose);
+        }
+        assert_eq!(
+            map.len(),
+            5,
+            "3-frame transient must not register (seed path needs 5)"
+        );
+        // Two more persistent frames reach the 5-frame threshold and register.
+        for _ in 0..2 {
+            let mut observed = points.to_vec();
+            observed.push([140.0, 90.0, 300.0]);
+            let m = map
+                .track_or_relocalize(&observed, pose, 1.0, 1.0, 4, 8.0)
+                .expect("tracking stays locked while the transient persists");
+            pose = Some(m.pose);
+        }
+        assert_eq!(map.len(), 6, "5 persistent frames register the marker");
+    }
+
+    #[test]
+    fn majority_degraded_fit_is_accepted_and_rms_baseline_adapts() {
+        let points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 2.5, 2.5, 4, 8.0);
+        }
+        let mut pose = Some(Pose3::identity());
+        for _ in 0..5 {
+            let m = map
+                .track_or_relocalize(&points, pose, 2.5, 2.5, 4, 8.0)
+                .expect("static lock");
+            pose = Some(m.pose);
+        }
+        // A detection-regime change (viewing angle, laser crossing) degrades the RMS to
+        // ~1.2 mm while the FULL constellation still matches. A majority fit is always
+        // trusted — rejecting it would fight reality for every frame after the change.
+        let mut deformed = points.to_vec();
+        for (i, p) in deformed.iter_mut().enumerate() {
+            p[0] += if i < 3 { 1.2 } else { -1.2 };
+        }
+        let m = map
+            .track_local_with_prior(&deformed, None, pose, None, 2.5, 2.5, 3, 8.0)
+            .expect("majority fit must be accepted despite degraded rms");
+        assert!(m.rms_mm > 0.5, "expected the degraded regime, rms {:.3}", m.rms_mm);
+        // The next frame in the same regime must also pass (EMA adapts, no deadlock).
+        map.track_local_with_prior(&deformed, None, pose, None, 2.5, 2.5, 3, 8.0)
+            .expect("regime change keeps tracking");
+        // A return to the healthy constellation still passes the widened baseline.
+        let m = map
+            .track_local_with_prior(&points, None, pose, None, 2.5, 2.5, 3, 8.0)
+            .expect("healthy constellation passes the re-baselined guard");
+        assert!(m.rms_mm < 0.1);
+    }
+
+    #[test]
+    fn minority_degraded_fit_is_rejected_and_re_locks_after() {
+        let points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 2.5, 2.5, 4, 8.0);
+        }
+        let mut pose = Some(Pose3::identity());
+        for _ in 0..5 {
+            let m = map
+                .track_or_relocalize(&points, pose, 2.5, 2.5, 4, 8.0)
+                .expect("static lock");
+            pose = Some(m.pose);
+        }
+        // Poisoned-assignment shape: the matched subset degrades inside the inlier
+        // tolerance AND most observations are left unmatched (spurious blobs far from the
+        // map). 5 matched of 11 observed = 45% < 60% majority + rms ~1.2 mm vs 0.02 mm
+        // baseline -> reject instead of silently replacing the lock.
+        let mut poisoned = points.to_vec();
+        for (i, p) in poisoned.iter_mut().enumerate() {
+            p[0] += if i < 3 { 1.2 } else { -1.2 };
+        }
+        for k in 0..6u32 {
+            poisoned.push([200.0 + f64::from(k) * 40.0, -160.0, 300.0]);
+        }
+        let rejected = map.track_local_with_prior(&poisoned, None, pose, None, 2.5, 2.5, 3, 8.0);
+        assert!(
+            rejected.is_none(),
+            "minority fit with degraded rms (rms {:.3}, matched {}/11) must be rejected",
+            rejected.as_ref().map(|m| m.rms_mm).unwrap_or(0.0),
+            rejected.as_ref().map(|m| m.matched_known).unwrap_or(0)
+        );
+        // Healthy observations immediately afterwards re-lock; no deadlock.
+        let m = map
+            .track_local_with_prior(&points, None, pose, None, 2.5, 2.5, 3, 8.0)
+            .expect("healthy fit re-locks after a rejected degraded frame");
+        assert!(m.rms_mm < 0.1, "re-lock rms {:.3} mm", m.rms_mm);
+    }
+
+    #[test]
+    fn poisoned_minority_fit_recovers_via_clean_global_retry() {
+        let mut points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+            [-50.0, 35.0, 295.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 2.5, 2.5, 4, 8.0);
+        }
+        let mut pose = Some(Pose3::identity());
+        for _ in 0..5 {
+            let m = map
+                .track_or_relocalize(&points, pose, 2.5, 2.5, 4, 8.0)
+                .expect("static lock");
+            pose = Some(m.pose);
+        }
+        // Scene motion (~1.1 mm, inside the local rms limit 1.5) plus spurious blobs:
+        // the stale-pose local fit is accepted-but-degraded at rms ~1.1 with 6/16 matched.
+        // The guard rejects it and the clean, trust-gated global retry must find the true
+        // rigid pose at ~0 rms instead of locking onto the poisoned assignment.
+        for p in points.iter_mut() {
+            p[0] += 1.0;
+            p[1] += 0.5;
+        }
+        let mut obs = points.to_vec();
+        for k in 0..10u32 {
+            obs.push([220.0 + f64::from(k) * 35.0, -170.0, 300.0]);
+        }
+        let m = map
+            .track_or_relocalize(&obs, pose, 2.5, 2.5, 4, 8.0)
+            .expect("guard must reject the poisoned local fit and recover globally");
+        assert!(
+            m.rms_mm < 0.15,
+            "clean global retry must find the true pose, rms {:.3}",
+            m.rms_mm
+        );
+        assert_eq!(map.len(), 6, "no map mutation during recovery");
+    }
+
+    #[test]
+    fn ghost_markers_are_pruned_and_indices_survive() {
+        let points = [
+            [0.0, 0.0, 300.0],
+            [40.0, 0.0, 310.0],
+            [0.0, 55.0, 300.0],
+            [60.0, 70.0, 320.0],
+            [90.0, 15.0, 305.0],
+        ];
+        let mut map = GlobalMarkerMap::new();
+        for _ in 0..5 {
+            map.track_or_relocalize(&points, None, 2.5, 2.5, 4, 8.0);
+        }
+        let mut pose = Some(Pose3::identity());
+        for _ in 0..5 {
+            let m = map
+                .track_or_relocalize(&points, pose, 2.5, 2.5, 4, 8.0)
+                .expect("static lock");
+            pose = Some(m.pose);
+        }
+        // Inject two ghosts: one at index 1 (BEFORE real markers), one at the end.
+        map.markers_world.insert(1, [20.0, 0.0, 305.0]);
+        map.normals_world.insert(1, [0.0, 0.0, -1.0]);
+        map.view_dirs_world.insert(1, [0.0, 0.0, 1.0]);
+        map.diameters_world.insert(1, 6.0);
+        map.obs_counts.insert(1, 5);
+        map.trust.insert(1, 0.0);
+        map.markers_world.push([150.0, -60.0, 300.0]);
+        map.normals_world.push([0.0, 0.0, -1.0]);
+        map.view_dirs_world.push([0.0, 0.0, 1.0]);
+        map.diameters_world.push(6.0);
+        map.obs_counts.push(5);
+        map.trust.push(0.0);
+        assert_eq!(map.len(), 7);
+
+        // The next tracking call must remove BOTH zero-trust markers (indices shift!),
+        // keep tracking the real constellation, and never touch the real markers.
+        let m = map
+            .track_or_relocalize(&points, pose, 2.5, 2.5, 4, 8.0)
+            .expect("real markers keep tracking after ghost pruning");
+        assert_eq!(map.len(), 5, "ghosts removed");
+        assert_eq!(m.matched_known, 5, "all real markers matched");
+        assert!(m.rms_mm < 0.1);
+        assert!(
+            map.trusts().iter().all(|&t| t > 0.05),
+            "no zero-trust markers remain"
+        );
     }
 
     #[test]

@@ -2,12 +2,24 @@
 //! marker hover/selection rings, and selection strokes.
 
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use scan_api::{DetectedMarker, ScanSessionState, SelectionTool, TrackingHealth};
+use scan_api::{DetectedMarker, ScanSessionState, SelectionTool, TrackingHealth, TrackingIssue};
 use scan_compute::OrbitCamera;
 
 use super::picking::{project_to_screen, transform_point};
 use crate::interaction::PickedPoint;
 use crate::theme::{ACCENT_CYAN, STATUS_GREEN, STATUS_RED, STATUS_YELLOW};
+
+/// Actionable operator hint for a tracking issue (reference SDK surfaces the
+/// per-frame failure reason instead of a generic "lost").
+pub fn tracking_issue_hint(issue: TrackingIssue) -> &'static str {
+    match issue {
+        TrackingIssue::InsufficientPoints => "not enough 3D points — move closer or add detail",
+        TrackingIssue::Textureless => "scene has no texture — add texture or use markers",
+        TrackingIssue::Markerless => "no markers in view",
+        TrackingIssue::AmbiguousPlane => "surface too flat — tilt scanner or add markers",
+        TrackingIssue::MovingTooFast => "slow down",
+    }
+}
 
 pub fn paint_info_banner(
     painter: &egui::Painter,
@@ -223,30 +235,37 @@ pub fn paint_selection_stroke(
     drag_end: Option<Pos2>,
     lasso_points: &[Pos2],
     hover_pos: Option<Pos2>,
+    deselect: bool,
 ) {
+    let (stroke_col, fill_col) = if deselect {
+        (ACCENT_CYAN, Color32::from_rgba_unmultiplied(34, 211, 238, 36))
+    } else {
+        (STATUS_RED, Color32::from_rgba_unmultiplied(239, 68, 68, 36))
+    };
     match tool {
         SelectionTool::Box => {
             if let (Some(a), Some(b)) = (drag_start, drag_end) {
                 let sel = Rect::from_two_pos(a, b);
-                painter.rect_filled(sel, 2.0, Color32::from_rgba_unmultiplied(239, 68, 68, 36));
-                painter.rect_stroke(sel, 2.0, Stroke::new(1.5, STATUS_RED), StrokeKind::Middle);
+                painter.rect_filled(sel, 2.0, fill_col);
+                painter.rect_stroke(sel, 2.0, Stroke::new(1.5, stroke_col), StrokeKind::Middle);
             }
         }
         SelectionTool::Lasso => {
             if lasso_points.len() >= 2 {
                 let mut closed = lasso_points.to_vec();
                 closed.push(lasso_points[0]);
-                painter.add(egui::Shape::line(closed, Stroke::new(1.8, STATUS_RED)));
+                painter.add(egui::Shape::line(closed, Stroke::new(1.8, stroke_col)));
             }
         }
         SelectionTool::Brush { radius_px } => {
             if let Some(hover) = hover_pos {
-                painter.circle_filled(
-                    hover,
-                    radius_px,
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 24),
-                );
-                painter.circle_stroke(hover, radius_px, Stroke::new(1.5, STATUS_RED));
+                let brush_fill = if deselect {
+                    Color32::from_rgba_unmultiplied(34, 211, 238, 24)
+                } else {
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 24)
+                };
+                painter.circle_filled(hover, radius_px, brush_fill);
+                painter.circle_stroke(hover, radius_px, Stroke::new(1.5, stroke_col));
             }
         }
         SelectionTool::None => {}
@@ -259,77 +278,98 @@ pub fn paint_tracking_banner(
     viewport_rect: Rect,
     session_state: ScanSessionState,
     health: TrackingHealth,
+    tracking_issue: Option<TrackingIssue>,
     tracking_mode: scan_api::TrackingMode,
     is_scan_stage: bool,
     has_scans: bool,
     time_secs: f64,
 ) {
-    let (bg, border, text) = if session_state == ScanSessionState::Paused {
-        (
-            Color32::from_rgba_unmultiplied(18, 46, 70, 232),
-            ACCENT_CYAN,
-            "SCANNER ARMED — press physical Start button on scanner to scan / resume",
-        )
-    } else if session_state == ScanSessionState::Ready && is_scan_stage {
-        (
-            Color32::from_rgba_unmultiplied(44, 38, 18, 228),
-            STATUS_YELLOW,
-            if has_scans {
-                "READY — click \"Create New Scan\" or press physical Start button on scanner"
-            } else {
-                "ARM SCANNER — click \"Arm Scanner\" or press physical Start button on scanner"
-            },
-        )
-    } else if session_state == ScanSessionState::Disconnected && is_scan_stage {
-        (
-            Color32::from_rgba_unmultiplied(46, 22, 26, 220),
-            STATUS_RED,
-            "SCANNER OFFLINE — connect scanner over USB, then click \"Arm Scanner\"",
-        )
-    } else {
-        match health {
-            TrackingHealth::Idle => return,
-            TrackingHealth::Locked => (
-                Color32::from_rgba_unmultiplied(16, 62, 36, 220),
-                STATUS_GREEN,
-                "TRACKING LOCKED",
-            ),
-            TrackingHealth::Degraded => (
-                Color32::from_rgba_unmultiplied(78, 56, 12, 230),
+    let (bg, border, text): (Color32, Color32, std::borrow::Cow<'static, str>) =
+        if session_state == ScanSessionState::Paused {
+            (
+                Color32::from_rgba_unmultiplied(18, 46, 70, 232),
+                ACCENT_CYAN,
+                "SCANNER ARMED — press physical Start button on scanner to scan / resume".into(),
+            )
+        } else if session_state == ScanSessionState::Ready && is_scan_stage {
+            (
+                Color32::from_rgba_unmultiplied(44, 38, 18, 228),
                 STATUS_YELLOW,
-                match tracking_mode {
-                    scan_api::TrackingMode::Marker => {
-                        "TRACKING DEGRADED — slow down or keep 3+ markers in view"
-                    }
-                    scan_api::TrackingMode::Geometry => {
-                        "TRACKING DEGRADED — slow down and keep 3D geometry in view"
-                    }
-                    scan_api::TrackingMode::Texture => {
-                        "TRACKING DEGRADED — slow down and keep textured surface in view"
-                    }
+                if has_scans {
+                    "READY — click \"Create New Scan\" to arm the scanner"
+                        .into()
+                } else {
+                    "READY — click \"Arm Scanner\" to start the preview"
+                        .into()
                 },
-            ),
-            TrackingHealth::Lost => {
-                let flash = ((time_secs * 5.0).sin() > 0.0) as u8;
-                let alpha = if flash == 1 { 242 } else { 155 };
-                (
-                    Color32::from_rgba_unmultiplied(175, 22, 28, alpha),
-                    STATUS_RED,
-                    match tracking_mode {
-                        scan_api::TrackingMode::Marker => {
-                            "TRACKING LOST — aim back at 4+ known markers to relocalize"
+            )
+        } else if session_state == ScanSessionState::Disconnected && is_scan_stage {
+            (
+                Color32::from_rgba_unmultiplied(46, 22, 26, 220),
+                STATUS_RED,
+                "SCANNER OFFLINE — connect scanner over USB, then click \"Arm Scanner\"".into(),
+            )
+        } else {
+            match health {
+                TrackingHealth::Idle => return,
+                TrackingHealth::Locked => (
+                    Color32::from_rgba_unmultiplied(16, 62, 36, 220),
+                    STATUS_GREEN,
+                    "TRACKING LOCKED".into(),
+                ),
+                // With a known failure reason, tell the operator exactly what to
+                // fix (reference SDK surfaces per-frame failure taxonomy instead
+                // of a generic degraded/lost state).
+                TrackingHealth::Degraded => (
+                    Color32::from_rgba_unmultiplied(78, 56, 12, 230),
+                    STATUS_YELLOW,
+                    match tracking_issue {
+                        Some(issue) => {
+                            format!("TRACKING DEGRADED — {}", tracking_issue_hint(issue)).into()
                         }
-                        scan_api::TrackingMode::Geometry => {
-                            "TRACKING LOST — aim back at previously scanned surface to relocalize"
-                        }
-                        scan_api::TrackingMode::Texture => {
-                            "TRACKING LOST — aim back at previously scanned texture to relocalize"
-                        }
+                        None => match tracking_mode {
+                            scan_api::TrackingMode::Marker => {
+                                "TRACKING DEGRADED — slow down or keep 3+ markers in view".into()
+                            }
+                            scan_api::TrackingMode::Geometry => {
+                                "TRACKING DEGRADED — slow down and keep 3D geometry in view".into()
+                            }
+                            scan_api::TrackingMode::Texture => {
+                                "TRACKING DEGRADED — slow down and keep textured surface in view"
+                                    .into()
+                            }
+                        },
                     },
-                )
+                ),
+                TrackingHealth::Lost => {
+                    let flash = ((time_secs * 5.0).sin() > 0.0) as u8;
+                    let alpha = if flash == 1 { 242 } else { 155 };
+                    (
+                        Color32::from_rgba_unmultiplied(175, 22, 28, alpha),
+                        STATUS_RED,
+                        match tracking_issue {
+                            Some(issue) => {
+                                format!("TRACKING LOST — {}", tracking_issue_hint(issue)).into()
+                            }
+                            None => match tracking_mode {
+                                scan_api::TrackingMode::Marker => {
+                                    "TRACKING LOST — aim back at 4+ known markers to relocalize"
+                                        .into()
+                                }
+                                scan_api::TrackingMode::Geometry => {
+                                    "TRACKING LOST — aim back at previously scanned surface to relocalize"
+                                        .into()
+                                }
+                                scan_api::TrackingMode::Texture => {
+                                    "TRACKING LOST — aim back at previously scanned texture to relocalize"
+                                        .into()
+                                }
+                            },
+                        },
+                    )
+                }
             }
-        }
-    };
+        };
 
     let banner_w = (viewport_rect.width() - 32.0).clamp(240.0, 560.0);
     let banner_rect = Rect::from_center_size(
@@ -346,7 +386,7 @@ pub fn paint_tracking_banner(
     painter.text(
         banner_rect.center(),
         egui::Align2::CENTER_CENTER,
-        text,
+        text.as_ref(),
         egui::FontId::proportional(12.8),
         Color32::WHITE,
     );
