@@ -863,7 +863,7 @@ impl eframe::App for RaptorStudioApp {
                 let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
                 if self.stage == WorkflowStage::Scan {
                     if !capture_active(&snap) {
-                        ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui(ui, &mut pctx, de));
+                        ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui_with_scan(ui, &mut pctx, de, Some(&self.scan_panel)));
                     }
                     let mut profile = self.settings.saved.capture;
                     self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile);
@@ -972,7 +972,7 @@ impl eframe::App for RaptorStudioApp {
         self.settings.show(ui.ctx(), &snap, &mut commands);
         if self.stage != WorkflowStage::Scan || self.settings.open || self.wizard.open {
             commands.retain(|c| !matches!(c, UiCommand::Capture(CaptureCmd::ListenForStart(_))));
-            if snap.device.idle_start_seconds > 0 {
+            if snap.device.idle_start_enabled {
                 commands.push(UiCommand::Capture(CaptureCmd::CancelStartListener));
             }
         }

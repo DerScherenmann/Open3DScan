@@ -414,7 +414,7 @@ pub struct DeviceStatus {
     pub tracking_mode: TrackingMode,
     pub color_mapping: bool,
     pub session_state: ScanSessionState,
-    pub idle_start_seconds: u64,
+    pub idle_start_enabled: bool,
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
@@ -503,7 +503,7 @@ impl Default for DeviceStatus {
             tracking_mode: TrackingMode::Marker,
             color_mapping: false,
             session_state: ScanSessionState::Disconnected,
-            idle_start_seconds: 0,
+            idle_start_enabled: false,
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,

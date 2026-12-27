@@ -454,7 +454,10 @@ impl ScanPanel {
         {
             self.live_resolution_draft = None;
         }
-        if tool != Tool::ScanDiagnostics || locked(dev) {
+        let timeline = ctx.snap.timelines.iter()
+            .find(|t| Some(t.node) == ctx.snap.active_node && !crate::app::capture_active(ctx.snap))
+            .cloned();
+        if timeline.is_none() {
             self.timeline_draft = None;
         }
         ui.push_id(("scan_transport", &dev.active_scanner_id), |ui| self.transport(ui, ctx, de));
@@ -465,6 +468,9 @@ impl ScanPanel {
             .id_salt(("scan_list", diagnostics))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(t) = &timeline {
+                    card(ui, |ui| self.measurements(ui, ctx, de, t));
+                }
                 if diagnostics {
                     ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
                     return;
@@ -534,18 +540,18 @@ impl ScanPanel {
                 {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
                 }
-                if dev.idle_start_seconds > 0 {
+                if dev.idle_start_enabled {
                     let label = tr(de, "Starttaste deaktivieren", "Disable Start button");
-                    if ui.small_button(format!("{label} · {} s", dev.idle_start_seconds)).clicked() {
+                    if ui.small_button(label).clicked() {
                         ctx.commands.push(UiCommand::Capture(CaptureCmd::CancelStartListener));
                     }
                 } else if ready && dev.connected && let Some(id) = &dev.active_scanner_id {
                     ui.push_id((ctx.snap.project_epoch, &id.0), |ui| {
-                        let label = tr(de, "Starttaste für 60 s aktivieren", "Enable Start button for 60 s");
+                        let label = tr(de, "Starttaste aktivieren", "Enable Start button");
                         if ui.add_enabled(!pending && ctx.snap.active_job.is_none(), egui::Button::new(label).small())
                             .on_hover_text(tr(de,
-                                "Einmalig die beleuchtete Vorschau per Scannertaste starten. Ohne Freigabe bleibt der Scanner im Leerlauf frei.",
-                                "Allow one press of the scanner button to start the illuminated preview. Otherwise the idle scanner remains free."))
+                                "Ohne Zeitlimit: Ein Druck auf die Scannertaste startet die beleuchtete Vorschau. Einstellungen oder Verlassen von Scannen hebt die Freigabe auf.",
+                                "No time limit: press the scanner button once to start the illuminated preview. Opening settings or leaving Scan cancels permission."))
                             .clicked()
                         {
                             ctx.commands.push(UiCommand::Capture(CaptureCmd::ListenForStart(id.clone())));
@@ -1680,6 +1686,138 @@ impl ScanPanel {
         });
     }
 
+    pub(super) fn resume_enabled(&self, snap: &scan_api::AppStateSnapshot, t: &scan_api::ScanTimeline) -> bool {
+        let dev = &snap.device;
+        let pending = self.live_resolution_draft.is_some_and(|v| v != (dev.live_resolution, dev.manual_mode));
+        let preview = matches!(self.timeline_draft, Some((epoch, id, base, frame))
+            if epoch == snap.project_epoch && id == t.node && base == t.cursor && frame != base);
+        dev.connected && dev.session_state == ScanSessionState::Ready
+            && !snap.recording_raw && snap.active_job.is_none() && !pending && !preview
+            && snap.scene.iter().any(|n| n.id == t.node && !n.locked)
+            && Self::compatible(dev, t)
+    }
+
+    fn compatible(dev: &scan_api::DeviceStatus, t: &scan_api::ScanTimeline) -> bool {
+        matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { voxel_mm } if voxel_mm == t.voxel_mm)
+            && dev.noise_filter == t.noise
+            && dev.scan_mode == ScanMode::BlueLaser7Line
+            && dev.tracking_mode == TrackingMode::Marker
+    }
+
+    fn measurements(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool, t: &scan_api::ScanTimeline) {
+        let dev = &ctx.snap.device;
+        let epoch = ctx.snap.project_epoch;
+        let node = t.node;
+        let idle = ctx.snap.active_job.is_none();
+        let frame = match self.timeline_draft {
+            Some((e, id, c, f)) if e == epoch && id == node && c == t.cursor => {
+                f.min(t.frames)
+            }
+            _ => t.cursor,
+        };
+        let mut frame = frame;
+        ui.strong(tr(de, "Zeitleiste · Messdaten", "Timeline · Measurements"));
+        ui.small(format!(
+            "{}: {} / {} · {:.3} mm · {}",
+            tr(de, "Aktiv", "Active"),
+            t.cursor,
+            t.frames,
+            t.voxel_mm,
+            filter_name(t.noise, de)
+        ));
+        ui.add_enabled(
+            idle,
+            egui::Slider::new(&mut frame, 1..=t.frames).text(tr(de, "Schritt", "Step")),
+        );
+        let step = &t.steps[frame - 1];
+        if let Some(detail) = step.laser {
+            let count: u64 = detail.counts.iter().map(|&n| u64::from(n)).sum();
+            egui::CollapsingHeader::new(format!("Laser+ · {count} {}", tr(de, "Punkte", "points")))
+                .id_salt(("laser_step", epoch, node.0)).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, n) in detail.counts.iter().enumerate() {
+                            ui.monospace(format!("L{}: {n}", i + 1));
+                        }
+                    });
+                    let [x, y, z] = detail.camera_mm;
+                    ui.small(format!("{}: {x:.2} / {y:.2} / {z:.2} mm", tr(de, "Kamera", "Camera")));
+                    if let Some(rms) = detail.marker_rms_mm {
+                        ui.small(format!("{}: {rms:.3} mm", tr(de, "Marker-RMS", "Marker RMS")));
+                    } else {
+                        ui.small(tr(de, "Marker-RMS nicht verfügbar", "Marker RMS unavailable"));
+                    }
+                });
+        }
+        if step.parent > 0 {
+            let dt = step
+                .timestamp_us
+                .saturating_sub(t.steps[step.parent - 1].timestamp_us);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button(tr(de, "← Vorgänger", "← Parent")).clicked() {
+                    frame = step.parent;
+                }
+                if (0..=1_000_000).contains(&dt) {
+                    ui.small(format!("+{:.1} ms", dt as f64 / 1000.));
+                } else {
+                    ui.small(tr(de, "Aufnahmepause", "Capture gap"));
+                }
+            });
+        }
+        if frame != t.cursor {
+            ui.colored_label(
+                STATUS_YELLOW,
+                tr(
+                    de,
+                    "Reduzierte Vorschau · noch nicht übernommen",
+                    "Reduced preview · not yet applied",
+                ),
+            );
+        }
+        if t.steps[frame - 1].parent != frame - 1 {
+            ui.small(if de {
+                format!("Fortsetzung ab Schritt {}", t.steps[frame - 1].parent)
+            } else {
+                format!("Continuing from step {}", t.steps[frame - 1].parent)
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    idle && frame != t.cursor,
+                    egui::Button::new(tr(de, "Messstand laden", "Load step")),
+                )
+                .clicked()
+            {
+                ctx.commands.push(UiCommand::Capture(CaptureCmd::SeekScan {
+                    node,
+                    epoch,
+                    frame,
+                }));
+            }
+            if ui.small_button(tr(de, "Ende", "End")).clicked() {
+                frame = t.frames;
+            }
+            if ui.small_button(tr(de, "Aktuell", "Current")).clicked() {
+                frame = t.cursor;
+            }
+        });
+        self.timeline_draft = Some((epoch, node, t.cursor, frame));
+        ui.small(tr(de, "Spätere Messungen bleiben abrufbar. Weiter scannen ergänzt den geladenen Stand.", "Later measurements remain available. Continuing adds to the loaded step."));
+        if !Self::compatible(dev, t) {
+            ui.colored_label(STATUS_YELLOW,tr(de, "Zum Fortsetzen: 7 Linien, Marker, Raster und Filter wie oben einstellen.", "To continue, use 7 lines, markers and the grid and filter shown above."));
+        }
+        if primary_button(
+            ui,
+            tr(de, "Weiter scannen · Laser", "Continue scanning · Laser"),
+            self.resume_enabled(ctx.snap, t),
+        )
+        .clicked()
+        {
+            ctx.commands
+                .push(UiCommand::Capture(CaptureCmd::ContinueScan { node, epoch }));
+        }
+    }
+
     fn diagnostics(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
         let dev = &ctx.snap.device;
         card(ui, |ui| {
@@ -1698,140 +1836,6 @@ impl ScanPanel {
                     tr(de, "Fix", "Fixed"),
                     filter_name(dev.noise_filter, de)
                 ));
-            }
-            if !locked(dev) {
-                let ready = dev.session_state == ScanSessionState::Ready;
-                let pending = self
-                    .live_resolution_draft
-                    .is_some_and(|v| v != (dev.live_resolution, dev.manual_mode));
-                if let Some(t) = ctx
-                    .snap
-                    .timelines
-                    .iter()
-                    .find(|t| Some(t.node) == ctx.snap.active_node)
-                {
-                    let epoch = ctx.snap.project_epoch;
-                    let node = t.node;
-                    let idle = ctx.snap.active_job.is_none();
-                    let frame = match self.timeline_draft {
-                        Some((e, id, c, f)) if e == epoch && id == node && c == t.cursor => {
-                            f.min(t.frames)
-                        }
-                        _ => t.cursor,
-                    };
-                    let mut frame = frame;
-                    ui.separator();
-                    ui.strong(tr(de, "Zeitleiste · Messdaten", "Timeline · Measurements"));
-                    ui.small(format!(
-                        "{}: {} / {} · {:.3} mm · {}",
-                        tr(de, "Aktiv", "Active"),
-                        t.cursor,
-                        t.frames,
-                        t.voxel_mm,
-                        filter_name(t.noise, de)
-                    ));
-                    ui.add_enabled(
-                        idle,
-                        egui::Slider::new(&mut frame, 1..=t.frames).text(tr(de, "Schritt", "Step")),
-                    );
-                    let step = &t.steps[frame - 1];
-                    if let Some(detail) = step.laser {
-                        let count: u64 = detail.counts.iter().map(|&n| u64::from(n)).sum();
-                        egui::CollapsingHeader::new(format!("Laser+ · {count} {}", tr(de, "Punkte", "points")))
-                            .id_salt(("laser_step", epoch, node.0)).show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (i, n) in detail.counts.iter().enumerate() {
-                                        ui.monospace(format!("L{}: {n}", i + 1));
-                                    }
-                                });
-                                let [x, y, z] = detail.camera_mm;
-                                ui.small(format!("{}: {x:.2} / {y:.2} / {z:.2} mm", tr(de, "Kamera", "Camera")));
-                                if let Some(rms) = detail.marker_rms_mm {
-                                    ui.small(format!("{}: {rms:.3} mm", tr(de, "Marker-RMS", "Marker RMS")));
-                                } else {
-                                    ui.small(tr(de, "Marker-RMS nicht verfügbar", "Marker RMS unavailable"));
-                                }
-                            });
-                    }
-                    if step.parent > 0 {
-                        let dt = step
-                            .timestamp_us
-                            .saturating_sub(t.steps[step.parent - 1].timestamp_us);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.small_button(tr(de, "← Vorgänger", "← Parent")).clicked() {
-                                frame = step.parent;
-                            }
-                            if (0..=1_000_000).contains(&dt) {
-                                ui.small(format!("+{:.1} ms", dt as f64 / 1000.));
-                            } else {
-                                ui.small(tr(de, "Aufnahmepause", "Capture gap"));
-                            }
-                        });
-                    }
-                    if frame != t.cursor {
-                        ui.colored_label(
-                            STATUS_YELLOW,
-                            tr(
-                                de,
-                                "Reduzierte Vorschau · noch nicht übernommen",
-                                "Reduced preview · not yet applied",
-                            ),
-                        );
-                    }
-                    if t.steps[frame - 1].parent != frame - 1 {
-                        ui.small(if de {
-                            format!("Fortsetzung ab Schritt {}", t.steps[frame - 1].parent)
-                        } else {
-                            format!("Continuing from step {}", t.steps[frame - 1].parent)
-                        });
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                idle && frame != t.cursor,
-                                egui::Button::new(tr(de, "Messstand laden", "Load step")),
-                            )
-                            .clicked()
-                        {
-                            ctx.commands.push(UiCommand::Capture(CaptureCmd::SeekScan {
-                                node,
-                                epoch,
-                                frame,
-                            }));
-                        }
-                        if ui.small_button(tr(de, "Ende", "End")).clicked() {
-                            frame = t.frames;
-                        }
-                        if ui.small_button(tr(de, "Aktuell", "Current")).clicked() {
-                            frame = t.cursor;
-                        }
-                    });
-                    self.timeline_draft = Some((epoch, node, t.cursor, frame));
-                    ui.small(tr(de, "Spätere Messungen bleiben abrufbar. Weiter scannen ergänzt den geladenen Stand.", "Later measurements remain available. Continuing adds to the loaded step."));
-                    let compatible = matches!(dev.live_resolution,scan_api::ResolutionMode::Fixed{voxel_mm} if voxel_mm==t.voxel_mm)
-                        && dev.noise_filter == t.noise
-                        && dev.scan_mode == ScanMode::BlueLaser7Line
-                        && dev.tracking_mode == TrackingMode::Marker;
-                    if !compatible {
-                        ui.colored_label(STATUS_YELLOW,tr(de, "Zum Fortsetzen: 7 Linien, Marker, Raster und Filter wie oben einstellen.", "To continue, use 7 lines, markers and the grid and filter shown above."));
-                    }
-                    if primary_button(
-                        ui,
-                        tr(de, "Weiter scannen · Laser", "Continue scanning · Laser"),
-                        compatible
-                            && ready
-                            && dev.connected
-                            && idle
-                            && !pending
-                            && frame == t.cursor,
-                    )
-                    .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::ContinueScan { node, epoch }));
-                    }
-                    ui.separator();
-                }
             }
         });
         ui.add_space(8.);
@@ -1997,6 +2001,86 @@ mod profile_sync_tests {
     }
 
     #[test]
+    fn restored_scan_access() {
+        use scan_api::{ScannerBackend, ScanStep, ScanTimeline};
+        use egui::{Event, PointerButton};
+        for (menu, studio, seek) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let mut snap = scan_backend::MockScannerBackend::new().snapshot();
+            let node = snap.scene[0].id;
+            snap.scene[0].name = "LiveScan_7".into();
+            snap.active_node = Some(node);
+            snap.project_epoch = 17;
+            snap.device.session_state = ScanSessionState::Ready;
+            snap.device.connected = true;
+            snap.device.scan_mode = ScanMode::BlueLaser7Line;
+            snap.device.tracking_mode = TrackingMode::Marker;
+            snap.device.live_resolution = scan_api::ResolutionMode::Fixed { voxel_mm: 0.1 };
+            snap.timelines = vec![ScanTimeline {
+                node, cursor: 2, frames: 2, voxel_mm: 0.1, noise: snap.device.noise_filter,
+                steps: std::sync::Arc::new((0..2).map(|parent| ScanStep {
+                    parent, timestamp_us: 0, laser: None, sample: vec![[0.; 3]],
+                }).collect()),
+            }];
+            let mut panel = ScanPanel::default();
+            let mut tree = crate::panels::scene_tree::SceneTreePanel::default();
+            let egui = egui::Context::default();
+            let mut render = |events| {
+                let mut commands = vec![];
+                let mut out = egui.run_ui(egui::RawInput {
+                    events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 820.))),
+                    ..Default::default()
+                }, |ui| {
+                    let mut ctx = PanelCtx { snap: &snap, commands: &mut commands, fit_node: &mut None,
+                        selected_points: 0, interaction: &mut Default::default() };
+                    if menu {
+                        tree.ui_with_scan(ui, &mut ctx, true, (!studio).then_some(&panel));
+                    } else {
+                        panel.ui(ui, &mut ctx, Tool::CaptureMode, true, &mut scan_backend::CaptureProfile::HighEnd);
+                    }
+                });
+                out.textures_delta.clear();
+                let labels = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                    _ => None,
+                }).collect::<std::collections::HashMap<_, _>>();
+                (labels, commands)
+            };
+            let click = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            let (labels, _) = render(vec![]);
+            if menu {
+                let pos = labels["LiveScan_7"];
+                render(vec![Event::PointerMoved(pos), click(pos, PointerButton::Secondary, true)]);
+                render(vec![click(pos, PointerButton::Secondary, false)]);
+            } else {
+                assert!(labels.contains_key("Zeitleiste · Messdaten"));
+                assert!(labels.contains_key("Messstand laden"));
+            }
+            let (labels, cmds) = render(vec![]);
+            assert!(cmds.is_empty());
+            if studio {
+                assert!(labels.contains_key("Objekt exportieren…"));
+                assert!(!labels.contains_key("Weiter scannen · Laser"));
+                continue;
+            }
+            let pos = if seek {
+                let pos = labels["← Vorgänger"];
+                render(vec![Event::PointerMoved(pos), click(pos, PointerButton::Primary, true)]);
+                render(vec![click(pos, PointerButton::Primary, false)]);
+                render(vec![]).0["Messstand laden"]
+            } else {
+                labels["Weiter scannen · Laser"]
+            };
+            assert!(render(vec![Event::PointerMoved(pos), click(pos, PointerButton::Primary, true)]).1.is_empty());
+            let (_, cmds) = render(vec![click(pos, PointerButton::Primary, false)]);
+            if seek {
+                assert!(matches!(cmds.as_slice(), [UiCommand::Capture(CaptureCmd::SeekScan { node: id, epoch: 17, frame: 1 })] if *id == node));
+            } else {
+                assert!(matches!(cmds.as_slice(), [UiCommand::Capture(CaptureCmd::ContinueScan { node: id, epoch: 17 })] if *id == node), "menu={menu}: {cmds:?}");
+            }
+        }
+    }
+
+    #[test]
     fn transport_precedes_all_parameters_or_separate_diagnostics() {
         let mut panel = ScanPanel::default();
         for (tool, title) in [
@@ -2111,8 +2195,8 @@ mod profile_sync_tests {
                 Some(CaptureCmd::StartScan),
             ),
             (Paused, true, "Scan starten", None),
-            (Ready, false, "Starttaste für 60 s aktivieren", Some(CaptureCmd::ListenForStart(scan_api::ScannerId("test".into())))),
-            (Ready, false, "Starttaste deaktivieren · 35 s", Some(CaptureCmd::CancelStartListener)),
+            (Ready, false, "Starttaste aktivieren", Some(CaptureCmd::ListenForStart(scan_api::ScannerId("test".into())))),
+            (Ready, false, "Starttaste deaktivieren", Some(CaptureCmd::CancelStartListener)),
             (Paused, false, "Scan starten", Some(CaptureCmd::ToggleScan)),
             (Scanning, false, "Pause", Some(CaptureCmd::PauseScan)),
             (Scanning, false, "Stopp", Some(CaptureCmd::StopScan)),
@@ -2123,7 +2207,7 @@ mod profile_sync_tests {
             snap.device.waiting_for_stereo = waiting;
             snap.device.active_scanner_id = Some(scan_api::ScannerId("test".into()));
             if button.starts_with("Starttaste deaktivieren") {
-                snap.device.idle_start_seconds = 35;
+                snap.device.idle_start_enabled = true;
             }
             let mut panel = ScanPanel::default();
             let egui = egui::Context::default();

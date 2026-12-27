@@ -174,7 +174,7 @@ pub struct LiveScannerBackend {
     registry: ScannerRegistry,
     discovered: Vec<DiscoveredScanner>,
     device: Option<DiscoveredScanner>,
-    idle_hid: Option<(HidImu, Instant)>,
+    idle_hid: Option<HidImu>,
     idle_buttons_suspended: bool,
     session: Option<Box<dyn ScannerSession>>,
     calibration: Option<ScannerCalibration>,
@@ -771,7 +771,7 @@ impl LiveScannerBackend {
         let path = self.device.as_ref().filter(|d| &d.info.id == id)
             .and_then(|d| d.hidraw_path.as_deref()).ok_or("Scanner Start key unavailable")?;
         let hid = HidImu::open_readonly(path).map_err(|e| format!("Scanner Start: {e}"))?;
-        self.idle_hid = Some((hid, Instant::now() + Duration::from_secs(60)));
+        self.idle_hid = Some(hid);
         Ok(())
     }
 
@@ -781,11 +781,7 @@ impl LiveScannerBackend {
         }
         let mut trigger_arm = false;
         let mut drop_hid = false;
-        if let Some((hid, deadline)) = self.idle_hid.as_mut() {
-            if Instant::now() >= *deadline {
-                self.idle_hid = None;
-                return;
-            }
+        if let Some(hid) = self.idle_hid.as_mut() {
             let mut buf = [0u8; 256];
             for _ in 0..64 {
                 match hid.read_packet_timeout(&mut buf, 0) {
@@ -5306,7 +5302,7 @@ impl ScannerBackend for LiveScannerBackend {
             self.fps_frames = 0;
         }
 
-        // Read sysfs only unless the user explicitly enabled the temporary Start listener.
+        // Read sysfs only unless the user explicitly enabled the one-shot Start listener.
         if self.session.is_none() {
             if !self.mesh_jobs.busy() { self.poll_idle_buttons(); }
             self.usb_poll_accum += dt_secs;
@@ -5379,9 +5375,7 @@ impl ScannerBackend for LiveScannerBackend {
 
     fn snapshot(&self) -> AppStateSnapshot {
         let mut s=self.state.clone();
-        if let Some((_, deadline)) = &self.idle_hid {
-            s.device.idle_start_seconds = deadline.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
-        }
+        s.device.idle_start_enabled = self.idle_hid.is_some();
         s.active_job = self.mesh_jobs.active_job();
         s.device.marker_assessments = (0..self.marker_map.len()).map(|i| {
             let q = self.marker_map.marker_quality(i);
@@ -6811,22 +6805,36 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn passive_idle_start_button_is_opt_in_and_expires() {
+    fn passive_idle_start_button_stays_enabled_until_cancelled() {
+        check_idle_listener(Duration::ZERO);
+    }
+
+    #[test]
+    #[ignore = "real-time check beyond the old 60-second deadline"]
+    fn idle_start_without_time_limit() {
+        check_idle_listener(Duration::from_secs(61));
+    }
+
+    fn check_idle_listener(wait: Duration) {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = std::io::pipe().unwrap();
         let mut b = LiveScannerBackend::offline();
         let mut dev = b.registry.discover_from_usb(&[raptor_without_cameras()]).remove(0);
-        dev.hidraw_path = Some("/dev/null".into());
+        dev.hidraw_path = Some(format!("/proc/self/fd/{}", reader.as_raw_fd()).into());
         let id = dev.info.id.clone();
         b.update_discovery(vec![dev], false);
         let listen = UiCommand::Capture(CaptureCmd::ListenForStart(id));
         b.send(listen.clone()).unwrap();
-        assert!(b.snapshot().device.idle_start_seconds > 0);
+        assert!(b.snapshot().device.idle_start_enabled);
         b.send(UiCommand::Capture(CaptureCmd::CancelStartListener)).unwrap();
         assert!(b.idle_hid.is_none());
         b.send(listen.clone()).unwrap();
-        b.idle_hid.as_mut().unwrap().1 = Instant::now();
+        std::thread::sleep(wait);
         b.poll_idle_buttons();
-        assert!(b.idle_hid.is_none());
-        assert_eq!(b.snapshot().device.idle_start_seconds, 0);
+        assert!(b.idle_hid.is_some(), "listener must survive the old timeout");
+        drop(writer);
+        b.poll_idle_buttons();
+        assert!(!b.snapshot().device.idle_start_enabled);
         b.send(listen.clone()).unwrap();
         b.send(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(true))).unwrap();
         assert!(b.idle_hid.is_none());
