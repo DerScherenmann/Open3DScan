@@ -128,6 +128,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    ensure_wayland_branding();
     let saved_window = WindowState::load();
     let viewport = saved_window.apply_to_viewport(
         egui::ViewportBuilder::default()
@@ -147,7 +148,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "CrealityRaptorReverse",
+        "Open3DScan",
         options,
         Box::new(move |cc| {
             Ok(Box::new(RaptorStudioApp::new(
@@ -158,6 +159,51 @@ fn main() -> eframe::Result {
             ).with_dashboard()))
         }),
     )
+}
+
+/// Wayland compositors resolve window/taskbar icons via `<app_id>.desktop` + hicolor icon theme.
+/// Seed user-local icon and desktop metadata on first Wayland launch if not already installed,
+/// without overwriting an existing launcher entry.
+fn ensure_wayland_branding() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    let data_root = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+    let Some(root) = data_root else { return };
+
+    let icon_path = root.join("icons/hicolor/256x256/apps/Open3DScan.png");
+    if !icon_path.exists() {
+        if let Some(parent) = icon_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&icon_path, include_bytes!("../../../assets/branding/app-icon-256.png"));
+    }
+
+    let desktop_path = root.join("applications/Open3DScan.desktop");
+    if !desktop_path.exists() {
+        if let Some(parent) = desktop_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "scan-app".into());
+        let entry = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Open3DScan\n\
+             Exec=\"{exe}\"\n\
+             Icon=Open3DScan\n\
+             StartupWMClass=Open3DScan\n\
+             NoDisplay=true\n\
+             Terminal=false\n\
+             Categories=Graphics;3DGraphics;\n"
+        );
+        let _ = std::fs::write(&desktop_path, entry);
+    }
 }
 
 fn startup_notice(title: &str, message: String) -> eframe::Result {
