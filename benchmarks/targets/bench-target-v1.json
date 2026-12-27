@@ -1,0 +1,347 @@
+{
+  "schema_version": "bench-target-v1",
+  "target_id": "triangle-v1",
+  "stl_file": "bench-target-v1.stl",
+  "stl_sha256": "e545de04034ec5115c991155d6cd246f176d52e71c60b1eec221cf14a026acbd",
+  "units": "mm",
+  "triangles": 6958,
+  "vertices": 3481,
+  "volume_mm3": 13158.08,
+  "bounding_box": {
+    "min_mm": [
+      -23.078,
+      -14.103,
+      0.0
+    ],
+    "max_mm": [
+      21.546,
+      25.239,
+      18.0
+    ],
+    "size_mm": [
+      44.624,
+      39.342,
+      18.0
+    ]
+  },
+  "marker_count": 9,
+  "asymmetry_min_signature_rms_mm": 0.875,
+  "print_spec": {
+    "material": "Matte gray or matte white PLA (avoid glossy/black)",
+    "layer_height_mm": 0.2,
+    "infill_pct": 15,
+    "supports": false,
+    "marker_type": "9x 6 mm matte retro-reflective dots"
+  },
+  "markers": [
+    {
+      "id": 1,
+      "face": "front",
+      "center_mm": [
+        -10.226,
+        -12.141,
+        5.838
+      ],
+      "normal": [
+        0.068,
+        -0.968,
+        0.24
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 2,
+      "face": "front",
+      "center_mm": [
+        7.871,
+        -9.784,
+        10.234
+      ],
+      "normal": [
+        0.068,
+        -0.968,
+        0.24
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 3,
+      "face": "right",
+      "center_mm": [
+        12.379,
+        0.805,
+        10.234
+      ],
+      "normal": [
+        0.755,
+        0.612,
+        0.237
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 4,
+      "face": "right",
+      "center_mm": [
+        2.445,
+        14.772,
+        5.838
+      ],
+      "normal": [
+        0.755,
+        0.612,
+        0.237
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 5,
+      "face": "left",
+      "center_mm": [
+        -12.769,
+        11.04,
+        5.838
+      ],
+      "normal": [
+        -0.891,
+        0.373,
+        0.257
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 6,
+      "face": "left",
+      "center_mm": [
+        -16.888,
+        -1.614,
+        9.92
+      ],
+      "normal": [
+        -0.891,
+        0.373,
+        0.257
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 7,
+      "face": "top",
+      "center_mm": [
+        -9.733,
+        -3.4,
+        18.0
+      ],
+      "normal": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 8,
+      "face": "top",
+      "center_mm": [
+        1.867,
+        -2.2,
+        18.0
+      ],
+      "normal": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    },
+    {
+      "id": 9,
+      "face": "top",
+      "center_mm": [
+        -4.133,
+        8.2,
+        18.0
+      ],
+      "normal": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "diameter_mm": 6.0,
+      "pocket_diameter_mm": 6.4,
+      "pocket_depth_mm": 0.5
+    }
+  ],
+  "waypoints": [
+    {
+      "id": 1,
+      "label": "Start / Front Lock",
+      "camera_pos_mm": [
+        0.0,
+        -222.943,
+        209.739
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 12.0,
+      "target_speed_mm_s": 100.0
+    },
+    {
+      "id": 2,
+      "label": "Right-Front Sweep",
+      "camera_pos_mm": [
+        199.024,
+        -114.907,
+        201.836
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 12.0,
+      "target_speed_mm_s": 100.0
+    },
+    {
+      "id": 3,
+      "label": "Right-Back Sweep",
+      "camera_pos_mm": [
+        150.0,
+        150.0,
+        221.132
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 12.0,
+      "target_speed_mm_s": 100.0
+    },
+    {
+      "id": 4,
+      "label": "Left-Back Sweep",
+      "camera_pos_mm": [
+        -150.0,
+        150.0,
+        221.132
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 12.0,
+      "target_speed_mm_s": 100.0
+    },
+    {
+      "id": 5,
+      "label": "Left-Front Sweep",
+      "camera_pos_mm": [
+        -199.024,
+        -114.907,
+        201.836
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 12.0,
+      "target_speed_mm_s": 100.0
+    },
+    {
+      "id": 6,
+      "label": "Top Close-Up",
+      "camera_pos_mm": [
+        0.0,
+        -47.82,
+        233.974
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 15.0,
+      "target_speed_mm_s": 85.0
+    },
+    {
+      "id": 7,
+      "label": "Loop Closure / Finish",
+      "camera_pos_mm": [
+        0.0,
+        -222.943,
+        209.739
+      ],
+      "look_at_mm": [
+        0.0,
+        0.0,
+        9.0
+      ],
+      "up_hint": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "pos_tol_mm": 25.0,
+      "angle_tol_deg": 12.0,
+      "target_speed_mm_s": 100.0
+    }
+  ]
+}
