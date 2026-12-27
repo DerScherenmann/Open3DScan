@@ -15,7 +15,9 @@ use std::{
     },
 };
 mod graph;
+mod region;
 pub(super) use graph::solve;
+use region::ReplayRegion;
 
 pub(super) struct Pending {
     input: Arc<PointCloudBuffer>,
@@ -178,6 +180,32 @@ pub(super) fn preview(
     } else {
         (vec![Pose3::identity(); path.len()], None, 0)
     };
+    let geometry = crate::live::history::geometry(&input);
+    let edits = if let (Some(t), [base]) = (&timeline, src.as_slice())
+        && (geometry != t.geometry || pose != Pose3::identity())
+    {
+        let (w, n, faces) = t.thresholds();
+        let original = {
+            let v = base.volume.lock().map_err(|_| "TSDF gesperrt")?;
+            if v.voxel_size_mm != t.voxel {
+                return Err("Falsches Quellraster".into());
+            }
+            let mut m = v.extract_mesh_filtered(w, n, faces);
+            if m.vertices.is_empty() && t.noise == scan_api::NoiseFilter::Classic {
+                m = v.extract_mesh(1.);
+            }
+            m.vertices
+        };
+        check(&stop)?;
+        Some((original, base, t.voxel))
+    } else {
+        None
+    };
+    // Marker-only changes and rigid transforms need all observations: the exact
+    // transfer below deliberately keeps the full replay if no owner was deleted.
+    let region = edits.as_ref().and_then(|(original, base, pitch)| {
+        (base.support.len() < original.len()).then(|| ReplayRegion::new(&base.support, *pitch, r))
+    });
     let mut volume = TsdfVolume::new(v.effective_mm);
     let mut frames = vec![];
     let budget = scan_api::memory::MemoryReading::read()
@@ -212,6 +240,9 @@ pub(super) fn preview(
             return Err("Speicherbudget für Fusion überschritten".into());
         }
     }
+    let mut pts = Vec::new();
+    let mut rays = Vec::new();
+    let mut colors = Vec::new();
     for (&(id, f), delta) in path.iter().zip(&poses) {
         check(&stop)?;
         if f.prune
@@ -240,14 +271,36 @@ pub(super) fn preview(
             }
         }
         frames.push((id, f.timestamp, original, used));
-        let pts: Vec<_> = f.points.iter().map(|&x| delta.transform_point(x)).collect();
-        let rays: Vec<_> = f.rays.iter().map(|&x| delta.transform_normal(x)).collect();
+        if f.rays.len() != f.points.len()
+            || f.colors.as_ref().is_some_and(|c| c.len() != f.points.len())
+        {
+            return Err("Unvollständige Messdaten für Fusion".into());
+        }
+        pts.clear();
+        rays.clear();
+        colors.clear();
+        for (i, &point) in f.points.iter().enumerate() {
+            let p = delta.transform_point(point);
+            if region.as_ref().is_some_and(|mask| !mask.contains(p)) {
+                continue;
+            }
+            pts.push(p);
+            rays.push(delta.transform_normal(f.rays[i]));
+            if region.is_some()
+                && let Some(src) = &f.colors
+            {
+                colors.push(src[i]);
+            }
+        }
+        // Even a fully excluded frame must advance the pruning clock.
         let mut report = scan_slam::tsdf::SplatReport::default();
         volume
             .integrate_frame_reported(
                 &pts,
                 &rays,
-                f.colors.as_deref(),
+                f.colors.as_deref().map(|rgb| {
+                    if region.is_some() { &colors[..] } else { rgb }
+                }),
                 Some(&rays),
                 None,
                 band,
@@ -260,21 +313,12 @@ pub(super) fn preview(
         }
     }
     check(&stop)?;
+    drop((region, pts, rays, colors));
     let mut m = volume.extract_mesh_opts(&options(r.support, r.filter, MeshTopology::Triangles));
     sources::weld_coincident(&mut m);
     let full = m.vertices.len();
     if full == 0 || m.stats.len() != full || m.normals.len() != full || m.quality.len() != full {
         return Err("Keine gestützte Oberfläche".into());
-    }
-    let mut evidence = [0.; 4];
-    for q in &m.stats {
-        for (sum, x) in
-            evidence
-                .iter_mut()
-                .zip([q.weight, q.obs_frames, q.residual_ema, q.view_diversity])
-        {
-            *sum += x / full as f32;
-        }
     }
     let mut cloud = PointCloudBuffer {
         positions: m.vertices,
@@ -289,27 +333,26 @@ pub(super) fn preview(
         point_spacing_mm: r.voxel,
         ..Default::default()
     };
-    let geometry = crate::live::history::geometry(&input);
-    if let (Some(t), [base]) = (&timeline, src.as_slice())
-        && (geometry != t.geometry || pose != Pose3::identity())
-    {
-        let (w, n, faces) = t.thresholds();
-        let original = {
-            let v = base.volume.lock().map_err(|_| "TSDF gesperrt")?;
-            if v.voxel_size_mm != t.voxel {
-                return Err("Falsches Quellraster".into());
-            }
-            let mut m = v.extract_mesh_filtered(w, n, faces);
-            if m.vertices.is_empty() && t.noise == scan_api::NoiseFilter::Classic {
-                m = v.extract_mesh(1.);
-            }
-            m.vertices
-        };
-        crate::live::history::transfer_edits(&mut cloud, original, &base.support, t.voxel)?;
-    }
+    let kept = if let Some((original, base, pitch)) = edits {
+        crate::live::history::transfer_edits(&mut cloud, original, &base.support, pitch)?
+    } else {
+        None
+    };
     check(&stop)?;
+    let full = cloud.positions.len();
+    let mut evidence = [0.; 4];
+    for i in 0..full {
+        let q = &m.stats[kept.as_ref().map_or(i, |indices| indices[i])];
+        for (sum, x) in
+            evidence
+                .iter_mut()
+                .zip([q.weight, q.obs_frames, q.residual_ema, q.view_diversity])
+        {
+            *sum += x / full as f32;
+        }
+    }
+    drop(kept);
     let support = cloud.positions.clone();
-    let full = support.len();
     let map = owners(&support, &cloud.normals, r.raster, r.voxel);
     if pose != Pose3::identity() {
         for p in &mut cloud.positions {

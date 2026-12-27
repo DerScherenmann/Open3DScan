@@ -1,6 +1,7 @@
 //! Sparse Voxel-Hash TSDF volume fusion and Surface Nets triangle mesh extraction.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub mod adaptive_topology;
 mod cloud_support;
@@ -15,6 +16,8 @@ mod subset;
 #[cfg(test)]
 #[path = "tsdf/subset_tests.rs"]
 mod subset_tests;
+#[cfg(test)]
+mod cow_tests;
 mod persistence;
 
 /// Counts voxel contributions, not rejected points or frames.
@@ -520,7 +523,8 @@ pub struct TsdfVolume {
     pub voxel_size_mm: f32,
     pub trunc_dist_mm: f32,
     frame_counter: u32,
-    chunks: HashMap<[i32; 3], Box<[Voxel; CHUNK_VOXELS]>>,
+    // Continuations own their index and dirty set, but share untouched voxel arrays.
+    chunks: HashMap<[i32; 3], Arc<[Voxel; CHUNK_VOXELS]>>,
     voxel_count: usize,
     dirty_chunks: HashSet<[i32; 3]>,
 }
@@ -592,8 +596,8 @@ impl TsdfVolume {
         let chunk = self
             .chunks
             .entry(ck)
-            .or_insert_with(|| Box::new([Voxel::default(); CHUNK_VOXELS]));
-        let slot = &mut chunk[idx];
+            .or_insert_with(|| Arc::new([Voxel::default(); CHUNK_VOXELS]));
+        let slot = &mut Arc::make_mut(chunk)[idx];
         if slot.weight == 0.0 {
             self.voxel_count += 1;
         }
@@ -697,7 +701,7 @@ impl TsdfVolume {
             if let Some(chunk) = self.chunks.get_mut(&ck)
                 && chunk[idx].weight > 0.0
             {
-                chunk[idx] = Voxel::default();
+                Arc::make_mut(chunk)[idx] = Voxel::default();
                 touched_chunks.insert(ck);
             }
         }
@@ -1808,7 +1812,7 @@ impl TsdfVolume {
                             let iy = by + ly as i32;
                             let yz_off = z_off | (ly << CHUNK_SHIFT);
                             for lx in lx0..=lx1 {
-                                let vox = &mut chunk[yz_off | lx];
+                                let vox = &chunk[yz_off | lx];
                                 if !vox.synthetic {
                                     continue;
                                 }
@@ -1833,7 +1837,7 @@ impl TsdfVolume {
                                 if vox.weight > 0.0 {
                                     cleared_positive += 1;
                                 }
-                                *vox = Voxel::default();
+                                Arc::make_mut(chunk)[yz_off | lx] = Voxel::default();
                                 cleared_keys.push([ix, iy, iz]);
                             }
                         }
@@ -3029,7 +3033,7 @@ mod saturation_tests {
             vol.voxel_count,
             vol.chunks
                 .values()
-                .flatten()
+                .flat_map(|chunk| chunk.iter())
                 .filter(|voxel| voxel.weight > 0.0)
                 .count()
         );
@@ -3087,7 +3091,7 @@ mod saturation_tests {
         let positive = vol
             .chunks
             .values()
-            .flatten()
+            .flat_map(|chunk| chunk.iter())
             .filter(|voxel| voxel.weight > 0.0)
             .count();
         assert_eq!(vol.voxel_count, positive);
@@ -3106,7 +3110,7 @@ mod saturation_tests {
             vol.voxel_count,
             vol.chunks
                 .values()
-                .flatten()
+                .flat_map(|chunk| chunk.iter())
                 .filter(|voxel| voxel.weight > 0.0)
                 .count()
         );

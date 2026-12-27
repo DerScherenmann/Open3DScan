@@ -431,12 +431,13 @@ impl LiveScannerBackend {
 /// Transfer the deletion mask in fusion coordinates. A nearest search on the
 /// surviving points alone would bring back isolated deletions and narrow cuts.
 /// Match against the complete pre-edit surface, never against display indices.
+/// Return the pre-filter indices for parallel channels, or None if unchanged.
 pub(crate) fn transfer_edits(
     copy: &mut PointCloudBuffer,
     original: Vec<[f32; 3]>,
     support: &[[f32; 3]],
     source_pitch_mm: f32,
-) -> Result<(), String> {
+) -> Result<Option<Vec<usize>>, String> {
     use scan_slam::tracker::SpatialPointGrid;
 
     // The mask lives on the source lattice. A finer replay must still reach
@@ -454,7 +455,7 @@ pub(crate) fn transfer_edits(
         kept[index] = true;
     }
     if kept.iter().all(|&k| k) && !kept.is_empty() {
-        return Ok(()); // Only markers or pose changed.
+        return Ok(None); // Only markers or pose changed.
     }
     let indices: Vec<_> = copy.positions.iter().enumerate().filter_map(|(i, &p)| {
         let (owner, _) = grid.nearest_within(&points, p.map(f64::from), pitch * pitch)?;
@@ -464,7 +465,7 @@ pub(crate) fn transfer_edits(
         return Err("Nach Ausgleich und Zuschnitt bleibt keine Oberfläche übrig".into());
     }
     crate::ops::filter_cloud_by_indices(copy, &indices);
-    Ok(())
+    Ok(Some(indices))
 }
 
 impl Pending {

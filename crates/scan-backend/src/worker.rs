@@ -1,4 +1,6 @@
 //! The live backend owns capture/reconstruction on a Rust worker; the UI only consumes snapshots.
+mod trim;
+
 use super::live::LiveScannerBackend;
 use super::performance::Stage;
 use scan_api::*;
@@ -111,6 +113,7 @@ impl WorkerBackend {
             let mut mesh_revisions = HashMap::new();
             let mut preview_ts: [Option<i64>; 3] = [None, None, None];
             let mut completed_operation = 0;
+            let mut trim = trim::TrimSchedule::default();
             loop {
                 // After a bounded capture slice, check commands immediately before
                 // continuing the backlog. Only an idle capture queue needs a wait.
@@ -144,6 +147,7 @@ impl WorkerBackend {
                     backend.record_timing(Stage::CommandWait, queued.elapsed());
                     let start = Instant::now();
                     let result = backend.send(c.clone());
+                    trim.note(c);
                     if result.is_ok()
                         && matches!(
                             c,
@@ -177,6 +181,9 @@ impl WorkerBackend {
                 if matches!(request, Some(Request::Snapshot)) {
                     let start = Instant::now();
                     let state = backend.snapshot();
+                    if trim.take_due(&state) {
+                        trim::release();
+                    }
                     let mut clouds = HashMap::new();
                     let mut meshes = HashMap::new();
                     let mut cloud_ids = HashSet::new();

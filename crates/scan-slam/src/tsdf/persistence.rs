@@ -90,7 +90,7 @@ impl TsdfVolume {
         let mut observed = 0u64;
         for _ in 0..chunks {
             let k = key(&mut r)?;
-            let mut chunk = Box::new([Voxel::default(); CHUNK_VOXELS]);
+            let mut chunk = [Voxel::default(); CHUNK_VOXELS];
             for v in chunk.iter_mut() {
                 v.sdf = f32le(&mut r)?;
                 v.weight = f32le(&mut r)?;
@@ -120,7 +120,7 @@ impl TsdfVolume {
                 observed += u64::from(v.weight > 0.0);
                 v.synthetic = flag != 0;
             }
-            if volume.chunks.insert(k, chunk).is_some() {
+            if volume.chunks.insert(k, Arc::new(chunk)).is_some() {
                 return Err(invalid("duplicate TSDF chunk"));
             }
         }
