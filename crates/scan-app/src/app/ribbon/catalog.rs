@@ -49,6 +49,8 @@ macro_rules! tools {
 }
 // Keys are persisted. Keep them stable when translating or regrouping tools.
 tools! {
+ FusionCloud Edit Guided Grid "Fusionsmodell" "Fusion model" "Messungen prüfen und als Oberflächennetz oder Punktwolke übernehmen" "Preview measurements and create a surface mesh or point cloud";
+ CloneCloud Edit Immediate Follow "Original klonen" "Clone original" "Unveränderten Ausgangsstand als Arbeitskopie öffnen" "Open a working copy of the original cloud";
  BoxPick Shell Interactive BoxSelect "Rechteck" "Rectangle" "Rechteck über Punkte ziehen" "Drag a rectangle over points";
  Lasso Shell Interactive LassoSelect "Lasso" "Lasso" "Freie Auswahl zeichnen" "Draw a freeform selection";
  Brush Shell Interactive BrushSelect "Pinsel" "Brush" "Punkte mit dem Pinsel auswählen" "Paint a point selection";
@@ -69,7 +71,7 @@ tools! {
  Multi Align Guided Follow "Multi-Scan" "Multi-scan" "Scans paarweise ausrichten und verbinden" "Align and merge scan pairs";
  Register Align Guided Refresh "Registrieren" "Register" "Scans automatisch registrieren" "Automatically register scans";
  Merge Align Guided Mesh "Vereinen" "Merge" "Ausgerichtete Scans zusammenführen" "Merge aligned scans";
- Generate Mesh Operation Mesh "Vernetzen" "Build mesh" "Netz mit den aktuellen Zielwerten berechnen" "Reconstruct using the current mesh goals";
+ Generate Mesh Operation Mesh "Vernetzen" "Build mesh" "Kanten verrunden, Löcher schließen oder einen Volumenkörper erzeugen" "Round edges, close holes or build a solid";
  Precision Mesh Guided Focus "Präzision" "Precision" "Präzisionsrekonstruktion öffnen" "Open precision reconstruction";
  Reconstruct Mesh Operation LaserLines "Rekonstruktion" "Reconstruct" "Erweiterte Rekonstruktion einstellen" "Configure advanced reconstruction";
  Fill Mesh Operation Refresh "Löcher automatisch schließen" "Auto-fill holes" "Alle passenden Löcher mit den Reparaturwerten schließen" "Fill all matching holes using repair settings";
@@ -85,7 +87,7 @@ tools! {
  Matcap Shell Toggle Mesh "Matcap" "Matcap" "Oberflächendetails hervorheben" "Inspect surface detail";
  Solid Shell Toggle Grid "Einfarbig" "Solid" "Ohne Textur anzeigen" "Show without texture";
  Cylinder Metrology Guided Metrology "Zylinder" "Cylinder" "Zum Messen einen Wandpunkt anklicken" "Pick a wall point to measure a cylinder";
- Plane Metrology Operation Grid "Ebene" "Plane" "Ebene an das Objekt anpassen" "Fit a plane to the object";
+ Plane Metrology Guided Grid "Ebene" "Plane" "Bezugsebene aus einer oder mehreren Teilflächen messen" "Measure a datum plane from one or more patches";
  Sphere Metrology Operation Focus "Kugel" "Sphere" "Kugel an das Objekt anpassen" "Fit a sphere to the object";
  Cone Metrology Operation Align "Kegel" "Cone" "Kegel an das Objekt anpassen" "Fit a cone to the object";
  Section Metrology Operation LaserLines "Querschnitt" "Section" "Schnitt mit Achse und Versatz aus dem Inspektor erstellen" "Slice using inspector axis and offset";
@@ -149,6 +151,7 @@ impl Group {
 pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
     match stage {
         Edit => &[
+            Group(("Modell", "Model"), &[FusionCloud, CloneCloud], &[]),
             Group(
                 ("Auswahl", "Selection"),
                 &[BoxPick, Selection],
@@ -159,7 +162,6 @@ pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
                 &[Outliers, Balance, Floor],
                 &[Islands, Quality],
             ),
-            Group(("Oberfläche", "Surface"), &[Smooth], &[]),
         ],
         Align => &[
             Group(

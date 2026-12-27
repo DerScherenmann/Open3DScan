@@ -1,6 +1,7 @@
 //! Meshing & Surface Repair inspector — TSDF-first, goal-directed.
 //!
-//! Primary control is an interactive radar diagram over eight target axes
+//! Edge rounding, a perimeter cap and an opt-in solid audit are primary.
+//! Advanced keeps the legacy radar diagram over eight target axes
 //! (Kantenschärfe, Flächenglättung, Gratunterdrückung, Detailerhalt,
 //! Maß-/Formtreue, Rundungen, Konturschließung, Vereinfachung). The goals derive
 //! the concrete algorithm recipe (extraction method, quality-adaptive smoothing,
@@ -75,6 +76,7 @@ fn replay_label(method: ReplayMethod, de: bool) -> &'static str {
 pub struct MeshPanel {
     gap_mode: GapMode,
     gap_mm: f32,
+    main_only: bool,
     precision: precision::Editor,
     features: features::AutoEditor,
     #[cfg(feature = "experimental-t14")]
@@ -121,14 +123,15 @@ impl Default for MeshPanel {
             features: Default::default(),
             gap_mode: GapMode::Profile,
             gap_mm: 6.,
+            main_only: false,
             analysis_reference: None,
             reference_epoch: None,
-            goals: MeshGoals::default(),
+            goals: MeshGoals { edge_sharpness: 0.8, simplification: 0., ..MeshGoals::BALANCED },
             topology: MeshOutputTopology::Triangles,
             method: ReconstructionMethod::SurfaceNets,
             resolution_mode: ResolutionMode::Fixed { voxel_mm: 0.5 },
             last_seen_snap_resolution: None,
-            watertight: true,
+            watertight: false,
             poisson_depth: 9,
             max_hole_perimeter_mm: 40.0,
             curvature_continuous: true,
@@ -325,15 +328,15 @@ impl MeshPanel {
     }
 
     pub(crate) fn goal_mesh_command(&self, source: scan_api::SceneNodeId) -> UiCommand {
-        reconstruction(
-            MeshCmd::GoalMesh {
-                source,
-                goals: self.goals,
-                topology: Some(self.topology),
-                method: Some(self.method),
-            },
-            self.gap_limit(),
-        )
+        UiCommand::Mesh(MeshCmd::PartMesh {
+            source,
+            goals: self.goals,
+            topology: self.topology,
+            method: self.method,
+            max_perimeter_mm: self.gap_limit().unwrap_or(self.gap_mm),
+            solid: self.watertight,
+            main_only: self.main_only && !self.watertight,
+        })
     }
 
     pub(crate) fn fill_holes_command(&self, target: scan_api::SceneNodeId) -> UiCommand {
@@ -400,9 +403,36 @@ impl MeshPanel {
         }
         match tool {
             Tool::Generate => {
-                self.resolution_ui(ui, de);
-                self.gap_ui(ui, de);
-                self.goals_ui(ui, ctx, de);
+                let mut rounding = 1. - self.goals.edge_sharpness;
+                if labeled_slider(ui, tr(de, "Kantenverrundung", "Edge rounding"),
+                    &mut rounding, 0.0..=1.0, |v| format!("{:.0} %", v * 100.)) {
+                    self.goals.edge_sharpness = 1. - rounding;
+                }
+                if !self.watertight {
+                    ui.checkbox(&mut self.main_only, tr(de, "Nur Hauptfläche", "Main surface only"))
+                        .on_hover_text(tr(de, "Übernimmt nur den zusammenhängenden Teil mit mindestens 80 % der Netzflächen. Getrennte Teile bleiben in der Quelle.", "Keep only a connected part with at least 80% of mesh faces. Separate parts remain in the source."));
+                }
+                ui.separator();
+                let mut fill = self.gap_mode != GapMode::Off;
+                if ui.checkbox(&mut fill, tr(de, "Kleine Löcher schließen", "Close small holes")).changed() {
+                    self.gap_mode = if fill { GapMode::Small } else { GapMode::Off };
+                }
+                if fill {
+                    labeled_slider(ui, tr(de, "Max. Umfang", "Max. perimeter"),
+                        &mut self.gap_mm, 0.5..=50., |v| format!("{v:.1} mm"));
+                    ui.small(tr(de, "Lochumfang, nicht Punktabstand. Füllung geschätzt.", "Rim length, not point spacing. Fills are estimates."));
+                }
+                ui.separator();
+                self.solid_ui(ui, de);
+                if matches!(self.resolution_mode, ResolutionMode::Adaptive { .. }) {
+                    self.resolution_ui(ui, de);
+                }
+                ui.collapsing(tr(de, "Erweitert", "Advanced"), |ui| {
+                    if matches!(self.resolution_mode, ResolutionMode::Fixed { .. }) {
+                        self.resolution_ui(ui, de);
+                    }
+                    self.goals_ui(ui, ctx, de);
+                });
             }
             Tool::Reconstruct => {
                 self.resolution_ui(ui, de);
@@ -411,17 +441,10 @@ impl MeshPanel {
                     "Neue Fusion mit fester Voxelgröße. Das Scanraster bleibt erhalten.",
                     "Fuse again at a fixed voxel size. The original scan grid is preserved.",
                 ));
-                labeled_slider(
-                    ui,
-                    tr(de, "Oktree-Tiefe", "Octree depth"),
-                    &mut self.poisson_depth,
-                    6..=11,
-                    |v| v.to_string(),
-                );
-                ui.checkbox(
-                    &mut self.watertight,
-                    tr(de, "Wasserdichte Oberfläche", "Watertight surface"),
-                );
+                self.solid_ui(ui, de);
+                if self.watertight {
+                    ui.small(tr(de, "Max. Lochumfang: 6 mm", "Max. hole perimeter: 6 mm"));
+                }
                 #[cfg(feature = "experimental-t14")]
                 self.measured_ui(ui, ctx, de);
             }
@@ -977,8 +1000,16 @@ impl MeshPanel {
             }
         });
     }
+    fn solid_ui(&mut self, ui: &mut egui::Ui, de: bool) {
+        ui.checkbox(&mut self.watertight, tr(de, "Wasserdichten Körper erzeugen", "Create watertight solid"));
+        if self.watertight {
+            ui.small(tr(de, "Nur ein geprüftes Volumen. Offene Ränder führen zum Abbruch. STEP-Export mit ebenen Dreiecksflächen.",
+                "One verified volume only. Open edges stop the operation. STEP export uses planar triangle faces."));
+        }
+    }
+
     fn goals_ui(&mut self, ui: &mut egui::Ui, ctx: &PanelCtx<'_>, de: bool) {
-        let limit = self.gap_limit();
+        let limit = self.gap_limit().unwrap_or(self.gap_mm);
         let retained_pitch = source_cloud(ctx.snap).and_then(|c| {
             ctx.snap
                 .timelines
@@ -1031,7 +1062,9 @@ impl MeshPanel {
                     ),
                     (MeshOutputTopology::Quads, tr(de, "Vierecke", "Quads")),
                 ];
-                if let Some(t) = segmented_pills(ui, self.topology, &topos) {
+                if self.watertight {
+                    ui.label(tr(de, "Dreiecke · ohne Reduktion", "Triangles · no reduction"));
+                } else if let Some(t) = segmented_pills(ui, self.topology, &topos) {
                     self.topology = t;
                 }
             });
@@ -1049,7 +1082,8 @@ impl MeshPanel {
                 ResolutionMode::Fixed { voxel_mm } => voxel_mm,
                 ResolutionMode::Adaptive { min_mm, .. } => min_mm,
             });
-            let recipe = scan_api::derive_mesh_recipe(&self.goals, voxel_hint);
+            let mut recipe = scan_api::derive_part_recipe(&self.goals, voxel_hint);
+            if self.watertight { recipe.decimate_keep_ratio = 1.; }
             let mono = |s: String| RichText::new(s).monospace().size(10.2).color(TEXT_MUTED);
             ui.label(mono(if de {
                 format!(
@@ -1090,7 +1124,7 @@ impl MeshPanel {
                     "Grat σ {:.1} · Pull ≤ {:.2} mm · Loch ≤ {:.0} mm · Vereinf. {:.0}%",
                     recipe.spike_sigma,
                     recipe.spike_max_pull_mm,
-                    limit.unwrap_or(recipe.hole_fill_max_perimeter_mm),
+                    limit,
                     (1.0 - recipe.decimate_keep_ratio) * 100.0
                 )
             } else {
@@ -1098,7 +1132,7 @@ impl MeshPanel {
                     "Burr σ {:.1} · pull ≤ {:.2} mm · hole ≤ {:.0} mm · reduction {:.0}%",
                     recipe.spike_sigma,
                     recipe.spike_max_pull_mm,
-                    limit.unwrap_or(recipe.hole_fill_max_perimeter_mm),
+                    limit,
                     (1.0 - recipe.decimate_keep_ratio) * 100.0
                 )
             }));
@@ -1419,6 +1453,19 @@ mod target_tests {
         assert!(panel.restore(Generate, &initial));
         assert_eq!(panel.gap_mm, 6.);
         assert_eq!(panel.parameters(Generate), initial);
+        let mut legacy = initial.clone();
+        legacy.as_object_mut().unwrap().remove("solid");
+        legacy.as_object_mut().unwrap().remove("main_only");
+        panel.main_only = true;
+        assert!(matches!(panel.goal_mesh_command(scan_api::SceneNodeId(1)), UiCommand::Mesh(MeshCmd::PartMesh{main_only:true,..})));
+        panel.watertight = true;
+        assert!(panel.restore(Generate, &legacy));
+        assert!(!panel.main_only);
+        assert!(!panel.watertight);
+        let mut current = initial.clone();
+        current["solid"] = serde_json::json!(true);
+        assert!(panel.restore(Generate, &current));
+        assert_eq!(panel.parameters(Generate), current);
     }
 
     #[test]

@@ -166,6 +166,8 @@ pub fn decode_active_calibration(payload: &[u8]) -> Result<ScannerCalibration, S
             accel_bias,
             gyro_bias,
             imu_to_ir1,
+            // ACTCAL01 predates the time shift. The factory blob (4036) is separate.
+            timeshift_cam_to_imu: 0.0,
         },
         frame_mapping: StereoFrameMapping {
             swap_cameras: flags[0] != 0,

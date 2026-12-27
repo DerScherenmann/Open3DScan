@@ -1,12 +1,13 @@
 use egui::{CollapsingHeader, Ui};
+use crate::viewport::measurements::{Element,legend};
 use scan_api::{AppStateSnapshot, ArchivedVariantSelection, SceneCmd, SceneNode, SceneNodeId, SceneNodeKind, UiCommand};
 
-fn source_button(ui: &mut Ui, snap: &AppStateSnapshot, id: SceneNodeId, commands: &mut Vec<UiCommand>) {
+fn source_button(ui: &mut Ui, snap: &AppStateSnapshot, id: SceneNodeId, commands: &mut Vec<UiCommand>, de: bool) {
     let Some(node) = snap.scene.iter().find(|n| n.id == id) else {
-        ui.small("Quelle nicht verfügbar");
+        ui.small(if de {"Quelle nicht verfügbar"} else {"Source unavailable"});
         return;
     };
-    if ui.small_button("Quelle anzeigen").clicked() {
+    if ui.small_button(if de {"Quelle anzeigen"} else {"Show source"}).clicked() {
         if !node.visible {
             commands.push(UiCommand::Scene(SceneCmd::SetNodeVisible(id, true)));
         }
@@ -15,50 +16,68 @@ fn source_button(ui: &mut Ui, snap: &AppStateSnapshot, id: SceneNodeId, commands
 }
 
 /// The right tree contains geometry features only, never scene or processing history.
-pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>) {
+pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>, de: bool) {
+    let tr = |a,b| if de {a} else {b};
+    let stale = tr("neu messen", "refit required");
+    let cylinder = tr("Zylinder", "Cylinder");
+    let points = tr("Messpunkte", "points");
     ui.push_id(("features", snap.project_epoch), |ui| {
-        CollapsingHeader::new("Projektbaum · Features").default_open(true).show(ui, |ui| {
+        CollapsingHeader::new(tr("Projektbaum · Features", "Project tree · Features")).default_open(true).show(ui, |ui| {
             let count = |plane| snap.feature_maps.iter().flat_map(|m| &m.regions)
                 .filter(|r| matches!(r.shape,scan_api::FeatureShape::Plane {..}) == plane).count();
             let planes = snap.datums.len()+count(true);
             let cylinders = snap.cylinder_measurements.len()+count(false);
-            CollapsingHeader::new(format!("Ebenen ({planes})"))
+            if planes+cylinders>0 {legend(ui,snap.project_epoch,de);}
+            CollapsingHeader::new(format!("{} ({planes})",tr("Ebenen","Planes")))
                 .id_salt("planes").default_open(true).show(ui, |ui| {
-                if planes == 0 { ui.small("Keine Bezugsebenen"); }
-                detected(ui,snap,commands,true);
+                if planes == 0 { ui.small(tr("Keine Bezugsebenen","No datum planes")); }
+                detected(ui,snap,commands,true,de);
                 for d in &snap.datums {
-                    CollapsingHeader::new(&d.name).id_salt(d.id.0).show(ui, |ui| {
+                    let label=if d.needs_recompute {format!("{} · {stale}",d.name)} else {d.name.clone()};
+                    Element::Plane(d.id.0).row(ui,snap.project_epoch,d.needs_recompute,de,label,|ui| {
+                        if !d.used.is_empty(){ui.label(format!("{} {points} · RMS {:.4} mm",d.used.len(),d.rms_mm));}
                         let [x,y,z] = d.point;
-                        ui.label(format!("Punkt · {x:.3} / {y:.3} / {z:.3} mm"));
+                        ui.label(format!("{} · {x:.3} / {y:.3} / {z:.3} mm",tr("Punkt","Point")));
                         let [x,y,z] = d.normal;
-                        ui.label(format!("Normale · {x:.3} / {y:.3} / {z:.3}"));
-                        source_button(ui, snap, d.node, commands);
+                        ui.label(format!("{} · {x:.3} / {y:.3} / {z:.3}",tr("Normale","Normal")));
+                        source_button(ui, snap, d.node, commands,de);
                     });
                 }
             });
-            CollapsingHeader::new(format!("Bohrungen / Zylinder ({cylinders})"))
+            CollapsingHeader::new(format!("{} ({cylinders})",tr("Bohrungen / Zylinder","Bores / cylinders")))
                 .id_salt("walls").default_open(true).show(ui, |ui| {
-                if cylinders == 0 { ui.small("Keine Zylindermessungen"); }
-                detected(ui,snap,commands,false);
+                if cylinders == 0 { ui.small(tr("Keine Zylindermessungen","No cylinder measurements")); }
+                detected(ui,snap,commands,false,de);
                 for (i,m) in snap.cylinder_measurements.iter().enumerate() {
-                    let diameter = 2. * m.free_radius_mm.unwrap_or(m.radius_mm);
-                    let label = if m.needs_recompute { format!("Zylinder {} · neu messen", i+1) }
-                        else { format!("Zylinder {} · Ø {diameter:.4} mm", i+1) };
-                    CollapsingHeader::new(label).id_salt(i).show(ui, |ui| {
-                        if m.poorly_determined || !m.refine_converged { ui.label("Unsicherer Fit"); }
-                        if let Some(radius) = m.held_radius_mm { ui.label(format!("Vorgabe Ø {:.4} mm", 2.*radius)); }
-                        ui.label(format!("Messbereich {:.3} mm · {:.1}°", m.support_mm, m.coverage_deg));
-                        ui.label(format!("{} Messpunkte · σ {:.4} mm", m.used_points, m.sigma_mm));
+                    let diameter = 2. * m.radius_mm;
+                    let label = if m.needs_recompute { format!("{cylinder} {} · {stale}", i+1) }
+                        else { format!("{cylinder} {} · Ø {diameter:.4} mm", i+1) };
+                    Element::Wall(i).row(ui,snap.project_epoch,m.needs_recompute,de,label,|ui| {
+                        ui.label(crate::interaction::axis_name(snap,m.axis_constraint,de));
+                        if let Some(f)=m.free_fit {
+                            ui.label(format!("{} Ø {:.4} mm",tr("Frei","Free"),2.*f.radius_mm));
+                            ui.label(format!("RMS {:.4} → {:.4} mm",f.rms_mm,m.sigma_mm));
+                        }
+                        if m.poorly_determined || !m.refine_converged { ui.label(tr("Unsicherer Fit","Uncertain fit")); }
+                        if let Some(radius) = m.held_radius_mm { ui.label(format!("{} Ø {:.4} mm",tr("Vorgabe","Fixed"), 2.*radius)); }
+                        ui.label(format!("{} {:.3} mm · {:.1}°",tr("Messbereich","Support"), m.support_mm, m.coverage_deg));
+                        ui.label(format!("{} {points} · RMS {:.4} mm", m.used_points, m.sigma_mm));
                         let [x,y,z] = m.axis;
-                        ui.label(format!("Achse · {x:.3} / {y:.3} / {z:.3}"));
-                        source_button(ui, snap, m.node, commands);
+                        ui.label(format!("{} · {x:.3} / {y:.3} / {z:.3}",tr("Achse","Axis")));
+                        source_button(ui, snap, m.node, commands,de);
                     });
                 }
             });
             if snap.scene.iter().any(|n| n.kind == SceneNodeKind::FittedPrimitive) {
-                CollapsingHeader::new("Weitere Formelemente").default_open(true).show(ui, |ui| {
+                CollapsingHeader::new(tr("Weitere Formelemente","Other features")).default_open(true).show(ui, |ui| {
                     for n in snap.scene.iter().filter(|n| n.kind == SceneNodeKind::FittedPrimitive) {
-                        CollapsingHeader::new(&n.name).id_salt(n.id.0).show(ui, |ui| source_button(ui, snap, n.id, commands));
+                        ui.horizontal_top(|ui| {
+                            let icon = if n.visible {crate::icons::Icon::Eye} else {crate::icons::Icon::EyeOff};
+                            if super::icon_button(ui,icon,if n.visible {super::ACCENT_CYAN} else {super::TEXT_MUTED},tr("Sichtbarkeit umschalten","Toggle visibility")).clicked() {
+                                commands.push(UiCommand::Scene(SceneCmd::SetNodeVisible(n.id, !n.visible)));
+                            }
+                            CollapsingHeader::new(&n.name).id_salt(n.id.0).show(ui, |ui| source_button(ui, snap, n.id, commands,de));
+                        });
                     }
                 });
             }
@@ -66,20 +85,20 @@ pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut 
     });
 }
 
-fn detected(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>, planes: bool) {
+fn detected(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>, planes: bool, de: bool) {
     use scan_api::FeatureShape;
+    let tr = |a,b| if de {a} else {b};
     for map in &snap.feature_maps {
         for (i,f) in map.regions.iter().enumerate() {
             let (name,axis) = match f.shape {
-                FeatureShape::Plane {normal,..} if planes => ("Ebene".to_string(),normal),
-                FeatureShape::Cylinder {axis,radius,..} if !planes => (format!("Zylinder Ø {:.3} mm",2.*radius),axis),
+                FeatureShape::Plane {normal,..} if planes => (tr("Ebene","Plane").to_string(),normal),
+                FeatureShape::Cylinder {axis,radius,..} if !planes => (format!("{} Ø {:.3} mm",tr("Zylinder","Cylinder"),2.*radius),axis),
                 _ => continue,
             };
-            CollapsingHeader::new(format!("Auto {}:{} · {name}",map.source.0,i+1))
-                .id_salt(("auto",map.source.0,i)).show(ui,|ui| {
-                    ui.label(format!("{} Punkte · RMS {:.4} mm",f.count,f.rms_mm));
-                    ui.label(format!("Richtung {:.3} / {:.3} / {:.3}",axis[0],axis[1],axis[2]));
-                    source_button(ui,snap,map.source,commands);
+            Element::Auto(map.source.0,map.hash,i).row(ui,snap.project_epoch,false,de,format!("Auto {}:{} · {name}",map.source.0,i+1),|ui| {
+                    ui.label(format!("{} {} · RMS {:.4} mm",f.count,tr("Punkte","points"),f.rms_mm));
+                    ui.label(format!("{} {:.3} / {:.3} / {:.3}",tr("Richtung","Direction"),axis[0],axis[1],axis[2]));
+                    source_button(ui,snap,map.source,commands,de);
                 });
         }
     }

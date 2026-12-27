@@ -39,8 +39,9 @@ impl<'a> ShadingControls<'a> {
                 };
                 shown
                     && node.kind == SceneNodeKind::PointCloud
-                    && backend
-                        .point_cloud_buffer(node.id)
+                    && snap.fusion_preview.as_ref().filter(|p| p.request.source == node.id)
+                        .map(|p| p.cloud.as_ref())
+                        .or_else(|| backend.point_cloud_buffer(node.id))
                         .and_then(|cloud| cloud.aligned_quality())
                         .is_some_and(|q| q.iter().any(|v| (0.0..=1.0).contains(v)))
             });
@@ -126,6 +127,10 @@ impl ViewportWidget {
         selected_count: usize,
         shading: ShadingControls<'_>,
     ) {
+        // Keep whole-cloud controls and their confirmation buttons reachable.
+        if self.whole_cloud_tool && rect.width() < 550. {
+            return;
+        }
         let toolbar_anchor = Pos2::new(rect.center().x, rect.bottom() - 14.0);
         egui::Area::new(egui::Id::unique("floating_viewport_controls").with((snap.project_epoch, active_cloud_id)))
             .order(egui::Order::Middle)
@@ -136,7 +141,7 @@ impl ViewportWidget {
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         // Row 1 (non-Scan views only): Selection Tools
-                        if show_selection_tools {
+                        if show_selection_tools && !self.whole_cloud_tool {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let cur = snap.selection_tool;

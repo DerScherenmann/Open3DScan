@@ -59,11 +59,11 @@ All vendor commands use `UVCIOC_CTRL_QUERY` (`SET_CUR` = `0x01`, `GET_CUR` = `0x
 - `4037` (`0x0fc5`, `0x001b`/`0x001a`): Supported work mode list.
 
 ### Calibration Raw Data Properties (`0x001d` / `0x001e` / `0x001f`)
-- `4027` (`0x0fbb`, 760 bytes): Camera intrinsics & extrinsics float table (`fx, fy, cx, cy, width, height, ...`).
-- `4026` (`0x0fba`, 28 bytes): Depth scale / baseline / zero-plane parameters.
+- `4027` (`0x0fbb`, 760 bytes): Camera intrinsics & extrinsics float table (`fx, fy, cx, cy, width, height, ...`). NOTE: the depth-profile `cx` is a raw/rectification-space parameter, NOT the back-projection principal point of the delivered (rectified) NIR frames — e.g. the 1280×800 profile stores cx=963.047, and cx+dispOffset would land outside the image (1621 > 1280). Back-project with the rectified frame centre W/2 instead (see `docs/hardware/nir-x-backprojection-fix-20261208.md`). The RGB profiles in the same table are centred (cx≈W/2).
+- `4026` (`0x0fba`, 28 bytes): Depth scale / baseline / zero-plane parameters (`mode, baseline, z0, focalPix, unit, dispOffset, invalidDisp`). `dispOffset` is a disparity bias added to the observed disparity (Z = focal·baseline/(d_raw + dispOffset)), not a principal-point separation.
 - `4024` (`0x0fb8`, 110 bytes): Device / IMU configuration block.
 - `4034` (`0x0fc2`, 364 bytes) & `4035` (`0x0fc3`, 60–200 bytes): Mode-specific sensor parameters.
-- `4036` (`0x0fc4`, via `0x0011`/`0x0012`/`0x0013`): Extended calibration / stream config.
+- `4036` (`0x0fc4`): Factory IMU calibration (`OBIMUCalibrateParams`): `OBSingleIMUParams` records of 976 bytes each (little-endian, 8-byte-aligned doubles): `name[12] @0`, `version:u16 @12`, `imuModel:u16 @14`, `body_to_gyroscope[9] @16`, `acc_to_gyro_factor[9] @88`, accel intrinsics @160 (noiseDensity, randomWalk, referenceTemp, bias[3] g, gravity[3] g, scaleMisalignment[9], tempSlope[9]), gyro intrinsics @376 (noiseDensity, randomWalk, referenceTemp, bias[3] deg/s, scaleMisalignment[9], tempSlope[9]), magnetometer intrinsics @568 (referenceTemp, tempSlope[9], misalignment[9], softIron[9], scale[3], hardIron[3]), `timeshift_cam_to_imu @840`, `imu_to_cam_extrinsics[16] @848` (row-major 4x4, IMU -> depth camera). Parsed by `scan_cal::orbbec_flash::parse_imu_calib_blob`; the official app does NOT read this property during init (verified in `captures/raptor_init.pcapng`) — our driver reads it non-fatally for factory IMU bias. An early probe noted a 980-byte payload; the parser strictly accepts multiples of 976, and the raw blob is retained in calibration records/recordings for offline layout reconciliation.
 
 ### SPI Flash Calibration Regions (`0x0019`, read-only)
 Read in 768-byte (`0x0180` words) chunks:
@@ -73,12 +73,18 @@ Read in 768-byte (`0x0180` words) chunks:
 - `0x20a000..0x20c000` (8 KB)
 
 ### Observed Control Integer Properties (`0x0001` / `0x0002`)
-- `3` (`0x0003`): `1` -> `0` (NIR structured-light / LDP emitter enable)
-- `151` (`0x0097`): `0..1` (Hardware frame sync / strobe enable)
-- `157` (`0x009d`): `0..1` (IR flood LED enable)
-- `158` (`0x009e`): `0..1` (**7-line blue laser enable**)
+- `3` (`0x0003`): `1` -> `0` (NIR structured-light / LDP emitter enable). Official app: `1` while an NIR scan is active, `0` in blue-laser mode and at stop.
+- `151` (`0x0097`): `0..1` (Hardware frame sync / strobe enable). Official app: `1` in blue-laser mode.
+- `157` (`0x009d`): `0..1` (**Flood LED enable**). Live emitter probe (2026-12-08): the only app-controllable emitter that reaches the RGB camera (+4.9 mean over ambient, all work modes). Official app never sets it `1` (26 writes, all `0`) — it captures RGB under ambient light. We pulse it only for dark-room RGB keyframes.
+- `158` (`0x009e`): `0..1` (**7-line blue laser enable**). Official app: `1` in Laser Lines work mode, `0` in NIR modes — work-mode driven, not tracking-mode driven.
 - `164` (`0x00a4`): Status ring LED (`0` = pulsating green, `1` = static blue, `2` = static light blue, `3` = static green, `4` = static yellow, `5` = static orange, `6` = flashing red)
-- `183` (`0x00b7`): Start button ring LED enable (`0`/`1`)
-- `192` (`0x00c0`): `0..4` (**12 white texture LEDs brightness** — kept `0` in pure blue-laser mode)
-- `239` (`0x00ef`): `0..1` (Secondary white/color illumination enable)
-- `2019`, `2020`, `2022`, `2024`, `2026`: Exposure / gain / stream sync controls (`2020 = 1` active stream sync, `2026 = 2403` laser exposure)
+- `183` (`0x00b7`): Start button ring LED enable (`0`/`1`). Official app flashes it ~2 Hz during scans.
+- `192` (`0x00c0`): `0..4` (Aux level). Official app writes `4` with prop `239` during ~430 ms capture events, but a live emitter probe (2026-12-08, FW 1.5.7) shows the pair produces **no visible emission** on either camera — semantics unresolved (likely laser/projector current). Kept `0`; not used for illumination. (Older notes calling these "12 white texture LEDs" were wrong.)
+- `239` (`0x00ef`): `0..1` (Aux enable, pairs with `192`). Inert for illumination on FW 1.5.7. **Not** a laser enable — the blue laser is prop `158`. (Older notes calling this "secondary white/color illumination" were wrong.)
+- `2019` (`0x07e7`): **Gyroscope enable** (`0`/`1`). Official app keeps it `0` (accel-only tracking).
+- `2020` (`0x07e8`): **Accelerometer enable** (`0`/`1`). Configured ODR/full-scale while `0`, then set `1`.
+- `2022` (`0x07ea`): **Accelerometer ODR**. Official app: `8`.
+- `2024` (`0x07ec`): **Accelerometer full-scale range**. Official app: `2` (±2 g).
+- `2026` (`0x07ea+2`): **Combined emitter drive** (laser current + NIR intensity). Official app default `2403`; sub-1600 kills projection.
+
+  **IMU wire sequence** (verified `raptor_init.pcapng`, repeats every session): `2020=0 → 2019=0 → [2026=2403] → 2022=8 → 2024=2 → 2020=1`. Configure the sensor while OFF, then enable. (Earlier notes labelling `2020` "stream sync" were wrong — it is the accel switch.)

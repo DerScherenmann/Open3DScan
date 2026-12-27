@@ -52,12 +52,12 @@ impl LaserDetail {
 pub(crate) struct Frame {
     pub parent: usize,
     pub timestamp: i64,
-    prune: bool,
-    points: Vec<[f64; 3]>,
-    rays: Vec<[f64; 3]>,
-    colors: Option<Vec<[u8; 3]>>,
+    pub(crate) prune: bool,
+    pub(crate) points: Vec<[f64; 3]>,
+    pub(crate) rays: Vec<[f64; 3]>,
+    pub(crate) colors: Option<Vec<[u8; 3]>>,
     pub markers: Vec<MarkerHole>,
-    laser: Option<Box<LaserDetail>>,
+    pub(crate) laser: Option<Box<LaserDetail>>,
 }
 
 #[derive(Clone)]
@@ -140,7 +140,7 @@ impl Timeline {
             self.noise.thresholds()
         }
     }
-    fn path(&self, mut cursor: usize) -> Result<Vec<(usize, &Frame)>, String> {
+    pub(crate) fn path(&self, mut cursor: usize) -> Result<Vec<(usize, &Frame)>, String> {
         if cursor == 0 || cursor > self.frames.len() {
             return Err("Unbekannter Messstand".into());
         }

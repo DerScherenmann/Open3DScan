@@ -326,29 +326,15 @@ impl RaptorStudioApp {
             let (tiles, items) = group.contents(&pins);
             self.group(ui, s, self.text(group.0), &tiles, &items, action);
         }
-        if self.stage == WorkflowStage::Edit {
+        let reason = match self.stage {
+            WorkflowStage::Edit => self.missing(Tool::FusionCloud, s),
+            WorkflowStage::Mesh => self.mesh_panel.smooth_target(s).err()
+                .map(|why| format!("{} · {why}", self.text(Tool::Smooth.item().label))),
+            _ => None,
+        };
+        if let Some(reason) = reason {
             ui.add_space(12.);
-            ui.vertical(|ui| {
-                ui.add_space(10.);
-                let mut previous = None;
-                for t in [Tool::Outliers, Tool::Smooth] {
-                    let why = if t == Tool::Smooth {
-                        self.mesh_panel.smooth_target(s).err()
-                    } else {
-                        self.missing(t, s)
-                    };
-                    if let Some(reason) = why
-                        && previous.as_ref() != Some(&reason)
-                    {
-                        ui.label(
-                            RichText::new(format!("{} · {}", self.text(t.item().label), reason))
-                                .small()
-                                .color(TEXT_MUTED),
-                        );
-                        previous = Some(reason);
-                    }
-                }
-            });
+            ui.label(RichText::new(reason).small().color(TEXT_MUTED));
         }
     }
 
@@ -393,9 +379,6 @@ impl RaptorStudioApp {
                 || match t {
                     Tool::Grid => self.viewport.show_grid,
                     Tool::Manual => self.interaction.hole_tool.active,
-                    Tool::Cylinder => {
-                        self.interaction.single_pick_mode == SinglePickMode::MetrologyCyl
-                    }
                     Tool::Base => {
                         self.interaction.single_pick_mode == SinglePickMode::CoordThreePoint
                     }

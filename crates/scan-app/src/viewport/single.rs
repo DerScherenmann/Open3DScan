@@ -193,6 +193,10 @@ impl ViewportWidget {
         );
 
         let painter = ui.painter_at(rect);
+        if show_selection_tools && !hole_mode && !is_live_scan && snap.fusion_preview.is_none()
+            && interaction.feature_overlay.is_none() && interaction.precision_overlay.is_none() {
+            super::measurements::draw(&painter,rect,&self.main_pane.camera,backend,snap,interaction,&nodes_to_render);
+        }
         if !hole_mode && !is_live_scan
             && let Some((recipe,original,focus)) = interaction.feature_overlay
             && snap.active_node == Some(recipe.source)
@@ -309,6 +313,7 @@ impl ViewportWidget {
                 rect,
                 snap.device.session_state,
                 snap.device.tracking_health,
+                snap.device.tracking_issue,
                 snap.device.tracking_mode,
                 !show_selection_tools,
                 !snap.scene.is_empty(),
@@ -519,8 +524,7 @@ impl ViewportWidget {
                         }
                     }
                     SinglePickMode::MetrologyCyl => {
-                        // Seed a Gauß cylinder measurement from the clicked
-                        // wall point (node-local coordinates). One-shot.
+                        if !node.visible || snap.active_job.is_some() { return; }
                         if let Some(pt) = pick_point_or_marker(
                             &self.main_pane.camera,
                             rect,
@@ -532,20 +536,15 @@ impl ViewportWidget {
                             click_pos,
                             false,
                         ) {
-                            commands.push(UiCommand::Metrology(
-                                scan_api::MetrologyCmd::FitCylinderFromPoint {
-                                    target: target_id,
-                                    seed_mm: pt.pos_mm,
-                                    sigma_factor: interaction.metrology_pick_params.sigma_factor,
-                                    held_radius_mm: interaction
-                                        .metrology_pick_params
-                                        .held_radius_mm,
-                                    window_inset_mm: interaction
-                                        .metrology_pick_params
-                                        .window_inset_mm,
-                                },
-                            ));
-                            interaction.single_pick_mode = SinglePickMode::None;
+                            let Some(rev)=backend.point_cloud_buffer(target_id).map(|c|c.revision)
+                                .or_else(||backend.mesh_buffer(target_id).map(|m|m.revision)) else {return};
+                            let pick=&mut interaction.surface;
+                            pick.add(snap.project_epoch,target_id,rev,pt.pos_mm);
+                            if !pick.multi && let Some(cmd)=pick.command(snap,interaction.metrology_pick_params){
+                                commands.push(UiCommand::Metrology(cmd));
+                                pick.seeds.clear();
+                                interaction.single_pick_mode = SinglePickMode::None;
+                            }
                         }
                     }
                     SinglePickMode::None => {}
@@ -578,7 +577,10 @@ impl ViewportWidget {
                 interaction.coord_pick_points.len()
             ),
             SinglePickMode::MetrologyCyl => {
-                "CYLINDER MEASURE PICK — click a bore wall point (Esc to cancel)".to_string()
+                match (self.german,interaction.surface.plane) {
+                    (true,true)=>"Ebene · Fläche anklicken", (true,false)=>"Zylinder · Wand anklicken",
+                    (false,true)=>"Plane · click a surface", (false,false)=>"Cylinder · click a wall",
+                }.to_string()
             }
             SinglePickMode::None => String::new(),
         };

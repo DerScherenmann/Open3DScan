@@ -1701,6 +1701,36 @@ impl Default for MeasureOptions {
     }
 }
 
+/// Lock only direction after the free window and clipping. Do not select again.
+pub fn lock_measurement_axis(points: &[[f64; 3]], m: &mut CylinderMeasurement,
+    axis: [f64; 3], held: Option<f64>) -> Result<(), FitError> {
+    if m.used.iter().chain(&m.region).any(|&i| i as usize >= points.len())
+        || held.is_some_and(|r| !r.is_finite() || r <= 0.)
+        || !length(axis).is_finite() || length(axis) < 1e-12 {
+        return Err(FitError::Degenerate("Ungültiger Achsbezug"));
+    }
+    let (c, info) = refine_cylinder_axis_locked(points, &m.used, axis, m.cylinder, 64, held)?;
+    if !info.converged { return Err(FitError::NotConverged { iterations: info.iterations }); }
+    let residuals: Vec<_> = m.used.iter().map(|&i| cylinder_residual(points[i as usize], &c)).collect();
+    let stats = stats_of_residuals(&residuals);
+    if !stats.rms_mm.is_finite() || !c.radius_mm.is_finite() || c.radius_mm <= 0. {
+        return Err(FitError::Degenerate("Ungültiger Achsfit"));
+    }
+    let [lo, hi] = axial_extents(points, &m.region, &c);
+    let [a, b] = axial_extents(points, &m.used, &c);
+    m.center_mm = std::array::from_fn(|i| c.point[i] + 0.5 * (lo + hi) * c.axis[i]);
+    m.length_mm = hi - lo;
+    m.support_mm = b - a;
+    m.coverage_deg = angular_coverage_deg(points, &m.used, &c);
+    m.free_radius_mm = held.map(|_| m.cylinder.radius_mm);
+    m.held_radius_mm = held;
+    m.cylinder = c;
+    m.sigma_mm = stats.rms_mm;
+    m.stats = stats;
+    m.refine_converged = info.converged;
+    Ok(())
+}
+
 /// A finished cylinder measurement: the free/held Gauß element, its support
 /// and its residual figures. The span is NOT a minimum-zone check; RMS is
 /// NOT a diameter uncertainty; a Gauß diameter is not a guaranteed fit

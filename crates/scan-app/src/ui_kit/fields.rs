@@ -4,6 +4,15 @@
 use egui::{Ui, emath::Numeric};
 use std::ops::RangeInclusive;
 
+/// Same visual hierarchy in docked and floating inspectors.
+pub fn step(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    super::card(ui, |ui| {
+        super::section_title(ui, title);
+        ui.add_space(2.);
+        body(ui);
+    });
+}
+
 /// Bounded drag input. The suffix is display-only, including any leading space.
 pub fn number<T: Numeric>(
     ui: &mut Ui,

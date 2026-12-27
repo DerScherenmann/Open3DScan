@@ -153,6 +153,7 @@ impl SceneStore {
         if self.next_id >= u64::MAX - 1 {
             return Err("No remaining node ID capacity".into());
         }
+        let fusion = super::fusion::branch(self, state.scene[index].id)?;
         let before = self.capture_snapshot(state, label);
         let new_id = self.alloc_id();
         let mut node = state.scene[index].clone();
@@ -185,6 +186,9 @@ impl SceneStore {
             self.merged_sources.insert(new_id, source.sources.clone());
         }
         self.originals.insert(new_id, source);
+        if let Some(record) = fusion {
+            self.branch_recipes.push(record);
+        }
         self.refresh_originals(state);
         self.push_undo(before, state);
         events.push(BackendEvent::NodeUpdated(id));

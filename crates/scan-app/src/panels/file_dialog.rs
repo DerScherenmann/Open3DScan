@@ -125,6 +125,7 @@ pub fn format_meta(format: ExportFormat) -> (&'static str, &'static str) {
     match format {
         ExportFormat::Ply => ("ply", "PLY Point Cloud / Mesh"),
         ExportFormat::Stl => ("stl", "STL Mesh"),
+        ExportFormat::StepSolid => ("step", "STEP Solid (planar B-rep)"),
         ExportFormat::Obj => ("obj", "Wavefront OBJ Mesh"),
         ExportFormat::ThreeMf => ("3mf", "3MF Mesh"),
         ExportFormat::Glb => ("glb", "glTF Binary Mesh"),

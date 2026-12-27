@@ -35,6 +35,8 @@ pub struct LiveRegistration {
     /// when returning to a different side of the object after losing tracking.
     keyframes: Vec<Pose3>,
     accepted_frames: usize,
+    /// Reason the most recent register call failed; cleared on every call and on success.
+    last_failure: Option<RegistrationFailure>,
 }
 
 pub struct RegisteredFrame {
@@ -42,12 +44,33 @@ pub struct RegisteredFrame {
     pub normals: Vec<[f64; 3]>,
     pub rms_mm: f64,
 }
+
+/// Why the last [`LiveRegistration::register_with_prior_and_normals`] call failed.
+/// Mirrors the reference SDK's per-frame tracking-failure taxonomy
+/// (`OBScanTrackingStatus`); the backend maps these to user-facing reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationFailure {
+    /// Too few points, or too few verified correspondences, to register.
+    InsufficientPoints,
+    /// Marker tracking is required but no marker pose is available.
+    Markerless,
+    /// The visible surface does not constrain all 6 DoF (planar or sliding).
+    AmbiguousPlane,
+    /// A statistically good fit exists but exceeds the per-frame step budget:
+    /// the scanner moved faster than tracking allows.
+    MovingTooFast,
+}
+
 impl LiveRegistration {
     pub fn pose(&self) -> Option<Pose3> {
         self.pose
     }
     pub fn last_pose(&self) -> Option<Pose3> {
         self.pose.or(self.last_pose)
+    }
+    /// Why the most recent register call failed, if it did.
+    pub fn last_failure(&self) -> Option<RegistrationFailure> {
+        self.last_failure
     }
     pub fn clear_pose(&mut self) {
         self.pose = None;
@@ -112,10 +135,35 @@ impl LiveRegistration {
         require_markers: bool,
         compute_normals: bool,
     ) -> Option<RegisteredFrame> {
-        if points.len() < 12 || points.iter().flatten().any(|v| !v.is_finite()) {
+        self.last_failure = None;
+        if points.iter().flatten().any(|v| !v.is_finite()) {
+            self.last_failure = Some(RegistrationFailure::InsufficientPoints);
             return None;
         }
         if require_markers && marker_pose.is_none() {
+            self.last_failure = Some(RegistrationFailure::Markerless);
+            return None;
+        }
+        // A marker-locked pose does not need depth points to be valid: dark or
+        // low-texture scenes can collapse the NIR cloud to zero while markers still
+        // track. Passing the pose through keeps tracking health alive (failing here
+        // would drive it Lost despite a valid pose); there is simply nothing to fuse.
+        if points.is_empty() {
+            if let Some(pose) = marker_pose {
+                self.pose = Some(pose);
+                self.last_pose = Some(pose);
+                self.accepted_frames += 1;
+                return Some(RegisteredFrame {
+                    pose,
+                    normals: Vec::new(),
+                    rms_mm: 0.0,
+                });
+            }
+            self.last_failure = Some(RegistrationFailure::InsufficientPoints);
+            return None;
+        }
+        if points.len() < 12 {
+            self.last_failure = Some(RegistrationFailure::InsufficientPoints);
             return None;
         }
         if let Some(pose) = marker_pose
@@ -161,7 +209,12 @@ impl LiveRegistration {
             // Build a dense local reference subset around the predicted view centroid so
             // tracking density never degrades as the global voxel model grows.
             let (ref_pts, ref_nrms) = self.local_reference_for_pose(old, &sample);
-            if ref_pts.len() < 12 || !constrains_pose(&ref_pts, &ref_nrms) {
+            if ref_pts.len() < 12 {
+                self.last_failure = Some(RegistrationFailure::InsufficientPoints);
+                return None;
+            }
+            if !constrains_pose(&ref_pts, &ref_nrms) {
+                self.last_failure = Some(RegistrationFailure::AmbiguousPlane);
                 return None;
             }
 
@@ -188,20 +241,28 @@ impl LiveRegistration {
                     ICP_MIN_NORMAL_DOT,
                 )
             };
-
-            // Try tight local ICP first (avoids pulling sharp edges onto neighboring faces);
-            // fall back to coarse-to-fine on large motion or wide relocalization.
-            let direct = run_fine(old).filter(|f| {
+            let good_fit = |f: &crate::IcpResult| {
                 f.rms_error_mm.is_finite()
                     && f.rms_error_mm <= max_p2p_rms
                     && f.inliers >= min_inliers
-                    && norm(sub(f.pose.t, old.t)) <= max_step_mm
-            });
+            };
+            let in_step_budget = |f: &crate::IcpResult| norm(sub(f.pose.t, old.t)) <= max_step_mm;
+            // Try tight local ICP first (avoids pulling sharp edges onto neighboring faces);
+            // fall back to coarse-to-fine on large motion or wide relocalization.
+            // A statistically good fit that exceeds the per-frame step budget means the
+            // scanner moved faster than tracking allows (reference SDK:
+            // OB_SCAN_TRACKING_FAILURE_MOVING_TOO_FAST); `fast_motion` remembers it so
+            // the failure reason is specific instead of generic.
+            let direct_raw = run_fine(old);
+            let mut fast_motion = direct_raw
+                .as_ref()
+                .is_some_and(|f| good_fit(f) && !in_step_budget(f));
+            let direct = direct_raw.filter(|f| good_fit(f) && in_step_budget(f));
             let fit = if let Some(f) = direct {
                 f
             } else {
                 let coarse_grid = SpatialPointGrid::build(&ref_pts, coarse_corr_mm);
-                let local_coarse = icp_point_to_plane_oriented(
+                let local_coarse_raw = icp_point_to_plane_oriented(
                     &sample,
                     Some(&sample_normals),
                     &ref_pts,
@@ -215,13 +276,11 @@ impl LiveRegistration {
                     },
                     ICP_MIN_NORMAL_DOT,
                 )
-                .and_then(|c| run_fine(c.pose))
-                .filter(|f| {
-                    f.rms_error_mm.is_finite()
-                        && f.rms_error_mm <= max_p2p_rms
-                        && f.inliers >= min_inliers
-                        && norm(sub(f.pose.t, old.t)) <= max_step_mm
-                });
+                .and_then(|c| run_fine(c.pose));
+                fast_motion |= local_coarse_raw
+                    .as_ref()
+                    .is_some_and(|f| good_fit(f) && !in_step_budget(f));
+                let local_coarse = local_coarse_raw.filter(|f| good_fit(f) && in_step_budget(f));
                 if let Some(f) = local_coarse {
                     f
                 } else if relocalizing && !self.keyframes.is_empty() {
@@ -279,6 +338,9 @@ impl LiveRegistration {
                     }
                     best_kf?
                 } else {
+                    if fast_motion {
+                        self.last_failure = Some(RegistrationFailure::MovingTooFast);
+                    }
                     return None;
                 }
             };
@@ -309,6 +371,7 @@ impl LiveRegistration {
                 fine_corr_mm,
                 ICP_MIN_NORMAL_DOT,
             ) {
+                self.last_failure = Some(RegistrationFailure::AmbiguousPlane);
                 return None;
             }
             // Point-to-plane RMS alone can conceal tangential mismatch.
@@ -326,6 +389,7 @@ impl LiveRegistration {
                 }
             }
             if res_count < min_inliers {
+                self.last_failure = Some(RegistrationFailure::InsufficientPoints);
                 return None;
             }
             let rms = (res_sum / res_count as f64).sqrt();
@@ -544,6 +608,74 @@ mod tests {
         assert!(r.register(&pts, None, false).is_some());
         assert!(r.register(&pts, None, false).is_none());
         assert!(r.register(&pts, Some(Pose3::identity()), true).is_some());
+    }
+    #[test]
+    fn marker_pose_passes_through_empty_cloud_without_failing() {
+        let mut r = LiveRegistration::default();
+        // Empty cloud without a marker pose: nothing to register.
+        assert!(r
+            .register_with_prior_and_normals(&[], None, None, None, false, true)
+            .is_none());
+        // Marker-locked pose with a collapsed depth cloud: the pose passes through
+        // instead of failing the frame (which would drive tracking health Lost).
+        let pose = Pose3 {
+            r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            t: [10.0, 20.0, 300.0],
+        };
+        let f = r
+            .register_with_prior_and_normals(&[], None, Some(pose), None, true, true)
+            .expect("marker pose must survive an empty depth cloud");
+        assert_eq!(f.pose.t, pose.t);
+        assert!(f.normals.is_empty());
+        assert_eq!(r.pose.unwrap().t, pose.t);
+        // An 11-point cloud stays below the ICP floor without a marker pose.
+        let tiny: Vec<[f64; 3]> = (0..11).map(|i| [i as f64, 0.0, 250.0]).collect();
+        assert!(r
+            .register_with_prior_and_normals(&tiny, None, None, None, false, true)
+            .is_none());
+    }
+    #[test]
+    fn failure_reasons_are_specific() {
+        let mut r = LiveRegistration::default();
+        // Markerless: marker tracking required, no pose derived.
+        assert!(r.register(&corner(), None, true).is_none());
+        assert_eq!(r.last_failure(), Some(RegistrationFailure::Markerless));
+        // InsufficientPoints: below the 12-point registration floor.
+        let tiny: Vec<[f64; 3]> = (0..11).map(|i| [i as f64, 0.0, 250.0]).collect();
+        assert!(r.register(&tiny, None, false).is_none());
+        assert_eq!(
+            r.last_failure(),
+            Some(RegistrationFailure::InsufficientPoints)
+        );
+        // AmbiguousPlane: a single flat plane cannot constrain 6-DoF tracking.
+        let planar: Vec<[f64; 3]> = (0..20)
+            .flat_map(|x| (0..20).map(move |y| [x as f64, y as f64, 250.0]))
+            .collect();
+        assert!(r.register(&planar, None, false).is_some());
+        assert!(r.register(&planar, None, false).is_none());
+        assert_eq!(
+            r.last_failure(),
+            Some(RegistrationFailure::AmbiguousPlane)
+        );
+        // A successful call clears the previous failure reason.
+        let mut r2 = LiveRegistration::default();
+        assert!(r2.register(&tiny, None, false).is_none());
+        assert!(r2.register(&corner(), None, false).is_some());
+        assert_eq!(r2.last_failure(), None);
+    }
+    #[test]
+    fn fast_motion_beyond_step_budget_is_moving_too_fast() {
+        let pts = corner();
+        let mut r = LiveRegistration::default();
+        r.register(&pts, None, false).unwrap();
+        // Same scene displaced 30 mm in one frame: the coarse ICP (35 mm
+        // correspondence) finds a statistically good fit, but the 25 mm
+        // tracking step budget rejects it — the scanner moved faster than
+        // tracking allows, which must be distinguishable from a generic
+        // registration failure.
+        let moved: Vec<[f64; 3]> = pts.iter().map(|p| [p[0] + 30.0, p[1], p[2]]).collect();
+        assert!(r.register(&moved, None, false).is_none());
+        assert_eq!(r.last_failure(), Some(RegistrationFailure::MovingTooFast));
     }
     #[test]
     fn recovers_geometry_tracking_after_clear_pose() {

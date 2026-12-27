@@ -228,6 +228,8 @@ pub trait ScannerSession: Send {
         })
     }
     fn set_exposure_us(&self, exposure_us: u32) -> io::Result<()>;
+    /// Firmware where automatic mid-session drive writes disrupt projection.
+    fn fixed_laser_drive(&self) -> bool { false }
     fn set_gain(&self, _gain: u32) -> io::Result<()> {
         Ok(())
     }

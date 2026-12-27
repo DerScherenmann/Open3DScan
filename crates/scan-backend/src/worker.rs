@@ -159,6 +159,8 @@ impl WorkerBackend {
                     if let Some((id, label)) = operation {
                         completed_operation = *id;
                         match &result {
+                            Ok(()) if matches!(c, UiCommand::Mesh(scan_api::MeshCmd::FuseAndMesh { .. }
+                                | scan_api::MeshCmd::SmoothMesh { .. } | scan_api::MeshCmd::DecimateMesh { .. })) => {}
                             Ok(()) => backend.report_info(format!(
                                 "{label} completed ({:.1}s)",
                                 start.elapsed().as_secs_f32()
@@ -259,6 +261,7 @@ impl ScannerBackend for WorkerBackend {
             Err(mpsc::TryRecvError::Disconnected) => {
                 if !self.disconnected {
                     self.disconnected = true;
+                    self.state.active_job = None;
                     let label = self.operation.take().map(|(_, label, _)| label).unwrap_or("Backend view");
                     let message = format!("{label} failed: backend worker disconnected");
                     self.state.logs.push(LogEntry {
@@ -298,6 +301,13 @@ impl ScannerBackend for WorkerBackend {
             self.capture_stop.request();
             return Ok(());
         }
+        if self.disconnected {
+            return Err("Backend worker crashed or disconnected; restart the application".into());
+        }
+        if matches!(c, UiCommand::Mesh(scan_api::MeshCmd::CancelJob | scan_api::MeshCmd::FusionCancel)) {
+            return self.tx.try_send(Request::Command(c, Instant::now(), None))
+                .map_err(|e| format!("Backend busy/disconnected: {e}"));
+        }
         if let Some((_, label, _)) = self.operation
             && !matches!(
                 &c,
@@ -319,6 +329,9 @@ impl ScannerBackend for WorkerBackend {
             UiCommand::Capture(CaptureCmd::SeekScan { .. }) => Some("Messstand rekonstruieren"),
             UiCommand::Capture(CaptureCmd::BalanceScan { .. }) => Some("Messdichte ausgleichen"),
             UiCommand::Capture(CaptureCmd::ContinueScan { .. }) => Some("Scan fortsetzen"),
+            UiCommand::Mesh(scan_api::MeshCmd::FusionPreview(..)) => Some("Fusion · Vorschau"),
+            UiCommand::Mesh(scan_api::MeshCmd::FusionApply(..)) => Some("Fusion · Punktwolke"),
+            UiCommand::Mesh(scan_api::MeshCmd::FusionModel(..)) => Some("Fusion · Modell"),
             UiCommand::Mesh(_) => Some("Mesh processing"),
             UiCommand::Edit(_) => Some("Point cloud editing"),
             UiCommand::Metrology(_) => Some("Metrology"),

@@ -103,7 +103,7 @@ pub fn record(args: &[String]) -> Result<(), String> {
         scan_mode: mode,
         tracking_mode,
         blue_marker_light: None,
-        exposure_us: 1200,
+        exposure_us: 2403,
         gain: 1000,
         laser_power: 4,
         enable_rgb: enable_rgb && dev.info.capabilities.has_rgb,

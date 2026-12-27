@@ -25,7 +25,6 @@ enum ExportDialogAction {
         format: ExportFormat,
     },
     SaveProject,
-    OpenProject,
     ExportPortable,
     ImportPortable,
 }
@@ -35,6 +34,7 @@ fn can_save_project(snapshot: &scan_api::AppStateSnapshot) -> bool {
 }
 
 pub struct ExportPanel {
+    pub(crate) request_dashboard: bool,
     project_path: String,
     export_path: String,
     format: ExportFormat,
@@ -48,6 +48,7 @@ impl Default for ExportPanel {
         let dialog = AsyncFileDialog::default();
         let dir = dialog.last_dir().to_path_buf();
         Self {
+            request_dashboard: false,
             project_path: dir.join("scan_session.raptor-proj").display().to_string(),
             export_path: String::new(),
             error: None,
@@ -64,8 +65,9 @@ fn tr(de: bool, (german, english): Message) -> &'static str {
 }
 
 // 3MF and E57 have file filters, but no backend writer yet.
-const FORMATS: [ExportFormat; 5] = [
+const FORMATS: [ExportFormat; 6] = [
     ExportFormat::Ply,
+    ExportFormat::StepSolid,
     ExportFormat::Stl,
     ExportFormat::Obj,
     ExportFormat::Glb,
@@ -87,6 +89,10 @@ fn requirement(node: Option<&SceneNode>, format: ExportFormat) -> Option<Message
         .then_some((
             "PLY benötigt eine Punktwolke oder ein Netz.",
             "PLY requires a point cloud or mesh.",
+        )),
+        ExportFormat::StepSolid => (node.kind != Mesh).then_some((
+            "STEP benötigt ein geschlossenes Netz mit Volumen.",
+            "STEP requires a closed mesh enclosing a volume.",
         )),
         ExportFormat::Stl | ExportFormat::Obj | ExportFormat::Glb => {
             (node.kind != Mesh).then_some((
@@ -129,6 +135,10 @@ fn blocked(s: &AppStateSnapshot) -> Option<Message> {
 }
 
 impl ExportPanel {
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.dialog.is_open()
+    }
+
     pub(crate) fn parameters(&self, tool: Tool) -> Value {
         if tool == Tool::ExportObject {
             json!({"format":format_meta(self.format).0})
@@ -221,10 +231,6 @@ impl ExportPanel {
                 self.project_path = path.display().to_string();
                 ProjectCmd::SaveProject(path)
             }
-            ExportDialogAction::OpenProject => {
-                self.project_path = path.display().to_string();
-                ProjectCmd::OpenProject(path)
-            }
             ExportDialogAction::ExportPortable => ProjectCmd::ExportPortable {
                 out: path,
                 extras: Vec::new(),
@@ -253,6 +259,7 @@ impl ExportPanel {
             match format {
                 ExportFormat::Ply => "PLY-Punktwolke / Netz",
                 ExportFormat::Stl => "STL-Netz",
+                ExportFormat::StepSolid => "STEP-Volumenkörper (planare Flächen)",
                 ExportFormat::Obj => "Wavefront OBJ-Netz",
                 ExportFormat::Glb => "glTF-Binärnetz",
                 ExportFormat::DxfCrossSection => "DXF-Querschnitt",
@@ -332,6 +339,9 @@ impl ExportPanel {
                 }
             }
         });
+        if self.format == ExportFormat::StepSolid {
+            ui.small(tr(de, ("Nur ein geschlossener Körper. Jede Dreiecksfläche wird eine STEP-Fläche. Große Netze vorher vereinfachen.", "One closed solid only. Each triangle becomes a STEP face. Simplify large meshes first.")));
+        }
         let missing = requirement(node, self.format);
         if let Some(message) = missing {
             ui.colored_label(STATUS_YELLOW, tr(de, message));
@@ -394,13 +404,7 @@ impl ExportPanel {
             }
             if ui.button(tr(de, ("Öffnen …", "Open…"))).clicked() {
                 self.error = None;
-                self.dialog.pick_open(
-                    tr(de, ("Projekt öffnen", "Open Project")),
-                    &self.project_path,
-                    "raptor-proj",
-                    filter,
-                    (epoch, ExportDialogAction::OpenProject),
-                );
+                self.request_dashboard = true;
             }
             if ui.button(tr(de, ("Neu", "New"))).clicked() {
                 self.error = None;
@@ -824,7 +828,7 @@ mod portable_ui_tests {
                 backend.send(command).unwrap();
             }
         };
-        route(ExportDialogAction::OpenProject, seed, &mut backend);
+        backend.send(UiCommand::Project(ProjectCmd::OpenProject(seed))).unwrap();
         let saved = original.join("saved.raptor-proj");
         route(ExportDialogAction::SaveProject, saved.clone(), &mut backend);
         let archive = original.join("portable.raptor-archive");
@@ -841,11 +845,7 @@ mod portable_ui_tests {
         std::fs::remove_dir_all(&original).unwrap();
         route(ExportDialogAction::ImportPortable, moved, &mut backend);
         let imported = backend.snapshot().project_path.unwrap();
-        route(
-            ExportDialogAction::OpenProject,
-            imported.clone(),
-            &mut backend,
-        );
+        backend.send(UiCommand::Project(ProjectCmd::OpenProject(imported.clone()))).unwrap();
         let (project, metadata) =
             RaptorProject::load_with_metadata(File::open(&imported).unwrap()).unwrap();
         assert_eq!(metadata.integrity_report.as_deref(), Some(report.as_str()));

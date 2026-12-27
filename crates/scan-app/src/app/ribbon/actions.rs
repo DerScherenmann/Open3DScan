@@ -51,6 +51,11 @@ impl RaptorStudioApp {
             Undo | Redo => (!(if t == Undo { s.can_undo } else { s.can_redo }))
                 .then(|| tr("Kein Eintrag", "No history entry")),
             Smooth => target(SceneNodeKind::Mesh).err(),
+            FusionCloud => target(SceneNodeKind::PointCloud).err(),
+            CloneCloud => target(SceneNodeKind::PointCloud).err().or_else(|| {
+                (!s.cloud_originals.iter().any(|o| Some(o.node) == s.active_node))
+                    .then(|| tr("Kein Ausgangsstand verfügbar", "No original available"))
+            }),
             Fill | Manual
                 if mesh().is_none()
                     || (t == Manual
@@ -116,9 +121,7 @@ impl RaptorStudioApp {
             self.open_calibration(s, commands);
             return;
         }
-        if let Some(stage) = t.stage()
-            && !(t == Smooth && self.stage == WorkflowStage::Mesh)
-        {
+        if let Some(stage) = t.stage() {
             self.set_stage(stage, s, commands);
             if self.stage != stage {
                 return;
@@ -139,6 +142,13 @@ impl RaptorStudioApp {
             self.finish_operation(s, commands, false);
         }
         match t {
+            CloneCloud => {
+                if let Some(node) = s.active_node {
+                    commands.push(UiCommand::Project(scan_api::ProjectCmd::CloneOriginal {
+                        node, epoch: s.project_epoch,
+                    }));
+                }
+            }
             Fit => *fit = s.active_node,
             Grid => self.viewport.show_grid = !self.viewport.show_grid,
             ResetView => self.viewport.reset_camera(s),

@@ -94,7 +94,7 @@ fn studio_tabs_and_favorites_keep_their_position_on_hover() {
         let positions = |frame: Vec<(String, Pos2)>| {
             [
                 "Open3DScan",
-                "Bearbeiten",
+                "Cloud",
                 "Ausrichten",
                 "Netz",
                 "Textur",
@@ -158,7 +158,7 @@ impl ScannerBackend for SnapshotBackend {
                 return Err("Synthetic release error".into());
             }
         }
-        if matches!(command, UiCommand::Mesh(MeshCmd::SmoothMesh { .. }) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
+        if matches!(command, UiCommand::Mesh(MeshCmd::PartMesh { .. } | MeshCmd::SmoothMesh { .. } | MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..) | MeshCmd::FusionCancel) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
             self.1.lock().unwrap().edits.push(command);
             return Ok(());
         }
@@ -329,6 +329,125 @@ fn dashboard_card_waits_for_confirmed_open_and_retries_after_failure() {
     assert!(app.dashboard.is_none());
     assert_eq!(app.stage, WorkflowStage::Edit);
     assert!(control.lock().unwrap().suspension.is_empty());
+}
+
+fn dashboard_key(app: &mut RaptorStudioApp, ctx: &egui::Context, key: Key) {
+    for pressed in [true, false] {
+        app_frame_events(app, ctx, vec![egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false,
+            modifiers: egui::Modifiers { ctrl: key == Key::O, command: key == Key::O, ..Default::default() },
+        }]);
+    }
+}
+
+#[test]
+fn dashboard_switcher_opens_from_studio_and_keeps_project_until_confirmed() {
+    let ctx = egui::Context::default();
+    let mut snap = scan_backend::MockScannerBackend::new().snapshot();
+    snap.project_path = Some("A.raptor-proj".into());
+    let state = Arc::new(Mutex::new(snap));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Mesh;
+    app.settings.saved.language = crate::preferences::Language::English;
+    let click = |app: &mut RaptorStudioApp, label: &str| {
+        app_frame(app, &ctx);
+        let pos = app_frame_events(app, &ctx, vec![]).into_iter().rev()
+            .find(|(t, _)| t == label).unwrap_or_else(|| panic!("missing {label}")).1;
+        for pressed in [true, false] {
+            app_frame_events(app, &ctx, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    };
+    click(&mut app, "Open");
+    assert!(app.dashboard.is_some() && app.project_dialog.is_none());
+    assert!(app_frame(&mut app, &ctx).contains("My scans"));
+    click(&mut app, "Back to project");
+    assert!(app.dashboard.is_none());
+    assert_eq!(app.stage, WorkflowStage::Mesh);
+    let key = |app: &mut RaptorStudioApp, key| dashboard_key(app, &ctx, key);
+    key(&mut app, Key::O);
+    assert!(app.dashboard.is_some() && app.project_dialog.is_none());
+    key(&mut app, Key::O);
+    assert!(app.project_dialog.is_some());
+    key(&mut app, Key::Escape);
+    assert!(app.dashboard.is_some() && app.project_dialog.is_none());
+    key(&mut app, Key::Escape);
+    assert!(app.dashboard.is_none());
+    assert_eq!(app.stage, WorkflowStage::Mesh);
+    key(&mut app, Key::O);
+    let choose = |app: &mut RaptorStudioApp, name: &str| {
+        click(app, "Open project…");
+        app.project_dialog.as_mut().unwrap().path = name.into();
+        click(app, "Open Project");
+    };
+    choose(&mut app, "A.raptor-proj");
+    assert!(app.dashboard.is_none(), "current document must not reload");
+    key(&mut app, Key::O);
+    choose(&mut app, "B.raptor-proj");
+    let first = app_frame(&mut app, &ctx);
+    let second = app_frame(&mut app, &ctx);
+    assert!(second.contains("Unsaved changes"), "first: {first}\nsecond: {second}");
+    assert!(control.lock().unwrap().projects.is_empty());
+    key(&mut app, Key::Escape);
+    assert!(app.dashboard.is_some());
+    choose(&mut app, "B.raptor-proj");
+    click(&mut app, "Switch project");
+    assert!(matches!(control.lock().unwrap().projects.as_slice(),
+        [ProjectCmd::OpenProject(p)] if p == std::path::Path::new("B.raptor-proj")));
+    state.lock().unwrap().project_epoch += 1;
+    app_frame(&mut app, &ctx);
+    assert!(app.dashboard.is_none());
+    assert_eq!(app.stage, WorkflowStage::Edit);
+    assert!(control.lock().unwrap().suspension.is_empty());
+    app.set_stage(WorkflowStage::Export, &app.backend.snapshot(), &mut vec![]);
+    app.execute_tool(ribbon::catalog::Tool::ExportProject, &app.backend.snapshot(), &mut vec![], &mut None);
+    click(&mut app, "Open…");
+    assert!(app.dashboard.is_some() && !app.export_panel.dialog_open());
+    choose(&mut app, "C.raptor-proj");
+    state.lock().unwrap().project_epoch += 1;
+    app_frame(&mut app, &ctx);
+    assert!(app.dashboard.is_none() && app.project_dialog.is_none());
+    assert_eq!(control.lock().unwrap().projects.len(), 1, "stale confirmation was discarded");
+}
+
+#[test]
+fn dashboard_switcher_respects_capture_and_scan_button_ownership() {
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(AppStateSnapshot::default()));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    );
+    let key = |app: &mut RaptorStudioApp, key| dashboard_key(app, &ctx, key);
+    for session in [ScanSessionState::Scanning, ScanSessionState::Paused] {
+        state.lock().unwrap().device.session_state = session;
+        key(&mut app, Key::O);
+        assert!(app.dashboard.is_none());
+    }
+    *state.lock().unwrap() = AppStateSnapshot::default();
+    state.lock().unwrap().recording_raw = true;
+    key(&mut app, Key::O);
+    assert!(app.dashboard.is_none());
+    state.lock().unwrap().recording_raw = false;
+    key(&mut app, Key::O);
+    assert!(app.dashboard.is_some());
+    assert_eq!(control.lock().unwrap().suspension, [true]);
+    control.lock().unwrap().fail_enqueue = true;
+    key(&mut app, Key::Escape);
+    assert!(app.dashboard.is_some());
+    control.lock().unwrap().fail_enqueue = false;
+    key(&mut app, Key::Escape);
+    assert!(app.dashboard.is_none());
+    assert_eq!(app.stage, WorkflowStage::Scan);
+    assert_eq!(control.lock().unwrap().suspension, [true, false, false]);
+    assert!(control.lock().unwrap().projects.is_empty());
 }
 
 #[test]

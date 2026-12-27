@@ -45,15 +45,17 @@ struct PointInstance {
     dev_quality: u32,
 }
 
+// Valid snorm packing below never emits -32768. Keep in sync with vs_point.
+const MISSING_NORMAL_OCT: u32 = 0x8000_8000;
+
 #[inline]
 fn encode_oct_normal(n: [f32; 3]) -> u32 {
     let len_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-    let (nx, ny, nz) = if len_sq > 1e-12 {
-        let inv = len_sq.sqrt().recip();
-        (n[0] * inv, n[1] * inv, n[2] * inv)
-    } else {
-        (0.0, 1.0, 0.0)
-    };
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return MISSING_NORMAL_OCT;
+    }
+    let inv = len_sq.sqrt().recip();
+    let (nx, ny, nz) = (n[0] * inv, n[1] * inv, n[2] * inv);
     let l1 = nx.abs() + ny.abs() + nz.abs();
     let mut ox = nx / l1;
     let mut oy = ny / l1;
@@ -587,7 +589,7 @@ impl ViewportRenderer {
         let quality = buf.aligned_quality();
         for i in range {
             let pos = buf.positions[i];
-            let normal = buf.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let normal = buf.normals.get(i).copied().unwrap_or_default();
             let is_selected = buf.selected.get(i).copied().unwrap_or(false);
             let rgba = if is_selected {
                 // Alpha < 0.75 flags selected points so red highlight persists across all shading modes.
@@ -1074,6 +1076,9 @@ fn build_grid_and_axes(extent_mm: f32, step_mm: f32) -> Vec<LineVertex> {
     });
     v
 }
+
+#[cfg(test)]
+mod surfel_tests;
 
 #[cfg(test)]
 mod tests {

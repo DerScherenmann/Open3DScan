@@ -5,7 +5,7 @@
 //! prevents periodic `prune_noise_voxels` scans and dirty-chunk surface extraction from
 //! stalling camera frame draining, marker tracking, or UI snapshots.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -142,6 +142,8 @@ pub(super) struct FusionWorker {
     voxel_count: Arc<AtomicUsize>,
     voxel_size_mm: f32,
     handle: Option<JoinHandle<()>>,
+    /// Set when the worker thread exited unexpectedly (panic); `reset` respawns it.
+    dead: AtomicBool,
 }
 
 impl FusionWorker {
@@ -163,12 +165,7 @@ impl FusionWorker {
         let (tx, rx) = mpsc::sync_channel(Self::QUEUE_CAPACITY);
         let inbox = Arc::new(Mutex::new(FusionInbox::default()));
         let voxel_count = Arc::new(AtomicUsize::new(0));
-        let worker_inbox = Arc::clone(&inbox);
-        let worker_voxels = Arc::clone(&voxel_count);
-        let handle = thread::Builder::new()
-            .name("scan-fusion".into())
-            .spawn(move || fusion_thread_main(voxel_size_mm, rx, worker_inbox, worker_voxels))
-            .expect("failed to spawn scan-fusion thread");
+        let handle = Self::spawn_worker(voxel_size_mm, rx, &inbox, &voxel_count);
 
         Self {
             tx,
@@ -177,6 +174,44 @@ impl FusionWorker {
             voxel_count,
             voxel_size_mm,
             handle: Some(handle),
+            dead: AtomicBool::new(false),
+        }
+    }
+
+    fn spawn_worker(
+        voxel_size_mm: f32,
+        rx: Receiver<FusionCmd>,
+        inbox: &Arc<Mutex<FusionInbox>>,
+        voxel_count: &Arc<AtomicUsize>,
+    ) -> JoinHandle<()> {
+        let inbox = Arc::clone(inbox);
+        let voxel_count = Arc::clone(voxel_count);
+        thread::Builder::new()
+            .name("scan-fusion".into())
+            .spawn(move || fusion_thread_main(voxel_size_mm, rx, inbox, voxel_count))
+            .expect("failed to spawn scan-fusion thread")
+    }
+
+    /// Send a command, marking the worker dead and surfacing the failure through
+    /// `tsdf_error` (once) if its thread is gone. A blocking send only fails when
+    /// the receiver is dropped, so every `Err` here means the worker is dead.
+    fn send(&self, cmd: FusionCmd) -> Result<(), ()> {
+        match self.tx.send(cmd) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.mark_dead();
+                Err(())
+            }
+        }
+    }
+
+    fn mark_dead(&self) {
+        if !self.dead.swap(true, Ordering::Relaxed)
+            && let Ok(mut guard) = self.inbox.lock()
+        {
+            guard.tsdf_error = Some(
+                "Fusion worker thread stopped unexpectedly; live surface updates halted until the next scan reset".into(),
+            );
         }
     }
 
@@ -194,8 +229,7 @@ impl FusionWorker {
     /// handle stays valid across Pause, Stop and subsequent resets.
     pub fn share_volume(&self) -> Option<Arc<Mutex<TsdfVolume>>> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(FusionCmd::ShareVolume { reply: reply_tx })
+        self.send(FusionCmd::ShareVolume { reply: reply_tx })
             .ok()?;
         reply_rx.recv().ok().flatten()
     }
@@ -225,24 +259,36 @@ impl FusionWorker {
         self.pending_final = None;
         self.voxel_size_mm = voxel_size_mm;
         self.voxel_count.store(0, Ordering::Relaxed);
+        if self.dead.swap(false, Ordering::Relaxed) || self.handle.as_ref().is_none_or(|h| h.is_finished()) {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let (tx, rx) = mpsc::sync_channel(Self::QUEUE_CAPACITY);
+            self.tx = tx;
+            self.handle = Some(Self::spawn_worker(voxel_size_mm, rx, &self.inbox, &self.voxel_count));
+        }
         clear_inbox(&self.inbox);
-        self.tx
-            .send(FusionCmd::Reset(field))
+        self.send(FusionCmd::Reset(field))
             .map_err(|_| "fusion worker stopped")
     }
 
     /// Enqueue a frame's TSDF samples without ever blocking the capture/tracking thread.
-    /// Returns `false` if the fusion queue is saturated and the batch was dropped.
+    /// Returns `false` if the fusion queue is saturated, the worker died, or the
+    /// batch was dropped.
     pub fn try_integrate(&self, job: IntegrateJob) -> bool {
         match self.tx.try_send(FusionCmd::Integrate(job)) {
             Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                self.mark_dead();
+                false
+            }
         }
     }
 
     /// Request a full live-surface rebuild (e.g. after toggling noise voxel pruning).
     pub fn rebuild_live_surface(&self, min_weight: f32, min_obs_frames: u16) {
-        let _ = self.tx.send(FusionCmd::RebuildLiveSurface {
+        let _ = self.send(FusionCmd::RebuildLiveSurface {
             min_weight,
             min_obs_frames,
         });
@@ -270,10 +316,12 @@ impl FusionWorker {
     }
 
     pub fn flush_final(&mut self) {
-        if let Some(cmd) = self.pending_final.take()
-            && let Err(TrySendError::Full(cmd)) = self.tx.try_send(cmd)
-        {
-            self.pending_final = Some(cmd);
+        if let Some(cmd) = self.pending_final.take() {
+            match self.tx.try_send(cmd) {
+                Ok(()) => {}
+                Err(TrySendError::Full(cmd)) => self.pending_final = Some(cmd),
+                Err(TrySendError::Disconnected(_)) => self.mark_dead(),
+            }
         }
     }
 
@@ -719,6 +767,7 @@ pub(crate) mod capture_stop_tests {
             voxel_count: Default::default(),
             voxel_size_mm: 0.5,
             handle: None,
+            dead: AtomicBool::new(false),
         };
         let answer = fusion.request_final(Vec::new(), 0.0, 0, 0);
         assert!(matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)));
@@ -1014,4 +1063,45 @@ fn adaptive_mesh(
     }
     mesh.colors.resize(mesh.vertices.len(), [180, 180, 180]);
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stopped/panicked worker thread must be detected on the next send,
+    /// reported once through the inbox, and revived by `reset`.
+    #[test]
+    fn dead_worker_is_detected_and_reset_respawns() {
+        let mut worker = FusionWorker::new(1.0);
+        // Simulate a crashed thread: stop + join leaves the channel disconnected,
+        // the exact state a panic produces.
+        let _ = worker.tx.send(FusionCmd::Stop);
+        if let Some(h) = worker.handle.take() {
+            let _ = h.join();
+        }
+        // Sends now fail and the death surfaces through tsdf_error.
+        assert!(worker
+            .send(FusionCmd::RebuildLiveSurface {
+                min_weight: 1.0,
+                min_obs_frames: 1
+            })
+            .is_err());
+        let inbox = worker.poll_inbox();
+        assert!(inbox.tsdf_error.is_some(), "worker death must surface");
+        // reset must respawn a working worker.
+        worker.reset(1.0);
+        assert!(worker
+            .send(FusionCmd::RebuildLiveSurface {
+                min_weight: 1.0,
+                min_obs_frames: 1
+            })
+            .is_ok());
+        // Liveness proof: the respawned thread answers a full publish round-trip.
+        let result = worker
+            .request_final(Vec::new(), 1.0, 1, 0)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("respawned worker must reply");
+        assert!(result.mesh.vertices.is_empty());
+    }
 }

@@ -112,7 +112,7 @@ impl Wall {
 // projects without precision edits keep their original byte format.
 const MAGIC: &[u8] = b"PRCEDIT1";
 pub(super) fn encode(state: &AppStateSnapshot) -> Result<Vec<u8>, String> {
-    let reports = archive::encode(&state.cylinder_measurements)?;
+    let reports = archive::encode_graph(state)?;
     if state.precision_history.is_empty() { return Ok(reports); }
     let mut out = MAGIC.to_vec();
     out.extend((state.precision_history.len() as u32).to_le_bytes());
@@ -131,7 +131,8 @@ pub(super) fn encode(state: &AppStateSnapshot) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<(Vec<CylinderMeasurementReport>, Vec<PrecisionRevision>), String> {
+type History = (u64, Vec<scan_api::DatumPlane>, Vec<CylinderMeasurementReport>, Vec<PrecisionRevision>);
+pub(super) fn decode(data: &[u8]) -> Result<History, String> {
     let mut history = vec![];
     let mut rest = data;
     if let Some(payload) = data.strip_prefix(MAGIC) {
@@ -160,7 +161,7 @@ pub(super) fn decode(data: &[u8]) -> Result<(Vec<CylinderMeasurementReport>, Vec
             history.push(PrecisionRevision { recipe, result: (result != u64::MAX).then_some(SceneNodeId(result)) });
         }
     }
-    let reports = archive::decode(rest)?;
+    let (high, datums, reports) = archive::decode_graph(rest)?;
     if history.iter().any(|h| h.recipe.report >= reports.len()) { return Err("Wandreferenz fehlt".into()); }
-    Ok((reports, history))
+    Ok((high, datums, reports, history))
 }

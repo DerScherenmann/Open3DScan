@@ -32,3 +32,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Local reverse-engineering reference material (never commit)
+/reverse/

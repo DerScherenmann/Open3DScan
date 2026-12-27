@@ -227,6 +227,15 @@ impl ScannerBackend for MockScannerBackend {
 
     fn snapshot(&self) -> AppStateSnapshot {
         let mut s = self.state.clone();
+        for (&node, log) in &self.store.timelines {
+            if let Ok(t) = log.lock() && t.cursor > 0 {
+                s.timelines.push(scan_api::ScanTimeline {
+                    node, cursor: t.cursor, frames: t.frames.len(), steps: t.preview(),
+                    voxel_mm: t.voxel, noise: t.noise,
+                });
+            }
+        }
+        s.active_oriented_import = s.active_node.is_some_and(|id| self.store.oriented_import(id));
         s.active_cloud_revision = s.active_node.and_then(|id| self.store.clouds.get(&id)).map(|c| c.revision);
         s
     }
@@ -261,6 +270,7 @@ impl ScannerBackend for MockScannerBackend {
                     self.ae.reset();
                 }
                 CaptureCmd::SetScanMode(mode) => {
+                    if mode != ScanMode::BlueLaser7Line { self.state.device.hybrid_tracking = false; }
                     self.state.device.scan_mode = mode;
                     push_log(
                         &mut self.state,
@@ -270,7 +280,11 @@ impl ScannerBackend for MockScannerBackend {
                     );
                 }
                 CaptureCmd::SetTrackingMode(mode) => {
+                    if mode != TrackingMode::Marker { self.state.device.hybrid_tracking = false; }
                     self.state.device.tracking_mode = mode;
+                }
+                CaptureCmd::SetHybridTracking(on) => {
+                    super::live::set_hybrid(&mut self.state.device, on)?;
                 }
                 CaptureCmd::SetColorMapping(en) => {
                     self.state.device.color_mapping = en;
@@ -357,7 +371,10 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetButtonConfig(cfg) => {
                     self.state.device.button_config = cfg;
                 }
-                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. } => {
+                CaptureCmd::BalanceScan { node, epoch, cursor, cap } => {
+                    self.store.balance_cloud(&mut self.state, &mut self.events, node, epoch, cursor, cap)?;
+                }
+                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } => {
                     return Err("Timeline requires a recorded live marker scan".into());
                 }
                 CaptureCmd::StartScan => {

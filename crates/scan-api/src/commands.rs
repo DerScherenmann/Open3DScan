@@ -30,6 +30,8 @@ pub enum CaptureCmd {
     ReloadScannerProfile(ScannerId),
     SetScanMode(ScanMode),
     SetTrackingMode(TrackingMode),
+    /// Software-only geometry assistance for 7-line marker scans, disarmed only.
+    SetHybridTracking(bool),
     SetColorMapping(bool),
     SetLaserEnabled(bool),
     SetLaserPower(u8),
@@ -181,6 +183,17 @@ pub enum ReplayMethod {
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
+    /// Studio part workflow. Solid is a strict, single-shell volume contract.
+    PartMesh {
+        source: SceneNodeId,
+        goals: MeshGoals,
+        method: ReconstructionMethod,
+        topology: MeshOutputTopology,
+        max_perimeter_mm: f32,
+        solid: bool,
+        /// Explicitly omit minor disconnected islands. Never used for solids.
+        main_only: bool,
+    },
     RepairCopy { target: SceneNodeId, project_epoch: u64 },
     /// Explicit meshing override. Zero disables filling; not applicable to edits.
     WithHoleLimit { max_perimeter_mm: f32, command: Box<MeshCmd> },
@@ -201,6 +214,11 @@ pub enum MeshCmd {
         mode: ResolutionMode,
         project_epoch: u64,
     },
+    FusionPreview(crate::FusionRequest, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    FusionApply(crate::FusionRequest),
+    /// Publish this exact preview and its full-resolution triangle surface together.
+    FusionModel(crate::FusionRequest, u64),
+    FusionCancel,
     FuseAndMesh {
         source: SceneNodeId,
         params: MeshParams,
@@ -250,11 +268,20 @@ pub enum MeshCmd {
     ComputeTexture {
         target: SceneNodeId,
     },
+    /// Cancel the currently running background mesh job, if any.
+    CancelJob,
 }
 
 /// Pro reverse-engineering and metrology inspection commands.
 #[derive(Debug, Clone)]
 pub enum MetrologyCmd {
+    /// Full-resolution picks on one immutable source revision. Never recolors the source.
+    FitSurface {
+        target: SceneNodeId, project_epoch: u64, revision: u64,
+        seeds: Vec<[f32; 3]>, automatic: u8, plane: bool,
+        constraint: Option<super::types::AxisConstraint>, sigma_factor: f32,
+        held_radius_mm: Option<f32>, window_inset_mm: Option<[f32; 2]>,
+    },
     PickPrecision { target: SceneNodeId, project_epoch: u64, seed_mm: [f32; 3] },
     ImportCadStep(PathBuf),
     FitPrimitive {
@@ -277,6 +304,11 @@ pub enum MetrologyCmd {
         /// Axial evaluation window `[inset_lo, inset_hi]` in mm from the
         /// region's two axial ends (excludes e.g. chamfer, counterbore, bottom).
         window_inset_mm: Option<[f32; 2]>,
+    },
+    FitConstrainedCylinderFromPoint {
+        target: SceneNodeId, project_epoch: u64, seed_mm: [f32; 3],
+        sigma_factor: f32, held_radius_mm: Option<f32>, window_inset_mm: Option<[f32; 2]>,
+        constraint: super::types::AxisConstraint,
     },
     /// Re-evaluate the exact original selection, appending a new measurement.
     RefitCylinder {

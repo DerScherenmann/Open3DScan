@@ -371,6 +371,9 @@ impl RaptorStudioApp {
         });
         if quick_save && let Some(path) = &snap.project_path {
             commands.push(UiCommand::Project(ProjectCmd::SaveProject(path.clone())));
+        } else if open_project_dialog == Some(ProjectDialogMode::Open) {
+            self.open_switcher(snap, commands);
+            return;
         } else if let Some(mode) = open_project_dialog {
             self.open_project_dialog(mode, snap);
         }
@@ -603,12 +606,15 @@ impl eframe::App for RaptorStudioApp {
                     ui.label(RichText::new("Open3DScan").strong().size(14.0).color(TEXT_PRIMARY));
                     ui.add_space(10.0);
                     ui.add_space(6.0);
-                    if icon_toggle_button(ui, Icon::FolderOpen, if narrow { "" } else { self.settings.tr("Öffnen", "Open") }, false, ACCENT_CYAN)
-                        .on_hover_text("Open Project (.raptor-proj) (Ctrl+O)")
-                        .clicked()
-                    {
-                        self.open_project_dialog(ProjectDialogMode::Open, &snap);
-                    }
+                    ui.add_enabled_ui(self.can_open_switcher(&snap), |ui| {
+                        if icon_toggle_button(ui, Icon::FolderOpen, if narrow { "" } else { self.settings.tr("Öffnen", "Open") }, false, ACCENT_CYAN)
+                            .on_hover_text(self.settings.tr("Meine Scans – Projekt öffnen (Strg+O)", "My scans – open project (Ctrl+O)"))
+                            .on_disabled_hover_text(self.settings.tr("Zuerst Aufnahme, Aufgabe oder Dialog beenden.", "Finish capture, job or dialog first."))
+                            .clicked()
+                        {
+                            self.open_switcher(&snap, &mut commands);
+                        }
+                    });
                     let save_tip = self.settings.tr("Speicherumfang und Größen wählen (Strg+Shift+S); Strg+S speichert vollständig am bekannten Pfad.", "Choose save scope and sizes (Ctrl+Shift+S); Ctrl+S saves the full project at its known path.");
                     ui.add_enabled_ui(!capture_active(&snap) && snap.active_job.is_none(), |ui| {
                         let resp = icon_toggle_button(ui, Icon::Save, if narrow { "" } else { self.settings.tr("Speichern", "Save") }, false, ACCENT_CYAN)
@@ -803,6 +809,8 @@ impl eframe::App for RaptorStudioApp {
         }
 
         // 4. Left Studio Sidebar: Anchored Scene Outliner (top) + Scrollable Stage Inspector (bottom)
+        use ribbon::catalog::Tool::{FusionCloud, Generate, Reconstruct};
+        let whole_cloud = matches!(self.inspected_tool(), Some(FusionCloud | Generate | Reconstruct));
         let sidebar_frame = Frame::new()
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -837,7 +845,11 @@ impl eframe::App for RaptorStudioApp {
                         self.toasts.push(Toast { level: LogLevel::Error, message: format!("{label}: {error}"), created: Instant::now() });
                     }
                 } else {
-                    self.scene_tree.ui(ui, &mut pctx, de);
+                    if whole_cloud && !self.settings.saved.floating_tools && ui.available_height() < 600. {
+                        ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui(ui, &mut pctx, de));
+                    } else {
+                        self.scene_tree.ui(ui, &mut pctx, de);
+                    }
                     self.inspector_ui(ui, &snap, &mut commands, &mut fit_node, selected_points);
                 }
             });
@@ -867,7 +879,8 @@ impl eframe::App for RaptorStudioApp {
                             if scanning {
                                 self.camera_pip.ui(ui, self.backend.as_ref(), &snap.device, &snap.markers);
                             } else {
-                                crate::panels::scene_tree::feature_tree(ui, &snap, &mut commands);
+                                crate::panels::scene_tree::feature_tree(ui, &snap, &mut commands,
+                                    self.settings.saved.language == crate::preferences::Language::Deutsch);
                             }
                         });
                 });
@@ -875,8 +888,16 @@ impl eframe::App for RaptorStudioApp {
 
         // 6. Full-Bleed Center 3D Vulkan Viewport
         self.viewport.german = self.settings.saved.language == crate::preferences::Language::Deutsch;
+        let tool = self.inspected_tool();
+        self.viewport.whole_cloud_tool = matches!(tool, Some(FusionCloud | Generate | Reconstruct));
         let viewport_commands = commands.len();
         let show_selection_tools = self.stage != WorkflowStage::Scan;
+        // Only replace the display buffer, never the source used by commands.
+        if tool != Some(FusionCloud) || !self.edit_panel.show_fusion(&snap) {
+            snap.fusion_preview = None;
+        } else {
+            snap.selection_tool = SelectionTool::None;
+        }
         if !show_selection_tools { self.scan_panel.preview_timeline(&mut snap); }
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -904,6 +925,9 @@ impl eframe::App for RaptorStudioApp {
         }
         if std::mem::take(&mut self.viewport.request_delete) && selected_points > 0 {
             self.execute_tool(ribbon::catalog::Tool::DeletePoints, &snap, &mut commands, &mut fit_node);
+        }
+        if std::mem::take(&mut self.export_panel.request_dashboard) {
+            self.open_switcher(&snap, &mut commands);
         }
         self.ui_project_dialog(ui.ctx(), &mut commands);
         if std::mem::take(&mut self.scan_panel.request_settings) && allow_settings {

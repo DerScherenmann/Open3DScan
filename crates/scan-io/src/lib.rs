@@ -8,5 +8,6 @@ pub mod mesh_export;
 pub mod mesh_import;
 pub mod project;
 pub mod raw_recording;
+pub mod step;
 pub mod variant_codec;
 pub mod variant_result;

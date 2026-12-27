@@ -2,10 +2,13 @@
 
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::mesh_job::{MeshJobError, MeshJobOutcome, MeshJobRunner};
 #[path = "variant_codec.rs"]
 pub(super) mod archive_codec;
 #[path = "mesh_safety.rs"]
 mod safety;
+mod components;
 mod holes;
 #[cfg(feature = "experimental-t14")]
 mod measured;
@@ -26,6 +29,38 @@ mod selected_hole_tests {
     use super::*;
 
     #[test]
+    fn a_bad_rim_does_not_block_safe_neighbors() {
+        let mut p = vec![[1.2,1.3,-1.],[1.2,1.3,1.],[1.8,1.7,1.]];
+        let mut t = vec![[0,1,2]];
+        let mut q = Vec::new();
+        for x in [0., 5.] {
+            let start = p.len() as u32;
+            p.extend([[x,0.,0.],[x+3.,0.,0.],[x+3.,3.,0.],[x,3.,0.],
+                [x+1.,1.,0.],[x+2.,1.,0.],[x+2.,2.,0.],[x+1.,2.,0.]]);
+            for f in [[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]] { q.push(f.map(|v|v+start)); }
+        }
+        assert_eq!(holes::fill(&mut p, &mut t, &q, 4., true), 1);
+        assert_eq!(p.len(), 20);
+        assert!(t[1..].iter().flatten().all(|&i| (15..20).contains(&i)));
+        assert!(!holes::collides(&p, &t[..1], &q, &t[1..]));
+    }
+
+    #[test]
+    fn a_patch_must_not_pierce_an_unrelated_face() {
+        let mut p = vec![[0.,0.,0.],[3.,0.,0.],[3.,3.,0.],[0.,3.,0.],
+            [1.,1.,0.],[2.,1.,0.],[2.,2.,0.],[1.,2.,0.],
+            [1.2,1.3,-1.],[1.2,1.3,1.],[1.8,1.7,1.]];
+        let mut t = vec![[8,9,10]];
+        let q = [[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+        let original = p.clone();
+        for curved in [false, true] {
+            assert_eq!(holes::fill(&mut p, &mut t, &q, 4., curved), 0);
+            assert_eq!(p, original);
+            assert_eq!(t, [[8,9,10]]);
+        }
+    }
+
+    #[test]
     fn repair_copy_fills_only_small_inner_quad_rim_and_undo_restores_it() {
         let mut store = SceneStore::new();
         let target = store.alloc_id();
@@ -44,7 +79,7 @@ mod selected_hole_tests {
             recipe.decimate_keep_ratio = 1.;
             let params = scan_geom::RepairParams {smooth_iterations_flat:0,smooth_iterations_round:0,
                 artifact_extra_iterations:0,sharpen_iterations:0,spike_max_pull_mm:0.,..Default::default()};
-            let result = safety::run(&mut candidate,recipe,params,0.1,true,|_,_| Ok(())).unwrap();
+            let result = safety::run(&mut candidate,recipe,params,0.1,true,0.,|_,_| Ok(())).unwrap();
             assert_eq!(result.holes,expected);
             assert_eq!(candidate.tri_faces.len(),2*expected);
             assert_eq!(candidate.quad_faces,quads);
@@ -152,6 +187,70 @@ pub fn handle_mesh_cmd(
     events: &mut Vec<BackendEvent>,
     cmd: MeshCmd,
 ) -> Result<(), String> {
+    dispatch_mesh_job(store, state, events, cmd, None)
+}
+
+fn run_job(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    jobs: Option<&mut MeshJobRunner>,
+    label: &str,
+    compute: impl FnOnce(Arc<AtomicBool>, Arc<AtomicU8>) -> Result<MeshJobOutcome, MeshJobError> + Send + 'static,
+) -> Result<(), String> {
+    if let Some(jobs) = jobs {
+        return jobs.start(label, compute);
+    }
+    match compute(Default::default(), Default::default()) {
+        Ok(outcome) => { apply_mesh_job(store, state, events, outcome); Ok(()) }
+        Err(MeshJobError::Cancelled) => Err("Cancelled".into()),
+        Err(MeshJobError::Failed(error)) => Err(error),
+    }
+}
+
+pub(crate) fn apply_mesh_job(
+    store: &mut SceneStore, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>,
+    outcome: MeshJobOutcome,
+) {
+    let before = store.capture_snapshot(state, "Mesh processing");
+    let log = match outcome {
+        MeshJobOutcome::FuseCreated { mesh, resolution_mm, solid_mm3, log } => {
+            let id = store.alloc_id();
+            let suffix = if normalize_voxel_mm(resolution_mm).experimental { " exp" } else { "" };
+            state.scene.push(SceneNode {
+                id, name: solid_mm3.map_or_else(|| format!("Mesh_{} ({resolution_mm:.2}mm{suffix})", id.0),
+                    |v| format!("Solid #{} · {v:.3} mm³", id.0)),
+                kind: SceneNodeKind::Mesh, visible: true, locked: false,
+                vertex_count: mesh.positions.len(), triangle_count: mesh.indices.len(),
+                bounds_mm: compute_bounds(&mesh.positions), transform: identity_mat4(),
+            });
+            store.meshes.insert(id, Arc::new(mesh));
+            state.active_node = Some(id);
+            events.push(BackendEvent::NodeCreated(id));
+            log
+        }
+        MeshJobOutcome::MeshReplaced { target, mesh, log } => {
+            if let Some(n) = state.scene.iter_mut().find(|n| n.id == target) {
+                n.vertex_count = mesh.positions.len();
+                n.triangle_count = mesh.indices.len();
+                n.bounds_mm = compute_bounds(&mesh.positions);
+            }
+            store.meshes.insert(target, Arc::new(mesh));
+            events.push(BackendEvent::NodeUpdated(target));
+            log
+        }
+    };
+    store.push_undo(before, state);
+    push_log(state, events, LogLevel::Info, log);
+}
+
+pub(crate) fn dispatch_mesh_job(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    cmd: MeshCmd,
+    jobs: Option<&mut MeshJobRunner>,
+) -> Result<(), String> {
     let mut precision = None;
     let mut features = None;
     let offline = |epoch| {
@@ -159,7 +258,26 @@ pub fn handle_mesh_cmd(
             Err("Projekt gewechselt oder Scan aktiv".to_string())
         } else { Ok(()) }
     };
+    let part_mesh = matches!(cmd, MeshCmd::PartMesh { .. });
+    let main_only = matches!(cmd, MeshCmd::PartMesh { main_only: true, solid: false, .. });
+    let mut require_solid = false;
+    let mut rounding = 0.;
     let (cmd, hole_limit) = match cmd {
+        MeshCmd::PartMesh { source, goals, topology, method, max_perimeter_mm, solid, .. } => {
+            offline(state.project_epoch)?;
+            if state.active_node != Some(source) || state.recording_raw
+                || !state.scene.iter().any(|n| n.id == source && n.visible && !n.locked && n.kind == SceneNodeKind::PointCloud)
+                || store.clouds.get(&source).is_none_or(|c| c.selected.contains(&true)) {
+                return Err("Sichtbare Punktwolke ohne Teilauswahl wählen".into());
+            }
+            if !(0.0..=50.).contains(&max_perimeter_mm) || (0..8).any(|k| !(0.0..=1.).contains(&goals.get(k))) {
+                return Err("Ungültige Netzparameter".into());
+            }
+            require_solid = solid;
+            rounding = 1. - goals.edge_sharpness;
+            let topology = if solid { scan_api::MeshOutputTopology::Triangles } else { topology };
+            (MeshCmd::GoalMesh { source, goals, topology: Some(topology), method: Some(method) }, Some(max_perimeter_mm))
+        }
         MeshCmd::WithHoleLimit { max_perimeter_mm, command } => {
             offline(state.project_epoch)?;
             if !(0.0..=50.).contains(&max_perimeter_mm) || !matches!(*command,
@@ -255,7 +373,12 @@ pub fn handle_mesh_cmd(
         MeshCmd::GoalMesh { source, goals: recipe.goals, topology: Some(recipe.topology), method: Some(recipe.method) }
     } else { cmd };
     match cmd {
-        MeshCmd::WithHoleLimit { .. } => unreachable!(),
+        MeshCmd::CancelJob => return Err("No mesh job running".into()),
+        MeshCmd::FusionCancel => super::fusion::cancel(store, state),
+        MeshCmd::FusionPreview(r, stop) => return super::fusion::preview(store, state, r, stop),
+        MeshCmd::FusionApply(r) => return super::fusion::apply(store, state, events, r, None),
+        MeshCmd::FusionModel(r, rev) => return super::fusion::apply(store, state, events, r, Some(rev)),
+        MeshCmd::WithHoleLimit { .. } | MeshCmd::PartMesh { .. } => unreachable!(),
         MeshCmd::RepairCopy { .. } | MeshCmd::Precision { .. } | MeshCmd::FeatureMesh { .. } | MeshCmd::DetectFeatures { .. } | MeshCmd::RemoveFeatures { .. } => unreachable!(),
         MeshCmd::DetachPrecision { project_epoch, index, expected } => {
             if state.project_epoch != project_epoch || state.precision_history.get(index) != Some(&expected) {
@@ -294,6 +417,9 @@ pub fn handle_mesh_cmd(
             );
         }
         MeshCmd::FuseAndMesh { source, params } => {
+            if super::fusion::recipe(store, source).is_some() {
+                return Err("Fusionsmodell: Netz → Vernetzen verwendet die vollständige Oberfläche.".into());
+            }
             let Some(cloud) = store.clouds.get(&source) else {
                 return Err("Source node is not a point cloud".into());
             };
@@ -313,12 +439,16 @@ pub fn handle_mesh_cmd(
             };
             let res = resolve_fixed_voxel(state, events, requested);
             let voxel_mm = res.effective_mm;
-
+            let cloud = Arc::clone(cloud);
+            return run_job(store, state, events, jobs, "Fusing mesh", move |cancel, progress| {
+            progress.store(2, Ordering::Relaxed);
             let pts64: Vec<[f64; 3]> = cloud
                 .positions
                 .iter()
                 .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                 .collect();
+            if cancel.load(Ordering::Relaxed) { return Err(MeshJobError::Cancelled); }
+            progress.store(8, Ordering::Relaxed);
             let nrms64: Vec<[f64; 3]> = if cloud.normals.len() == cloud.positions.len() {
                 cloud
                     .normals
@@ -335,7 +465,8 @@ pub fn handle_mesh_cmd(
                 .collect();
 
             let mut tsdf = TsdfVolume::new(voxel_mm);
-            tsdf.integrate_points(
+            if cancel.load(Ordering::Relaxed) { return Err(MeshJobError::Cancelled); }
+            let done = tsdf.integrate_points_with_progress(
                 &pts64,
                 &nrms64,
                 if cols.len() == pts64.len() {
@@ -344,13 +475,26 @@ pub fn handle_mesh_cmd(
                     None
                 },
                 &Pose3::identity(),
+                &mut |i| {
+                    progress.store((15 + 60 * i / pts64.len()) as u8, Ordering::Relaxed);
+                    !cancel.load(Ordering::Relaxed)
+                },
             );
-            let extracted = tsdf.extract_mesh(0.5);
+            if !done || cancel.load(Ordering::Relaxed) { return Err(MeshJobError::Cancelled); }
+            progress.store(78, Ordering::Relaxed);
+            let mut extracted = tsdf.extract_mesh(0.5);
             if extracted.indices.is_empty() {
-                return Err(format!(
+                return Err(MeshJobError::Failed(format!(
                     "TSDF Surface Nets produced 0 triangles at {voxel_mm:.2} mm voxel size — try coarser resolution"
-                ));
+                )));
             }
+            if cancel.load(Ordering::Relaxed) { return Err(MeshJobError::Cancelled); }
+            progress.store(84, Ordering::Relaxed);
+            let solid_mm3 = if params.watertight {
+                let report = scan_geom::solid::close(&extracted.vertices, &mut extracted.indices, 6.)
+                    .map_err(MeshJobError::Failed)?;
+                Some(report.volume_mm3)
+            } else { None };
             let normals = scan_geom::recompute_normals(&extracted.vertices, &extracted.indices);
             let colors_rgba: Vec<[u8; 4]> = extracted
                 .colors
@@ -358,14 +502,10 @@ pub fn handle_mesh_cmd(
                 .map(|c| [c[0], c[1], c[2], 255])
                 .collect();
             let uvs = compute_planar_uvs(&extracted.vertices);
-            let bounds = compute_bounds(&extracted.vertices);
             let vcount = extracted.vertices.len();
             let tcount = extracted.indices.len();
-
-            let mesh_id = store.alloc_id();
-            store.meshes.insert(
-                mesh_id,
-                Arc::new(MeshBuffer {
+            Ok(MeshJobOutcome::FuseCreated {
+                mesh: MeshBuffer {
                     positions: extracted.vertices,
                     normals,
                     colors_rgba,
@@ -374,32 +514,12 @@ pub fn handle_mesh_cmd(
                     quad_indices: None,
                     deviation_mm: None,
                     revision: 1,
-                }),
-            );
-            state.scene.push(SceneNode {
-                id: mesh_id,
-                name: format!(
-                    "Mesh_{} ({:.2}mm{})",
-                    mesh_id.0,
-                    voxel_mm,
-                    if res.experimental { " exp" } else { "" }
-                ),
-                kind: SceneNodeKind::Mesh,
-                visible: true,
-                locked: false,
-                vertex_count: vcount,
-                triangle_count: tcount,
-                bounds_mm: bounds,
-                transform: identity_mat4(),
+                },
+                resolution_mm: voxel_mm,
+                solid_mm3,
+                log: format!("Fused TSDF mesh: {vcount} verts, {tcount} tris ({voxel_mm:.2} mm)"),
+            })
             });
-            state.active_node = Some(mesh_id);
-            events.push(BackendEvent::NodeCreated(mesh_id));
-            push_log(
-                state,
-                events,
-                LogLevel::Info,
-                format!("Fused TSDF mesh: {vcount} verts, {tcount} tris ({voxel_mm:.2} mm)"),
-            );
         }
         MeshCmd::GoalMesh {
             source,
@@ -462,7 +582,11 @@ pub fn handle_mesh_cmd(
             let retained_sources = frozen_decoded.as_deref().unwrap_or(&[]);
             let rich_retained = !retained_sources.is_empty()
                 && retained_sources.iter().all(|source| source.original);
-            let src = if !retained_sources.is_empty() {
+            let fusion = super::fusion::recipe(store, source);
+            let src = if let Some(record) = fusion {
+                let (mesh, voxel) = super::fusion::extract(retained_sources, record, slam_topology(topology_api))?;
+                Source::Retained(mesh, voxel)
+            } else if !retained_sources.is_empty() {
                 let (mesh, voxel) = super::sources::extract_sources(
                     retained_sources,
                     &goals,
@@ -490,12 +614,17 @@ pub fn handle_mesh_cmd(
                     .iter()
                     .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                     .collect();
-                let nrms64 = multiscan::estimate_normals(&pts64, (voxel * 3.0).max(2.0) as f64);
+                let nrms64 = match store.clouds.get(&source) {
+                    Some(c) if c.normals.len() == pts.len() && c.normals.iter().all(|n| {
+                        (0.99..=1.01).contains(&n.iter().map(|x| x*x).sum::<f32>())
+                    }) => c.normals.iter().map(|n| n.map(f64::from)).collect(),
+                    _ => multiscan::estimate_normals(&pts64, (voxel * 3.0).max(2.0) as f64),
+                };
                 let mut vol = scan_slam::TsdfVolume::new(voxel);
-                vol.integrate_points_world(&pts64, &nrms64, None, None, 2.5)
+                vol.integrate_oriented_cloud(&pts64, &nrms64, None, 2.5)
                     .map_err(|error| format!("imported-cloud TSDF fusion rejected: {error}"))?;
                 let opts = scan_slam::ExtractOptions {
-                    min_weight: recipe.min_weight,
+                    min_weight: 1.,
                     // A cloud import has exactly one integration, not multiple scan frames.
                     min_obs_frames: 1,
                     min_component_faces: 24,
@@ -510,21 +639,39 @@ pub fn handle_mesh_cmd(
                     "Source node has neither a retained TSDF volume nor a point cloud".into(),
                 );
             };
-            let (extracted, voxel_mm, used_retained) = match src {
+            let (mut extracted, voxel_mm, used_retained) = match src {
                 Source::Retained(m, v) => (m, v, true),
                 Source::Fallback(m, v) => (m, v, false),
             };
             if extracted.vertices.is_empty() {
                 return Err("Extraction produced 0 vertices — scan may be too sparse".into());
             }
-            let mut recipe = scan_api::derive_mesh_recipe(&goals, voxel_mm);
+            let mut selection = None;
+            if main_only {
+                let parts = components::Components::measure(&extracted.indices, &extracted.quads);
+                let total = extracted.face_count();
+                parts.select_main(&mut extracted)?;
+                selection = Some(format!("Hauptfläche: {} von {total} Flächen, {} getrennte Teile ausgelassen", parts.largest, parts.count - 1));
+            }
+            let mut recipe = if part_mesh {
+                scan_api::derive_part_recipe(&goals, voxel_mm)
+            } else {
+                scan_api::derive_mesh_recipe(&goals, voxel_mm)
+            };
             if let Some(limit) = hole_limit {
                 recipe.hole_fill_max_perimeter_mm = limit;
             } else if features.is_some() {
                 recipe.hole_fill_max_perimeter_mm = 0.;
             }
             let extracted_at = started.elapsed();
-            let method_api = method.unwrap_or(recipe.method);
+            let method_api = if let Some(record) = fusion {
+                recipe.hole_fill_max_perimeter_mm = hole_limit.unwrap_or(0.);
+                recipe.min_weight = 1.;
+                recipe.min_obs_frames = super::fusion::support(record)?;
+                scan_api::ReconstructionMethod::SurfaceNets
+            } else {
+                method.unwrap_or(recipe.method)
+            };
             recipe.method = method_api;
 
             // 2. Quality-adaptive repair on the extracted mesh (region classification,
@@ -563,6 +710,14 @@ pub fn handle_mesh_cmd(
             let budget_mm =
                 voxel_mm * (0.25 + 1.75 * (1.0 - goals.dimensional_accuracy.clamp(0.0, 1.0)));
             let mut effective = recipe;
+            // Do not collapse edges or fill by profile before the solid audit.
+            if require_solid {
+                // Repair changes positions, not edge incidence. Fail early on
+                // non-manifold scans instead of running all surface retries.
+                scan_geom::solid::preflight(&rmesh.positions, &rmesh.tri_faces)?;
+                effective.decimate_keep_ratio = 1.;
+                effective.hole_fill_max_perimeter_mm = 0.;
+            }
             if features.is_some() {
                 // Only feature interiors may move. Filling requires explicit opt-in.
                 repair_params.smooth_iterations_flat = 0;
@@ -572,8 +727,8 @@ pub fn handle_mesh_cmd(
                 repair_params.sharpen_iterations = 0;
                 effective.decimate_keep_ratio = 1.;
             }
-            if !used_retained { effective.min_obs_frames = 1; }
-            let safe = safety::run(&mut rmesh, effective, repair_params, budget_mm, hole_limit.is_some(), |reference, mesh| {
+            if !used_retained { effective.min_obs_frames = 1; effective.min_weight = 1.; }
+            let mut safe = safety::run(&mut rmesh, effective, repair_params, budget_mm, hole_limit.is_some(), rounding, |reference, mesh| {
                 if let Some(plan) = &features {
                     mesh.positions.clone_from(&reference.positions);
                     plan.apply(reference,mesh,&store.clouds[&source],voxel_mm,budget_mm)?;
@@ -583,6 +738,26 @@ pub fn handle_mesh_cmd(
                 }
                 Ok(())
             })?;
+            let solid_volume = if require_solid {
+                let limit = recipe.hole_fill_max_perimeter_mm;
+                let report = scan_geom::solid::close(&rmesh.positions, &mut rmesh.tri_faces, limit)?;
+                safe.effective.hole_fill_max_perimeter_mm = limit;
+                safe.holes = report.filled;
+                safety::record(&mut safe.attempts, "solid", 0, &rmesh, limit, Ok(()));
+                if let Some(audit) = safe.attempts.last_mut() {
+                    audit.reason = format!("Solid · {:.6} mm³ · {} inferred patches", report.volume_mm3, report.filled);
+                }
+                Some(report.volume_mm3)
+            } else { None };
+            if part_mesh && !require_solid {
+                let parts = components::Components::measure(&rmesh.tri_faces, &rmesh.quad_faces);
+                if main_only && parts.count != 1 {
+                    return Err("Nachbearbeitung trennt die Hauptfläche. Vereinfachung reduzieren.".into());
+                }
+                if let Some(first) = safe.attempts.first_mut() {
+                    first.reason = selection.clone().unwrap_or_else(|| format!("{} Netzteile, größtes: {} Flächen",parts.count,parts.largest));
+                }
+            }
             let repaired_at = started.elapsed();
             let repair = safe.repair;
             let holes_filled = safe.holes;
@@ -671,7 +846,9 @@ pub fn handle_mesh_cmd(
             });
             let result_node = SceneNode {
                 id: mesh_id,
-                name: format!(
+                name: if let Some(volume) = solid_volume {
+                    format!("Solid #{} · {volume:.3} mm³", mesh_id.0)
+                } else { format!(
                     "Mesh_Ziel_{:02} ({}/{}, {:.2}mm)",
                     mesh_id.0,
                     match method_api {
@@ -683,7 +860,7 @@ pub fn handle_mesh_cmd(
                         scan_api::MeshOutputTopology::Quads => "Quad",
                     },
                     voxel_mm
-                ),
+                ) },
                 kind: SceneNodeKind::Mesh,
                 visible: true,
                 locked: false,
@@ -770,7 +947,7 @@ pub fn handle_mesh_cmd(
             let iteration = scan_io::project::ProjectIteration {
                 id: next_iteration,
                 created_us: scan_driver::monotonic_us(),
-                algorithm: format!("goal-mesh/1:{method_api:?}:{topology_api:?}{}", if features.is_some() { ":features/1" } else if precision.is_some() { ":precision/1" } else { "" }),
+                algorithm: format!("goal-mesh/1:{method_api:?}:{topology_api:?}{}", if require_solid { ":solid/1" } else if main_only { ":main/1" } else if features.is_some() { ":features/1" } else if precision.is_some() { ":precision/1" } else { "" }),
                 calibration_ref: "unknown (not bound to retained TSDF)".into(),
                 source_raw: None,
                 goals: [goals.edge_sharpness, goals.surface_smoothness, goals.burr_suppression,
@@ -801,6 +978,9 @@ pub fn handle_mesh_cmd(
             state.selected_archive_detail = selected_detail;
             events.push(BackendEvent::NodeCreated(mesh_id));
             store.iteration_seq = next_iteration;
+            if part_mesh && !require_solid && let Some(first) = report.safety_attempts.first() {
+                push_log(state, events, LogLevel::Info, first.reason.clone());
+            }
             for attempt in report.safety_attempts.iter().filter(|a| !a.accepted) {
                 push_log(
                     state,
@@ -984,6 +1164,11 @@ pub fn handle_mesh_cmd(
             if patch.center != preview_center || !hole_patch::compatible(&found, &patch, &mesh.indices, quads) {
                 return Err("Lochvorschau passt nicht mehr zur Geometrie.".into());
             }
+            let mut points = mesh.positions.clone();
+            points.extend(patch.center);
+            if holes::collides(&points, &mesh.indices, quads, &patch.triangles) {
+                return Err("Füllfläche schneidet das Netz. Loch bleibt offen.".into());
+            }
             let next_revision = revision.checked_add(1).ok_or("Mesh revision exhausted")?;
             let before = store.capture_snapshot(state, "Loch füllen");
             let mesh = Arc::make_mut(store.meshes.get_mut(&target).unwrap());
@@ -1023,58 +1208,39 @@ pub fn handle_mesh_cmd(
             events.push(BackendEvent::NodeUpdated(target));
             push_log(state, events, LogLevel::Info, "Ausgewähltes Loch gefüllt");
         }
-        MeshCmd::SmoothMesh {
-            target,
-            iterations,
-            lambda,
-        } => {
+        MeshCmd::SmoothMesh { target, .. } | MeshCmd::DecimateMesh { target, .. } => {
             store.require_editable_result(target)?;
-            let Some(mesh_arc) = store.meshes.get_mut(&target) else {
-                return Err("Target node is not a mesh".into());
+            let input = store.meshes.get(&target).ok_or("Target node is not a mesh")?.clone();
+            let revision = input.revision.checked_add(1).ok_or("Mesh revision exhausted")?;
+            let label = if matches!(cmd, MeshCmd::SmoothMesh { .. }) {
+                "Smoothing mesh"
+            } else {
+                "Decimating mesh"
             };
-            let mesh = Arc::make_mut(mesh_arc);
-            let mu = -(lambda + 0.03);
-            scan_geom::taubin_smooth(&mut mesh.positions, &mesh.indices, iterations, lambda, mu);
-            mesh.normals = scan_geom::recompute_normals(&mesh.positions, &mesh.indices);
-            mesh.revision += 1;
-            events.push(BackendEvent::NodeUpdated(target));
-            push_log(
-                state,
-                events,
-                LogLevel::Info,
-                format!("Taubin smoothed mesh ({iterations} iters, λ={lambda:.2})"),
-            );
-        }
-        MeshCmd::DecimateMesh { target, params } => {
-            store.require_editable_result(target)?;
-            let Some(mesh_arc) = store.meshes.get_mut(&target) else {
-                return Err("Target node is not a mesh".into());
-            };
-            let mesh = Arc::make_mut(mesh_arc);
-            let before = mesh.indices.len();
-            let (new_v, new_i) =
-                scan_geom::decimate_qem(&mesh.positions, &mesh.indices, params.keep_ratio);
-            mesh.normals = scan_geom::recompute_normals(&new_v, &new_i);
-            mesh.uvs = compute_planar_uvs(&new_v);
-            mesh.positions = new_v;
-            mesh.indices = new_i;
-            mesh.colors_rgba.clear();
-            mesh.deviation_mm = None;
-            mesh.revision += 1;
-            if let Some(n) = state.scene.iter_mut().find(|n| n.id == target) {
-                n.vertex_count = mesh.positions.len();
-                n.triangle_count = mesh.indices.len();
-            }
-            events.push(BackendEvent::NodeUpdated(target));
-            push_log(
-                state,
-                events,
-                LogLevel::Info,
-                format!(
-                    "QEM decimated mesh: {before} -> {} tris",
-                    mesh.indices.len()
-                ),
-            );
+            return run_job(store, state, events, jobs, label, move |cancel, progress| {
+                if cancel.load(Ordering::Relaxed) { return Err(MeshJobError::Cancelled); }
+                progress.store(5, Ordering::Relaxed);
+                let (mut mesh, log) = match cmd {
+                    MeshCmd::SmoothMesh { iterations, lambda, .. } => {
+                        let mut mesh = (*input).clone();
+                        scan_geom::taubin_smooth(&mut mesh.positions, &mesh.indices, iterations, lambda, -(lambda + 0.03));
+                        mesh.deviation_mm = None;
+                        (mesh, format!("Taubin smoothed mesh ({iterations} iters, λ={lambda:.2})"))
+                    }
+                    MeshCmd::DecimateMesh { params, .. } => {
+                        let (positions, indices) = scan_geom::decimate_qem(&input.positions, &input.indices, params.keep_ratio);
+                        let log = format!("QEM decimated mesh: {} -> {} tris", input.indices.len(), indices.len());
+                        let uvs = compute_planar_uvs(&positions);
+                        (MeshBuffer { positions, indices, uvs, ..Default::default() }, log)
+                    }
+                    _ => unreachable!(),
+                };
+                if cancel.load(Ordering::Relaxed) { return Err(MeshJobError::Cancelled); }
+                progress.store(75, Ordering::Relaxed);
+                mesh.normals = scan_geom::recompute_normals(&mesh.positions, &mesh.indices);
+                mesh.revision = revision;
+                Ok(MeshJobOutcome::MeshReplaced { target, mesh, log })
+            });
         }
         MeshCmd::ComputeTexture { target } => {
             let Some(mesh_arc) = store.meshes.get_mut(&target) else {

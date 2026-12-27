@@ -41,6 +41,39 @@ pub enum TrackingHealth {
     Lost,
 }
 
+/// Specific reason the latest frame failed to register, mirroring the reference
+/// SDK's per-frame tracking-failure taxonomy (`OBScanTrackingStatus`: ambiguous
+/// plane, insufficient valid points, textureless, markerless, moving too fast).
+/// `None` while tracking is healthy, or when the loss cause is already reported
+/// through the error log (fusion/pipeline errors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingIssue {
+    /// Too few points, or too few verified correspondences, to register.
+    InsufficientPoints,
+    /// The scene offers no speckle/texture for ZNCC to match (dark, glossy or
+    /// featureless field of view).
+    Textureless,
+    /// Marker tracking is required but no marker pose could be derived.
+    Markerless,
+    /// The visible surface does not constrain all 6 DoF (planar or sliding).
+    AmbiguousPlane,
+    /// A good fit exists but the scanner moved further than the per-frame step
+    /// budget allows.
+    MovingTooFast,
+}
+
+/// Aggregate working-distance advice derived from the visible stereo markers —
+/// the reference SDK reports this per marker (`OBScanMarkerStatus`:
+/// NORMAL / TOO_CLOSE / TOO_FAR) and color-codes the rendered markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkerDistanceAdvice {
+    #[default]
+    Unknown,
+    Normal,
+    TooClose,
+    TooFar,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanSessionState {
     Disconnected,
@@ -347,6 +380,18 @@ pub struct LiveAdaptiveStats {
     pub capacity_limited: bool,
 }
 
+/// Indexed by the current global map slot, not a persistent marker identity.
+#[derive(Debug, Clone)]
+pub struct MarkerAssessment {
+    pub trusted: bool,
+    pub score: Option<u8>,
+    pub samples: u32,
+    pub position_rms_mm: Option<f64>,
+    pub spacing_rms_mm: Option<f64>,
+    pub reprojection_rms_px: Option<f64>,
+    pub views: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
     pub manual_mode: bool,
@@ -372,6 +417,11 @@ pub struct DeviceStatus {
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
+    pub marker_assessments: Vec<MarkerAssessment>,
+    pub hybrid_tracking: bool,
+    pub hybrid_bridges: u64,
+    pub hybrid_checks: u64,
+    pub hybrid_vetoes: u64,
     pub laser_enabled: bool,
     /// Low seven bits select calibrated planes for preview and fusion, not emission.
     pub blue_line_mask: u8,
@@ -414,6 +464,12 @@ pub struct DeviceStatus {
     pub unpaired_frames: u64,
     /// Median target distance in mm (optimal Raptor range: 150..400 mm)
     pub working_distance_mm: Option<f32>,
+    /// Why the latest frame failed to register (see [`TrackingIssue`]); cleared
+    /// whenever registration succeeds.
+    pub tracking_issue: Option<TrackingIssue>,
+    /// Working-distance guidance from the visible stereo markers (see
+    /// [`MarkerDistanceAdvice`]).
+    pub marker_distance_advice: MarkerDistanceAdvice,
     /// 16-bin normalized distance histogram across the scanner's distance bar range
     pub distance_histogram: [f32; 16],
     pub total_points: usize,
@@ -450,6 +506,11 @@ impl Default for DeviceStatus {
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,
             blue_line_mask: 0x7f,
+            marker_assessments: Vec::new(),
+            hybrid_tracking: false,
+            hybrid_bridges: 0,
+            hybrid_checks: 0,
+            hybrid_vetoes: 0,
             blue_marker_light: None,
             laser_power: 4,
             led_level: 0,
@@ -481,6 +542,8 @@ impl Default for DeviceStatus {
             skipped_fusion: 0,
             unpaired_frames: 0,
             working_distance_mm: None,
+            tracking_issue: None,
+            marker_distance_advice: MarkerDistanceAdvice::default(),
             distance_histogram: [0.0; 16],
             total_points: 0,
             detected_markers: 0,
@@ -599,7 +662,9 @@ pub struct MeshParams {
     /// falling back). Mesh names, logs, and metadata must report the *effective*
     /// resolution, not the requested one.
     pub resolution: ResolutionMode,
+    /// Require one closed, outward oriented, intersection-free volume or fail.
     pub watertight: bool,
+    /// Legacy preset data only; the fixed TSDF route is not Poisson meshing.
     pub poisson_depth: u32,
 }
 
@@ -607,7 +672,7 @@ impl Default for MeshParams {
     fn default() -> Self {
         Self {
             resolution: ResolutionMode::Fixed { voxel_mm: 0.1 },
-            watertight: true,
+            watertight: false,
             poisson_depth: 9,
         }
     }
@@ -678,6 +743,7 @@ pub enum CoordAlignAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
+    StepSolid,
     Ply,
     Stl,
     Obj,
@@ -725,6 +791,18 @@ pub struct DatumPlane {
     /// Bumped ONLY on geometry change (move/reorient), never on rename.
     pub geometry_revision: u64,
     pub provenance: DatumProvenance,
+    pub geometry_sha256: [u8; 32],
+    pub needs_recompute: bool,
+    pub used: std::sync::Arc<[u32]>,
+    pub rms_mm: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreeCylinderFit {
+    pub center_mm: [f64; 3],
+    pub axis: [f64; 3],
+    pub radius_mm: f64,
+    pub rms_mm: f64,
 }
 
 /// Where a datum plane came from.
@@ -739,6 +817,8 @@ pub enum DatumProvenance {
 /// Axis constraint of a cylinder fit (matrix rows 14/15).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AxisConstraint {
+    /// Project X, Y, Z (0, 1, 2), independent of local node rotation.
+    WorldAxis(u8),
     /// Cylinder axis perpendicular to a project datum plane.
     PerpendicularToDatum(DatumId),
     /// Cylinder axis parallel to the axis of a previous measurement.
@@ -905,6 +985,8 @@ pub struct CylinderMeasurementReport {
     /// Axis constraint this fit was computed under (matrix rows 14/15).
     /// `None` for free fits.
     pub axis_constraint: Option<AxisConstraint>,
+    /// On exactly the same ordered support; uncertainties describe this free fit.
+    pub free_fit: Option<FreeCylinderFit>,
     /// Constraint source changed after this fit — recompute needed before
     /// the figures are trusted again. Set by datum geometry changes
     /// (transitively along the dependency chain), never by renames.
@@ -1021,6 +1103,8 @@ pub struct ProjectSizes {
 pub struct AppStateSnapshot {
     /// Includes selection changes. Valid only for the active working cloud.
     pub active_cloud_revision: Option<u64>,
+    pub fusion_preview: Option<std::sync::Arc<FusionPreview>>,
+    pub active_oriented_import: bool,
     pub project_sizes: Option<ProjectSizes>,
     pub cloud_originals: Vec<CloudOriginalInfo>,
     pub timelines: Vec<ScanTimeline>,
@@ -1072,9 +1156,42 @@ pub struct AppStateSnapshot {
     /// Project datum planes of the session (matrix row 16). Renaming is
     /// display-only; geometry changes mark dependent measurements.
     pub datums: Vec<DatumPlane>,
+    pub datum_high_water: u64,
     /// Lightweight persisted-variant metadata for explicit current-project comparison.
     /// Frozen TSDF bytes are deliberately never published here.
     pub archived_variants: Vec<ArchivedVariantSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionRequest {
+    pub source: SceneNodeId,
+    pub epoch: u64,
+    /// Zero explicitly requests an oriented import, never a scan replay.
+    pub cursor: usize,
+    pub revision: u64,
+    /// Dimensions in mm; zero output raster means no thinning.
+    pub voxel: f32,
+    pub band: f32,
+    pub support: u16,
+    pub filter: bool,
+    pub raster: f32,
+    pub optimize: bool,
+    /// Huber residuals, not calibrated per-point uncertainty.
+    pub robust: bool,
+    /// At most one contribution per voxel per frame.
+    pub balance: bool,
+}
+#[derive(Debug, Clone)]
+pub struct FusionPreview {
+    pub request: FusionRequest,
+    pub cloud: std::sync::Arc<PointCloudBuffer>,
+    pub full: usize,
+    pub frames: usize,
+    pub bytes: usize,
+    pub rms: Option<f64>,
+    pub pairs: usize,
+    pub quality: f32,
+    pub evidence: [f32; 4],
 }
 
 /// A cube in reconstruction-local millimetres. `fine` distinguishes adaptive leaves.
@@ -1380,6 +1497,17 @@ pub struct MeshRecipe {
     pub artifact_residual: f32,
     pub hole_fill_max_perimeter_mm: f32,
     pub decimate_keep_ratio: f32,
+}
+
+/// In the part workflow edge_sharpness controls only the local rounding pass.
+/// Varying classification or snapping at the same time can move the same
+/// corner in opposite directions and cause discontinuous repair retries.
+pub fn derive_part_recipe(goals: &MeshGoals, voxel_mm: f32) -> MeshRecipe {
+    let mut recipe = derive_mesh_recipe(goals, voxel_mm);
+    recipe.edge_angle_deg = 34.;
+    recipe.sharpen_iterations = 0;
+    recipe.sharpen_max_snap_mm = 0.;
+    recipe
 }
 
 /// Derive the concrete reconstruction/repair recipe from the eight goal axes.

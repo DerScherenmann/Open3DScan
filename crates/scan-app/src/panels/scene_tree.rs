@@ -48,14 +48,15 @@ mod tests {
         }
         snap.datums.push(DatumPlane {
             id: DatumId(1), name: "Auflage".into(), node: SceneNodeId(1), source_revision: 0,
+            geometry_sha256: [0; 32], needs_recompute: false, used: Default::default(), rms_mm: 0.,
             point: [0.; 3], normal: [0., 0., 1.], geometry_revision: 0, provenance: DatumProvenance::Manual,
         });
         snap.precision_history.push(PrecisionRevision { recipe: Default::default(), result: Some(SceneNodeId(2)) });
-        let render = |right: bool| {
+        let render = |right: bool, de: bool| {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 if right {
-                    feature_tree(ui, &snap, &mut vec![]);
+                    feature_tree(ui, &snap, &mut vec![], de);
                 } else {
                     for n in &snap.scene { ui.push_id(n.id.0, |ui| node_details(ui, &snap, n, &mut vec![])); }
                 }
@@ -65,10 +66,13 @@ mod tests {
                 egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()), _ => None,
             }).collect::<Vec<_>>().join(" ")
         };
-        let features = render(true);
+        let features = render(true,true);
+        let english = render(true,false);
+        assert!(english.contains("Deviation") && english.contains("Bores") && !english.contains("Abweichung"));
+        assert!(features.contains("Abweichung") && features.contains("mm"),"{features}");
         assert!(features.contains("Auflage") && features.contains("Bohrungen"));
         assert!(!features.contains("Testnetz") && !features.contains("Filter"));
-        let left = render(false);
+        let left = render(false,true);
         assert_eq!(left.matches("Präzisionsfilter").count(), 1);
         assert!(!left.contains("Auflage"));
     }

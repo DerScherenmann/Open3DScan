@@ -11,6 +11,7 @@ use crate::app::ribbon::catalog::Tool;
 use crate::interaction::{MetrologyPickParams, SinglePickMode};
 use crate::ui_kit::{fields, primary_button};
 use serde_json::{Value, json};
+mod surface;
 
 pub struct MetrologyPanel {
     cylinder: MetrologyPickParams,
@@ -203,8 +204,9 @@ impl MetrologyPanel {
 
     pub(crate) fn cancel_operation(&mut self, tool: Tool, ctx: &mut PanelCtx<'_>) {
         match tool {
-            Tool::Cylinder if ctx.interaction.single_pick_mode == SinglePickMode::MetrologyCyl => {
-                ctx.interaction.single_pick_mode = SinglePickMode::None
+            Tool::Cylinder | Tool::Plane => {
+                ctx.interaction.surface=Default::default();
+                ctx.interaction.single_pick_mode = SinglePickMode::None;
             }
             Tool::Heatmap => self.reference = None,
             Tool::ImportCad => self.step_path.clear(),
@@ -241,25 +243,14 @@ impl MetrologyPanel {
         let snap = ctx.snap;
         match tool {
             Tool::Cylinder => {
-                let picking = ctx.interaction.single_pick_mode == SinglePickMode::MetrologyCyl;
-                let label = if picking {
-                    tr("Wandpunkt anklicken …", "Click a wall point …")
-                } else {
-                    tr("Zylinder aus Klick messen", "Measure cylinder from click")
-                };
-                if primary_button(ui, label, geometry_target(snap).is_some()).clicked() {
-                    ctx.interaction.single_pick_mode = if picking {
-                        SinglePickMode::None
-                    } else {
-                        SinglePickMode::MetrologyCyl
-                    };
-                }
-                Self::recipe_ui(ui, de, &mut self.cylinder);
-                ui.weak(tr(
-"Bohrungswand anklicken: Regionserweiterung und freier Gauß-Fit auf ungeglätteten Messpunkten. Ein fester Nenndurchmesser bleibt vom freien Fit getrennt.",
-"Click the bore wall to grow a region and fit a least-squares cylinder to unsmoothed points. The fixed nominal diameter stays separate from the free fit.",
-));
                 ctx.interaction.metrology_pick_params = self.cylinder;
+                surface::controls(ui,ctx,false,de);
+                Self::recipe_ui(ui, de, &mut self.cylinder);
+                ctx.interaction.metrology_pick_params = self.cylinder;
+            }
+            Tool::Plane => {
+                ctx.interaction.metrology_pick_params=Default::default();
+                surface::controls(ui,ctx,true,de);
             }
             Tool::Reports => {
                 Self::recipe_ui(ui, de, &mut self.refit);
@@ -306,7 +297,7 @@ impl MetrologyPanel {
                     "Align the active object to the 3-2-1 datum frame.",
                 ));
             }
-            Tool::Plane | Tool::Sphere | Tool::FitCylinder | Tool::Cone => {
+            Tool::Sphere | Tool::FitCylinder | Tool::Cone => {
                 ui.label(tr(
                     "Form an die Messpunkte des aktiven Objekts anpassen.",
                     "Fit the shape to the measured points of the active object.",
@@ -335,7 +326,7 @@ impl MetrologyPanel {
             ui,
             "cylinder_dimensions",
             tr("Erweiterte Einstellungen", "Advanced settings"),
-            true,
+            params.held_radius_mm.is_some() || params.window_inset_mm.is_some(),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut fixed = params.held_radius_mm.is_some();
@@ -399,6 +390,11 @@ impl MetrologyPanel {
         let label_free_fit = tr("freier Fit", "free fit");
         for (report_index, r) in reports {
             ui.separator();
+            ui.strong(crate::interaction::axis_name(ctx.snap,r.axis_constraint,de));
+            if let Some(f)=r.free_fit {
+                ui.label(format!("{} Ø {:.4} mm · RMS {:.4} → {:.4} mm",label_free_fit,2.*f.radius_mm,f.rms_mm,r.sigma_mm));
+                ui.small(tr("Modellunsicherheit gilt für den freien Fit.","Model uncertainty refers to the free fit."));
+            }
             let p = &mut self.refit;
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("Rezept laden", "Load recipe")).clicked() {

@@ -2,11 +2,15 @@
 //! used by both [`super::LiveScannerBackend`] and [`super::MockScannerBackend`].
 
 mod align;
+mod fusion;
+#[cfg(test)] mod fusion_tests;
+#[cfg(test)] mod solid_tests;
+#[cfg(test)] mod connectivity_tests;
 mod edit;
 mod features;
 #[cfg(test)]
 mod goal_stress_tests;
-mod mesh;
+pub(crate) mod mesh;
 mod metrology;
 mod originals;
 #[cfg(test)]
@@ -150,6 +154,7 @@ pub(crate) struct SceneSnapshot {
 /// Mutable scene store shared by both live and mock backends.
 #[derive(Default)]
 pub struct SceneStore {
+    pending_fusion: Option<fusion::Pending>,
     originals: originals::Originals,
     pub(crate) timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
@@ -374,6 +379,7 @@ impl SceneStore {
     }
 
     pub(crate) fn push_undo(&mut self, snap: SceneSnapshot, state: &mut AppStateSnapshot) {
+        metrology::refresh(self, state);
         self.undo_stack.push(snap);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
@@ -399,6 +405,7 @@ impl SceneStore {
         state: &mut AppStateSnapshot,
         events: &mut Vec<BackendEvent>,
     ) {
+        fusion::cancel(self, state);
         self.clouds = snap.clouds;
         self.originals = snap.originals;
         self.volumes = snap.volumes;
@@ -423,6 +430,7 @@ impl SceneStore {
         state.selected_archive_detail = snap.selected_archive_detail;
         state.archived_variants = snap.archived_variants;
         state.shading_mode = snap.shading_mode;
+        metrology::refresh(self, state);
         state.device.detected_markers = state.markers.len();
         state.device.total_points = state
             .scene

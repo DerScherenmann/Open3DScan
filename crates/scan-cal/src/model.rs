@@ -106,12 +106,45 @@ pub struct StereoFrameMapping {
     pub flip_x: bool,
 }
 
-/// Factory IMU bias and scale calibration.
+/// Factory IMU calibration (Orbbec/Raptor prop 4036 `OBIMUCalibrateParams`).
+///
+/// Biases are stored in factory units: accelerometer in g (9.80665 m/s²), gyroscope in deg/s.
+/// `imu_to_ir1` maps the IMU body frame to the IR1 (depth camera) frame.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ImuCalibration {
+    /// Per-axis accelerometer bias (g).
     pub accel_bias: [f64; 3],
+    /// Per-axis gyroscope bias (deg/s).
     pub gyro_bias: [f64; 3],
+    /// IMU -> IR1 (depth camera) rigid transform.
     pub imu_to_ir1: RigidTransform,
+    /// Time offset between camera and IMU timestamps (s), as stored in the factory blob.
+    pub timeshift_cam_to_imu: f64,
+}
+
+impl ImuCalibration {
+    const G: f64 = 9.80665;
+    const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
+
+    /// Apply factory accelerometer bias correction to a reading in m/s².
+    /// A default (zero-bias) calibration is a no-op.
+    pub fn correct_accel(&self, a_mps2: [f32; 3]) -> [f32; 3] {
+        [
+            (a_mps2[0] as f64 - Self::G * self.accel_bias[0]) as f32,
+            (a_mps2[1] as f64 - Self::G * self.accel_bias[1]) as f32,
+            (a_mps2[2] as f64 - Self::G * self.accel_bias[2]) as f32,
+        ]
+    }
+
+    /// Apply factory gyroscope bias correction to a reading in rad/s.
+    /// A default (zero-bias) calibration is a no-op.
+    pub fn correct_gyro(&self, g_rads: [f32; 3]) -> [f32; 3] {
+        [
+            (g_rads[0] as f64 - Self::DEG2RAD * self.gyro_bias[0]) as f32,
+            (g_rads[1] as f64 - Self::DEG2RAD * self.gyro_bias[1]) as f32,
+            (g_rads[2] as f64 - Self::DEG2RAD * self.gyro_bias[2]) as f32,
+        ]
+    }
 }
 
 /// Complete CR-Scan Raptor factory calibration set.
@@ -227,5 +260,31 @@ mod tests {
                 "lateral={lateral}: expected 300.0, got {d}"
             );
         }
+    }
+
+    #[test]
+    fn imu_correction_subtracts_factory_bias_in_physical_units() {
+        let cal = ImuCalibration {
+            accel_bias: [0.01, -0.02, 0.03], // g
+            gyro_bias: [1.0, -2.0, 3.0],     // deg/s
+            ..Default::default()
+        };
+        let a = cal.correct_accel([1.0, 2.0, 3.0]);
+        let g = 9.80665_f32;
+        assert!((a[0] - (1.0 - 0.01 * g)).abs() < 1e-4);
+        assert!((a[1] - (2.0 + 0.02 * g)).abs() < 1e-4);
+        assert!((a[2] - (3.0 - 0.03 * g)).abs() < 1e-4);
+        let r = std::f32::consts::PI / 180.0;
+        let w = cal.correct_gyro([0.1, 0.2, 0.3]);
+        assert!((w[0] - (0.1 - 1.0 * r)).abs() < 1e-6);
+        assert!((w[1] - (0.2 + 2.0 * r)).abs() < 1e-6);
+        assert!((w[2] - (0.3 - 3.0 * r)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_imu_calibration_is_noop() {
+        let cal = ImuCalibration::default();
+        assert_eq!(cal.correct_accel([1.5, -2.5, 9.8]), [1.5, -2.5, 9.8]);
+        assert_eq!(cal.correct_gyro([0.1, 0.2, -0.3]), [0.1, 0.2, -0.3]);
     }
 }

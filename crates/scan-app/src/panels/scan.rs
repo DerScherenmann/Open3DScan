@@ -803,6 +803,16 @@ impl ScanPanel {
                 match self.primary_mode {
                     PrimaryScanMode::BlueLight => {
                         if dev.scan_mode == ScanMode::BlueLaser7Line && dev.driver_id == "creality-raptor" {
+                            if self.use_markers && dev.tracking_mode == TrackingMode::Marker {
+                                let mut hybrid = dev.hybrid_tracking;
+                                let label = tr(de, "Hybridtracking · experimentell", "Hybrid tracking · experimental");
+                                if crate::ui_kit::fields::toggle(ui, &mut hybrid, label) && editable {
+                                    ctx.commands.push(UiCommand::Capture(CaptureCmd::SetHybridTracking(hybrid)));
+                                }
+                                if hybrid {
+                                    ui.small(tr(de, "Laserflächen prüfen die Rückkehr und überbrücken kurze Lücken mit mindestens zwei Markern.", "Laser surfaces check relocalization and bridge brief gaps with at least two markers."));
+                                }
+                            }
                             let mut marker_light = dev.blue_marker_light;
                             let mut mask = dev.blue_line_mask;
                             ui.label(tr(de, "Blaue Markerbeleuchtung · experimentell", "Blue marker light · experimental"));
@@ -1817,6 +1827,37 @@ impl ScanPanel {
         let dev = &ctx.snap.device;
         card(ui, |ui| {
             section_title(ui, tr(de, "Globale Markerkarte", "Global Marker Map"));
+            if dev.hybrid_tracking {
+                ui.small(format!("{} {} · {} {} · {} {}",
+                    tr(de, "Prüfungen", "Checks"), dev.hybrid_checks,
+                    tr(de, "Verworfen", "Rejected"), dev.hybrid_vetoes,
+                    tr(de, "Überbrückt", "Bridged"), dev.hybrid_bridges));
+            }
+            let rows = &dev.marker_assessments;
+            if !rows.is_empty() {
+                let trusted = rows.iter().filter(|row| row.trusted).count();
+                ui.label(format!("{} · {trusted} Trusted · {} Untrusted",
+                    tr(de, "Qualität", "Quality"), rows.len() - trusted));
+                ui.small(tr(de, "Live-Index, keine Messgenauigkeit. Details per Mauszeiger.", "Live score, not accuracy. Hover for details."));
+                egui::ScrollArea::vertical().id_salt("marker_quality").max_height(136.).show(ui, |ui| {
+                    for (i, row) in rows.iter().enumerate() {
+                        let score = row.score.map_or_else(|| "—".to_owned(), |v| format!("{v}/100"));
+                        let state = if row.trusted { "Trusted" } else { "Untrusted" };
+                        ui.label(format!("#{}   {score}   {state}", i + 1)).on_hover_ui(|ui| {
+                            ui.label(format!("{}: {} · {}: {}", tr(de, "Messungen", "Samples"), row.samples,
+                                tr(de, "Blickrichtungen", "Views"), row.views));
+                            for (label, value, unit) in [
+                                (tr(de, "Position", "Position"), row.position_rms_mm, "mm"),
+                                (tr(de, "Abstände", "Spacing"), row.spacing_rms_mm, "mm"),
+                                (tr(de, "Reprojektion", "Reprojection"), row.reprojection_rms_px, "px"),
+                            ] {
+                                let v = value.map_or_else(|| "—".to_owned(), |x| format!("{x:.3} {unit}"));
+                                ui.label(format!("{label} RMS: {v}"));
+                            }
+                        });
+                    }
+                });
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.markers_path)
                     .desired_width(ui.available_width()),
@@ -1869,6 +1910,35 @@ mod profile_sync_tests {
                 matches!(state, Scanning | Paused)
             );
             assert!(raw_enabled(state, true));
+        }
+    }
+
+    #[test]
+    fn hybrid_scan_labels_and_quality_in_both_languages() {
+        for de in [true, false] {
+            let mut snap = scan_api::AppStateSnapshot::default();
+            snap.device.scan_mode = ScanMode::BlueLaser7Line;
+            snap.device.tracking_mode = TrackingMode::Marker;
+            snap.device.session_state = ScanSessionState::Paused;
+            snap.device.marker_assessments.push(scan_api::MarkerAssessment {
+                trusted: false, score: Some(87), samples: 121, views: 3,
+                position_rms_mm: Some(0.25), spacing_rms_mm: Some(0.13), reprojection_rms_px: None,
+            });
+            let mut commands = Vec::new();
+            let mut panel = ScanPanel::default();
+            let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+                panel.ui(ui, &mut PanelCtx {
+                    snap: &snap, commands: &mut commands, fit_node: &mut None,
+                    selected_points: 0, interaction: &mut Default::default(),
+                }, Tool::CaptureSetup, de, &mut Default::default());
+            });
+            out.textures_delta.clear();
+            let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+            }).collect();
+            assert!(commands.is_empty());
+            assert!(labels.contains(&tr(de, "Hybridtracking · experimentell", "Hybrid tracking · experimental")));
+            assert!(labels.iter().any(|label| label.contains("87/100") && label.contains("Untrusted")));
         }
     }
 

@@ -8,7 +8,7 @@ use scan_api::{
     DatumPlane, DatumProvenance, LogLevel, MetrologyCmd, PointCloudBuffer, PrimitiveKind,
     SceneNode, SceneNodeKind, ShadingMode,
 };
-use scan_geom::gauss_fit::{self, Cylinder as FitCylinder, CylinderMeasurement, MeasureOptions};
+use scan_geom::gauss_fit::{self, CylinderMeasurement, MeasureOptions};
 use scan_slam::{editing, metrology};
 
 use super::{
@@ -51,6 +51,17 @@ fn collect_node_geometry64(store: &SceneStore, id: scan_api::SceneNodeId) -> Opt
 }
 
 pub(super) mod archive;
+mod constraints;
+mod support;
+pub(super) fn refresh(store: &SceneStore, state: &mut AppStateSnapshot) {
+    constraints::refresh(store, state);
+}
+fn validate_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > 4096 || name.chars().any(char::is_control) {
+        return Err("Ungültiger Ebenenname".into());
+    }
+    Ok(())
+}
 
 /// Patch size for `AddDatumFromSeed`: the nearest points to the seed form
 /// the plane fit region (matrix row 16 → row 1). Deterministic; ties break
@@ -117,60 +128,26 @@ fn record_cylinder_measurement(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
     events: &mut Vec<BackendEvent>,
-    target: scan_api::SceneNodeId,
-    revision: u64,
+    (target, revision): (scan_api::SceneNodeId, u64),
     m: &CylinderMeasurement,
-    opts: &MeasureOptions,
+    (opts, pair): (&MeasureOptions, Option<(AxisConstraint, scan_api::FreeCylinderFit)>),
     heatmap: bool,
 ) -> Result<(), String> {
     let geometry_sha256 = geometry_hash(store, target)?;
-    // Residual map: signed radial residual inside the region, 0 outside.
-    let mut in_region = vec![
-        false;
-        store
-            .clouds
-            .get(&target)
-            .map(|c| c.positions.len())
-            .or_else(|| store.meshes.get(&target).map(|mm| mm.positions.len()))
-            .unwrap_or(0)
-    ];
-    for &i in &m.region {
-        if (i as usize) < in_region.len() {
-            in_region[i as usize] = true;
-        }
-    }
     // Archived variants keep their historical deviation untouched; the
     // measurement itself (report + log) is still recorded.
     if heatmap && !super::precision::protected(state, target) && store.require_editable_result(target).is_ok() {
-        let cyl = FitCylinder {
-            point: m.cylinder.point,
-            axis: m.cylinder.axis,
-            radius_mm: m.cylinder.radius_mm,
-        };
-        let pts: Vec<[f64; 3]> = if let Some(c) = store.clouds.get(&target) {
-            c.positions
-                .iter()
-                .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-                .collect()
-        } else if let Some(mm) = store.meshes.get(&target) {
-            mm.positions
-                .iter()
-                .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let devs: Vec<f32> = pts
-            .iter()
-            .zip(&in_region)
-            .map(|(p, &inside)| {
-                if inside {
-                    gauss_fit::cylinder_residual(*p, &cyl) as f32
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+        // Only the legacy heatmap needs a dense buffer. Do not copy the full
+        // scan into f64 again or allocate a membership mask for overlays.
+        let pts = store.clouds.get(&target).map(|c| &c.positions)
+            .or_else(|| store.meshes.get(&target).map(|mesh| &mesh.positions))
+            .ok_or("Messquelle fehlt")?;
+        let mut devs = vec![0.0; pts.len()];
+        for &i in &m.region {
+            let i = i as usize;
+            let p = pts.get(i).ok_or("Messpunkt fehlt")?;
+            devs[i] = gauss_fit::cylinder_residual(p.map(f64::from), &m.cylinder) as f32;
+        }
         if let Some(c_arc) = store.clouds.get_mut(&target) {
             let c = Arc::make_mut(c_arc);
             c.deviation_mm = Some(devs);
@@ -213,7 +190,8 @@ fn record_cylinder_measurement(
         radius_uncertainty_mm: m.uncertainty.radius_mm,
         fit_condition: m.uncertainty.condition,
         poorly_determined: m.uncertainty.poorly_determined,
-        axis_constraint: None,
+        axis_constraint: pair.map(|v| v.0),
+        free_fit: pair.map(|v| v.1),
         needs_recompute: false,
     };
     let held_note = match (report.held_radius_mm, report.free_radius_mm) {
@@ -298,6 +276,30 @@ pub fn handle_metrology_cmd(
     events: &mut Vec<BackendEvent>,
     cmd: MetrologyCmd,
 ) -> Result<(), String> {
+    let mut surface = None;
+    let (cmd, binding) = match cmd {
+        MetrologyCmd::FitSurface {target,project_epoch,revision,seeds,automatic,plane,constraint,sigma_factor,held_radius_mm,window_inset_mm} => {
+            if state.project_epoch != project_epoch || seeds.is_empty() || seeds.len()>32 || automatic>16
+                || seeds.iter().flatten().any(|v| !v.is_finite()) || !(0.0..=6.).contains(&sigma_factor)
+                || held_radius_mm.is_some_and(|r| !r.is_finite() || r<=0.)
+                || window_inset_mm.is_some_and(|w| w.iter().any(|v| !v.is_finite() || *v<0.)) {
+                return Err("Ungültiger Messauftrag oder Projekt gewechselt".into());
+            }
+            let seed_mm=seeds[0];
+            surface=Some((seeds,automatic,revision));
+            if plane {
+                let name=format!("Ebene {}",state.datum_high_water.saturating_add(1));
+                (MetrologyCmd::AddDatumFromSeed {target,seed_mm,name},None)
+            } else {
+                (MetrologyCmd::FitCylinderFromPoint {target,seed_mm,sigma_factor,held_radius_mm,window_inset_mm},constraint)
+            }
+        }
+        MetrologyCmd::FitConstrainedCylinderFromPoint { target, project_epoch, seed_mm, sigma_factor, held_radius_mm, window_inset_mm, constraint } => {
+            if project_epoch != state.project_epoch { return Err("Projekt gewechselt".into()); }
+            (MetrologyCmd::FitCylinderFromPoint { target, seed_mm, sigma_factor, held_radius_mm, window_inset_mm }, Some(constraint))
+        }
+        cmd => (cmd, None),
+    };
     let precision_pick = matches!(cmd, MetrologyCmd::PickPrecision { .. });
     let cmd = if let MetrologyCmd::PickPrecision { target, project_epoch, seed_mm } = cmd {
         if project_epoch != state.project_epoch || !store.clouds.contains_key(&target)
@@ -308,7 +310,7 @@ pub fn handle_metrology_cmd(
         MetrologyCmd::FitCylinderFromPoint { target, seed_mm, sigma_factor: 0., held_radius_mm: None, window_inset_mm: None }
     } else { cmd };
     match cmd {
-        MetrologyCmd::PickPrecision { .. } => unreachable!(),
+        MetrologyCmd::PickPrecision { .. } | MetrologyCmd::FitConstrainedCylinderFromPoint { .. } | MetrologyCmd::FitSurface { .. } => unreachable!(),
         MetrologyCmd::ImportCadStep(path) => {
             push_log(
                 state,
@@ -328,7 +330,7 @@ pub fn handle_metrology_cmd(
                 match gauss_fit::measure_cylinder_on_indices(&pts, &normals, &indices, &opts) {
                     Ok(m) => {
                         record_cylinder_measurement(
-                            store, state, events, target, revision, &m, &opts, true,
+                            store, state, events, (target, revision), &m, (&opts, None), false,
                         )?;
                     }
                     Err(e) => {
@@ -409,10 +411,13 @@ pub fn handle_metrology_cmd(
             {
                 return Err("Ungültige Quellzuordnung".into());
             }
-            let opts = measure_options(sigma_factor, held_radius_mm, window_inset_mm);
-            let m = gauss_fit::measure_cylinder_on_indices(&pts, &normals, &report.region, &opts)
+            let link = report.axis_constraint;
+            let opts = measure_options(sigma_factor, held_radius_mm.filter(|_| link.is_none()), window_inset_mm);
+            let mut m = gauss_fit::measure_cylinder_on_indices(&pts, &normals, &report.region, &opts)
                 .map_err(|e| e.reason().to_string())?;
-            record_cylinder_measurement(store, state, events, target, revision, &m, &opts, true)?;
+            refresh(store, state);
+            let pair = constraints::constrain(state, target, &pts, &mut m, link, held_radius_mm)?;
+            record_cylinder_measurement(store, state, events, (target, revision), &m, (&opts, pair), false)?;
         }
         MetrologyCmd::FitCylinderFromPoint {
             target,
@@ -437,11 +442,24 @@ pub fn handle_metrology_cmd(
                 })
                 .map(|(i, _)| i as u32)
                 .ok_or_else(|| "Target node has no points".to_string())?;
-            let opts = measure_options(sigma_factor, held_radius_mm, window_inset_mm);
-            match gauss_fit::measure_cylinder_from_seed(&pts, &normals, seed, &opts) {
-                Ok(m) => {
-                    record_cylinder_measurement(store, state, events, target, revision, &m, &opts, !precision_pick)?;
+            if seed_mm.iter().any(|v| !v.is_finite()) || pts.len() != normals.len() { return Err("Ungültiger Startpunkt oder fehlende Normalen".into()); }
+            let opts = measure_options(sigma_factor, held_radius_mm.filter(|_| binding.is_none()), window_inset_mm);
+            let fit = if let Some((seeds,automatic,rev))=&surface {
+                if *rev!=revision { return Err("Messquelle geändert".into()); }
+                if seeds.len()==1 && *automatic==0 {
+                    gauss_fit::measure_cylinder_from_seed(&pts,&normals,seed,&opts)
+                } else {
+                    let indices=support::select(&pts,&normals,seeds,*automatic,false)?;
+                    gauss_fit::measure_cylinder_on_indices(&pts,&normals,&indices,&opts)
                 }
+            } else { gauss_fit::measure_cylinder_from_seed(&pts, &normals, seed, &opts) };
+            match fit {
+                Ok(mut m) => {
+                    if binding.is_some() { refresh(store, state); }
+                    let pair = constraints::constrain(state, target, &pts, &mut m, binding, held_radius_mm)?;
+                    record_cylinder_measurement(store, state, events, (target, revision), &m, (&opts, pair), !precision_pick && surface.is_none())?;
+                }
+                Err(e) if surface.is_some() => return Err(e.reason()),
                 Err(e) => {
                     push_log(
                         state,
@@ -467,13 +485,26 @@ pub fn handle_metrology_cmd(
                     + (p[1] - f64::from(seed_mm[1])).powi(2)
                     + (p[2] - f64::from(seed_mm[2])).powi(2)
             };
-            let mut order: Vec<u32> = (0..pts.len() as u32).collect();
-            order.sort_by(|&a, &b| d2(&pts[a as usize]).total_cmp(&d2(&pts[b as usize])));
-            order.truncate(DATUM_PATCH_POINTS);
+            let mut order=if let Some((seeds,automatic,rev))=surface {
+                if rev!=revision { return Err("Messquelle geändert".into()); }
+                support::select(&pts,&_normals,&seeds,automatic,true)?
+            } else {
+                let mut order: Vec<u32> = (0..pts.len() as u32).collect();
+                order.sort_by(|&a, &b| d2(&pts[a as usize]).total_cmp(&d2(&pts[b as usize])));
+                order.truncate(DATUM_PATCH_POINTS);
+                order
+            };
             let (plane, _stats) =
                 gauss_fit::fit_plane(&pts, &order).map_err(|e| e.reason().to_string())?;
-            let id = DatumId(state.datums.iter().map(|d| d.id.0).max().unwrap_or(0) + 1);
+            validate_name(&name)?;
+            if state.datums.iter().any(|d| d.name.trim() == name.trim()) { return Err("Ebenenname bereits vergeben".into()); }
+            if seed_mm.iter().any(|v| !v.is_finite()) || plane.normal.iter().chain(&plane.point).any(|x| !x.is_finite()) { return Err("Ungültige Ebene".into()); }
+            let geometry_sha256 = geometry_hash(store, target)?;
+            let id = DatumId(state.datum_high_water.checked_add(1).ok_or("Keine freie Ebenen-ID")?);
+            state.datum_high_water = id.0;
+            order.sort_unstable();
             state.datums.push(DatumPlane {
+                geometry_sha256, needs_recompute: false, used: Arc::from(order.as_slice()), rms_mm: _stats.rms_mm,
                 id,
                 name: name.clone(),
                 node: target,
@@ -494,6 +525,8 @@ pub fn handle_metrology_cmd(
             );
         }
         MetrologyCmd::RenameDatum { datum, name } => {
+            validate_name(&name)?;
+            if state.datums.iter().any(|d| d.id != datum && d.name.trim() == name.trim()) { return Err("Ebenenname bereits vergeben".into()); }
             let d = state
                 .datums
                 .iter_mut()
@@ -517,10 +550,14 @@ pub fn handle_metrology_cmd(
                 .iter_mut()
                 .find(|d| d.id == datum)
                 .ok_or_else(|| format!("Datum {datum:?} nicht gefunden"))?;
+            if point.iter().any(|v| !v.is_finite()) { return Err("Ungültiger Ebenenpunkt".into()); }
+            if d.point == point && d.normal == unit { return Ok(()); }
+            d.geometry_revision = d.geometry_revision.checked_add(1).ok_or("Revision erschöpft")?;
             d.point = point;
             d.normal = unit;
-            // Geometry change: bumps the revision; a rename never lands here.
-            d.geometry_revision += 1;
+            d.provenance = DatumProvenance::Manual;
+            d.used = Default::default();
+            d.rms_mm = 0.;
             let marked = mark_datum_dependents_stale(state, datum);
             if marked > 0 {
                 push_log(

@@ -1,6 +1,8 @@
 //! RAPTCYL1 payload: little-endian scalars and ordered source indices. Keep
 //! historical results even after editing the source; guard replay separately.
 use scan_api::{CylinderMeasurementReport as Report, SceneNodeId};
+mod graph;
+pub(crate) use graph::{decode_graph, encode_graph};
 use scan_io::project::MAX_CYLINDER_BYTES;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -162,6 +164,7 @@ pub(crate) fn decode(mut data: &[u8]) -> Result<Vec<Report>, String> {
             held_radius_mm: held.then_some(radius_mm),
             // RAPTCYL1 predates datum and axis dependencies.
             axis_constraint: None,
+            free_fit: None,
             needs_recompute: false,
             axis_uncertainty_deg,
             radius_uncertainty_mm,

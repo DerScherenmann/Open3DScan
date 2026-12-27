@@ -39,7 +39,7 @@ impl MeshPanel {
         match tool {
             Tool::Generate => {
                 json!({"resolution":resolution(self.resolution_mode),"gap":gap,"gap_mm":self.gap_mm,
-                "goals":std::array::from_fn::<_,8,_>(|i|self.goals.get(i)),
+                "solid":self.watertight,"main_only":self.main_only,"goals":std::array::from_fn::<_,8,_>(|i|self.goals.get(i)),
                 "method":match self.method {ReconstructionMethod::SurfaceNets=>"surface_nets",ReconstructionMethod::DualContouring=>"dual_contouring"},
                 "topology":match self.topology {MeshOutputTopology::Triangles=>"triangles",MeshOutputTopology::Quads=>"quads"}})
             }
@@ -73,7 +73,9 @@ impl MeshPanel {
     fn restore_checked(&mut self, tool: Tool, v: &Value) -> Option<()> {
         let fields = v.as_object()?;
         let expected = self.parameters(tool);
-        if fields.len() != expected.as_object()?.len()
+        let legacy = tool == Tool::Generate && !fields.contains_key("solid");
+        let all_parts = tool == Tool::Generate && !fields.contains_key("main_only");
+        if fields.len() + usize::from(legacy) + usize::from(all_parts) != expected.as_object()?.len()
             || fields.keys().any(|key| expected.get(key).is_none())
         {
             return None;
@@ -97,6 +99,8 @@ impl MeshPanel {
         // Evaluate each complete RHS before updating any of the draft fields.
         match tool {
             Tool::Generate => {
+                let solid = if legacy { false } else { v["solid"].as_bool()? };
+                let main_only = if all_parts { false } else { v["main_only"].as_bool()? };
                 let mut goals = MeshGoals::default();
                 let axes = v["goals"].as_array()?;
                 if axes.len() != 8 {
@@ -118,6 +122,8 @@ impl MeshPanel {
                 (self.resolution_mode, (self.gap_mode, self.gap_mm)) =
                     (parse_resolution(&v["resolution"])?, gap()?);
                 self.goals = goals;
+                self.watertight = solid;
+                self.main_only = main_only;
                 self.method = method;
                 self.topology = topology;
             }

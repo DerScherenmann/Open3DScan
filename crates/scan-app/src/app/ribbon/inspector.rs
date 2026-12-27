@@ -89,7 +89,11 @@ impl RaptorStudioApp {
         }
         match t {
             Base => self.interaction.single_pick_mode = SinglePickMode::CoordThreePoint,
-            Cylinder => self.interaction.single_pick_mode = SinglePickMode::MetrologyCyl,
+            Cylinder | Plane => {
+                self.interaction.surface = Default::default();
+                self.interaction.surface.plane = t == Plane;
+                self.interaction.single_pick_mode = SinglePickMode::MetrologyCyl;
+            }
             Manual => self.interaction.hole_tool.active = true,
             _ => {}
         }
@@ -205,7 +209,7 @@ impl RaptorStudioApp {
         let floating = self.settings.saved.floating_tools;
         let mut contents = |ui: &mut Ui| {
             // A release over Apply must still refer to the step shown on pointer-down.
-            let step = if t == Balance {
+            let step = if matches!(t, Balance | FusionCloud) {
                 crate::panels::edit::balance_timeline(s).map(|timeline| timeline.cursor)
             } else {
                 None

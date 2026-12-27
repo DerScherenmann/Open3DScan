@@ -182,7 +182,10 @@ impl ViewportPane {
                 | SceneNodeKind::FittedPrimitive
                 | SceneNodeKind::CrossSection => {
                     let preview = snap.timeline_preview.as_ref().filter(|(id,_)| *id == node.id);
-                    if let Some(pc) = preview.map(|(_,pc)|pc.as_ref()).or_else(||backend.point_cloud_buffer(node.id)) {
+                    let fusion = snap.fusion_preview.as_ref().filter(|p| p.request.source == node.id);
+                    if let Some(pc) = preview.map(|(_,pc)|pc.as_ref())
+                        .or_else(|| fusion.map(|p| p.cloud.as_ref()))
+                        .or_else(|| backend.point_cloud_buffer(node.id)) {
                         renderer.sync_point_cloud(&rs.device, &rs.queue, node.id, pc);
                         items.push(RenderItem {
                             id: node.id,

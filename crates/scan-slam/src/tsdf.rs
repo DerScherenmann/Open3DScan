@@ -3,6 +3,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub mod adaptive_topology;
+mod cloud_support;
 mod composite;
 pub mod live_adaptive;
 #[cfg(test)]
@@ -726,6 +727,29 @@ impl TsdfVolume {
         colors: Option<&[[u8; 3]]>,
         pose: &Pose3,
     ) {
+        let _ = self.integrate_points_with_progress(
+            points_local,
+            normals_local,
+            colors,
+            pose,
+            &mut |_| true,
+        );
+    }
+
+    /// Cancellable [`integrate_points`](Self::integrate_points).
+    ///
+    /// `progress` is invoked with the index of the last processed point every 4096 points;
+    /// returning `false` aborts the integration. Points already integrated stay integrated
+    /// (the volume remains a valid partial fusion). Returns `true` when fully integrated,
+    /// `false` when cancelled.
+    pub fn integrate_points_with_progress(
+        &mut self,
+        points_local: &[[f64; 3]],
+        normals_local: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        pose: &Pose3,
+        progress: &mut dyn FnMut(usize) -> bool,
+    ) -> bool {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let vs = self.voxel_size_mm as f64;
@@ -736,6 +760,9 @@ impl TsdfVolume {
         let band_steps = (trunc * inv_vs).ceil() as i32;
 
         for (idx, (p_loc, n_loc)) in points_local.iter().zip(normals_local.iter()).enumerate() {
+            if idx > 0 && idx % 4096 == 0 && !progress(idx) {
+                return false;
+            }
             let pw = pose.transform_point(*p_loc);
             let nw = pose.transform_normal(*n_loc);
             let col = colors.map(|c| c[idx]).unwrap_or([200, 210, 220]);
@@ -788,6 +815,7 @@ impl TsdfVolume {
                 }
             }
         }
+        true
     }
 
     /// Directly integrate world-space oriented points without intermediate 125× sample buffers.
@@ -869,7 +897,37 @@ impl TsdfVolume {
         sigmas_mm: Option<&[f32]>,
         truncation_voxels: f32,
         weighting: &FusionWeighting,
+        report: Option<&mut SplatReport>,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_inner(points, normals, colors, view_dirs, sigmas_mm,
+            truncation_voxels, weighting, report, false)
+    }
+
+    /// One offline surface, not a series of independent observations. Vary
+    /// only the footprint in the tangent plane, never the metric SDF band.
+    pub fn integrate_oriented_cloud(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        truncation_voxels: f32,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_inner(points, normals, colors, None, None,
+            truncation_voxels, &FusionWeighting::UNIFORM, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_frame_inner(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
         mut report: Option<&mut SplatReport>,
+        oriented_cloud: bool,
     ) -> Result<(), TsdfIntegrationError> {
         let trunc = self.validate_world_integration(
             points,
@@ -892,8 +950,7 @@ impl TsdfVolume {
         let inv_vs = 1.0 / vs;
         let trunc = f64::from(self.trunc_dist_mm);
         let inv_trunc = 1.0 / trunc;
-        let r_tan2 = (vs * 1.25) * (vs * 1.25);
-        let band_steps = (trunc * inv_vs).ceil() as i32;
+        let footprints = oriented_cloud.then(|| cloud_support::footprints(points, normals, vs));
         let sigma_ref2 = f64::from(weighting.sigma_ref_mm) * f64::from(weighting.sigma_ref_mm);
         let sigma_min2 = (f64::from(weighting.sigma_ref_mm) * 1e-3).powi(2);
         let robust = weighting.mode;
@@ -913,6 +970,12 @@ impl TsdfVolume {
             {
                 continue;
             }
+            let footprint = footprints.as_ref()
+                .map_or(cloud_support::Footprint::round(vs * 1.25), |r| r[idx]);
+            let radius = footprint.radius;
+            let r_tan2 = radius * radius;
+            let reach = if radius > vs * 1.25 { trunc.hypot(radius) } else { trunc };
+            let band_steps = (reach * inv_vs).ceil() as i32;
             let sigma_i = sigmas_mm
                 .and_then(|s| s.get(idx))
                 .copied()
@@ -944,7 +1007,10 @@ impl TsdfVolume {
                         if signed_d.abs() > trunc {
                             continue;
                         }
-                        let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
+                        let mut d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
+                        if oriented_cloud {
+                            d_perp2 += dot(footprint.along, [vx, vy, vz]).powi(2);
+                        }
                         if d_perp2 > r_tan2 && !covers_hit_cell(vs, vx, vy, vz) {
                             continue;
                         }

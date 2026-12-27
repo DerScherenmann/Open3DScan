@@ -108,8 +108,19 @@ fn density_balance_preserves_cleanup_and_alignment_after_reopen() {
     assert!(!path.exists());
     b.send_inner(UiCommand::Project(ProjectCmd::SaveProject(path.clone()))).unwrap();
     b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(path.clone()))).unwrap();
+    let mut demo = crate::MockScannerBackend::new();
+    demo.send(UiCommand::Project(ProjectCmd::OpenProject(path.clone()))).unwrap();
     std::fs::remove_file(path).unwrap();
     assert!(b.send_inner(run(epoch)).is_err());
+    demo.send(run(demo.snapshot().project_epoch)).unwrap();
+    assert_eq!(demo.point_cloud_buffer(demo.snapshot().active_node.unwrap()).unwrap().positions, aligned.positions);
+    let r = scan_api::FusionRequest { source: id, epoch:b.state.project_epoch, cursor:6,
+        revision:b.store.clouds[&id].revision, voxel:0.5, band:1., support:1, filter:false,
+        raster:0., optimize:false, robust:false, balance:false };
+    b.send_inner(UiCommand::Mesh(scan_api::MeshCmd::FusionPreview(r, Default::default()))).unwrap();
+    let p = b.snapshot().fusion_preview.unwrap();
+    assert!(p.cloud.positions.iter().all(|v| v[1] > 15.));
+    b.send_inner(UiCommand::Mesh(scan_api::MeshCmd::FusionCancel)).unwrap();
     assert!(b.store.sources_for(id)[0].volume.lock().unwrap().metric_noise_enabled());
     b.send_inner(run(b.state.project_epoch)).unwrap();
     let result = b.state.active_node.unwrap();

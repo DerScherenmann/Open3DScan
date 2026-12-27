@@ -76,6 +76,7 @@ fn split_branches(data: &[u8]) -> Result<(Vec<Arc<[u8]>>, &[u8]), String> {
 const HUBER: &str = "measured-tsdf/1:huber:";
 
 pub(super) fn recipe_owner(bytes: &[u8]) -> Option<SceneNodeId> {
+    if let Some(id) = super::fusion::owner(bytes) { return Some(id); }
     let end = bytes.iter().take(128).position(|&b| b == b'\n')?;
     let (version, id, _, _): (String, u64, u32, usize) =
         serde_json::from_slice(&bytes[..end]).ok()?;
@@ -462,6 +463,7 @@ pub fn handle_project_cmd(
             store.extract_selection(state, events, node, epoch, revision)?;
         }
         ProjectCmd::NewProject => {
+            super::fusion::cancel(store,state);
             let epoch = state
                 .project_epoch
                 .checked_add(1)
@@ -491,6 +493,8 @@ pub fn handle_project_cmd(
             state.archived_variants.clear();
             state.capture_integrity_report = None;
             state.cylinder_measurements.clear();
+            state.datums.clear();
+            state.datum_high_water = 0;
             state.precision_history.clear();
             state.feature_maps.clear();
             state.feature_meshes.clear();
@@ -646,6 +650,7 @@ pub fn handle_project_cmd(
                 }
             }
             let mut capture_metadata = if compact { Default::default() } else { metadata_for_save(store, state)? };
+            super::metrology::refresh(store, state);
             capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
             absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
             if let ProjectCmd::EstimateProject { request, .. } = cmd {
@@ -858,7 +863,7 @@ pub fn handle_project_cmd(
             let (branches, history) = split_branches(&metadata.cylinders)?;
             validate_recipes(&proj.nodes, &branches)?;
             let (features, measurements) = super::features::archive::decode(history, &proj.nodes, &pool.aliases)?;
-            (state.cylinder_measurements, state.precision_history) =
+            (state.datum_high_water, state.datums, state.cylinder_measurements, state.precision_history) =
                 super::precision::decode(measurements)?;
             (state.feature_maps, state.feature_meshes) = features;
             state.precision_preview = None;
@@ -981,6 +986,7 @@ pub fn handle_project_cmd(
                 });
                 events.push(BackendEvent::NodeUpdated(id));
             }
+            super::metrology::refresh(store, state);
             store.next_id = store.next_id.max(next_node);
             store.merged_sources = reconstruction;
             // Legacy and compact files provide a baseline, never proof of a raw scan.
@@ -1007,6 +1013,7 @@ pub fn handle_project_cmd(
                 .sum();
             store.color_keyframes = metadata.color_keyframes;
             store.branch_recipes = branches;
+            super::fusion::cancel(store,state);
             store.capture_dependencies = metadata
                 .dependencies
                 .into_iter()
@@ -1132,6 +1139,23 @@ pub fn handle_project_cmd(
             );
         }
 
+        ProjectCmd::ExportNode { target, format: ExportFormat::StepSolid, path } => {
+            let mesh = store.meshes.get(&target).ok_or("STEP benötigt ein Netz")?;
+            let mut faces = mesh.indices.clone();
+            for &[a,b,c,d] in mesh.quad_indices.as_deref().unwrap_or_default() {
+                faces.extend([[a,b,c],[a,c,d]]);
+            }
+            let volume = scan_geom::solid::validate(&mesh.positions, &faces)?;
+            // Validate before touching the destination and atomically replace it only on success.
+            let tmp = path.with_file_name(format!(".open3dscan-{}-{}.step.tmp", std::process::id(), scan_driver::monotonic_us()));
+            let file = File::create_new(&tmp).map_err(|e| e.to_string())?;
+            if let Err(e) = scan_io::step::write_solid(BufWriter::new(file), &mesh.positions, &faces)
+                .and_then(|_| std::fs::rename(&tmp, &path)) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(format!("STEP: {e}"));
+            }
+            push_log(state, events, LogLevel::Info, format!("STEP Solid · {volume:.3} mm³ · {}", path.display()));
+        }
         ProjectCmd::ExportNode {
             target,
             format,
@@ -1140,6 +1164,7 @@ pub fn handle_project_cmd(
             let file = File::create(&path).map_err(|e| format!("Export create failed: {e}"))?;
             let writer = BufWriter::new(file);
             match format {
+                ExportFormat::StepSolid => unreachable!(),
                 ExportFormat::Ply => {
                     if let Some(cloud) = store.clouds.get(&target) {
                         let cols: Vec<[u8; 3]> = cloud

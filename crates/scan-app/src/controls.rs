@@ -70,7 +70,7 @@ pub(crate) enum Action {
 use Action::*;
 const ACTIONS: &[(Action, &str, &str, &str, &str)] = &[
     (Scan, "scan", "Scan", "Scan", "1"),
-    (Edit, "edit", "Bearbeiten", "Edit", "2"),
+    (Edit, "edit", "Cloud", "Cloud", "2"),
     (Align, "align", "Ausrichten", "Align", "3"),
     (Mesh, "mesh", "Netz", "Mesh", "4"),
     (Texture, "texture", "Textur", "Texture", "5"),

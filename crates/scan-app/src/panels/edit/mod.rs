@@ -5,6 +5,7 @@
 
 mod cleanup;
 mod floor_removal;
+mod fusion;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 pub struct EditPanel {
+    fusion: fusion::FusionTool,
     floor_removal: FloorRemovalTool,
     cleanup: CleanupTool,
     pick_target: Option<(u64, SceneNodeId)>,
@@ -94,6 +96,10 @@ fn number(value: &Value, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
 }
 
 impl EditPanel {
+    pub(crate) fn show_fusion(&self, snap: &scan_api::AppStateSnapshot) -> bool {
+        self.fusion.visible(snap)
+    }
+
     pub(crate) fn needs_subcloud(tool: Tool) -> bool {
         use Tool::*;
         matches!(tool, Generate | Reconstruct | Features | Precision | Deviation
@@ -120,6 +126,7 @@ impl EditPanel {
         match tool {
             Tool::Outliers => json!({"std_ratio": self.cleanup.std_ratio}),
             Tool::Balance => json!({"cap": self.cleanup.density_cap}),
+            Tool::FusionCloud => self.fusion.parameters(),
             Tool::Islands => json!({"min_ratio": self.cleanup.min_ratio}),
             Tool::Quality => json!({"min_quality": self.cleanup.min_quality}),
             Tool::Floor => self.floor_removal.parameters(),
@@ -132,6 +139,7 @@ impl EditPanel {
             return false;
         };
         let (key, range, field) = match tool {
+            Tool::FusionCloud => return self.fusion.restore(v),
             Tool::Balance => {
                 let Some(cap) = v["cap"].as_u64().and_then(|n| u8::try_from(n).ok()) else {
                     return false;
@@ -180,6 +188,9 @@ impl EditPanel {
         tool: Tool,
         de: bool,
     ) {
+        if tool == Tool::FusionCloud {
+            return self.fusion.ui(ui, ctx, de);
+        }
         let Ok(node) = action_target(ctx.snap, SceneNodeKind::PointCloud) else {
             ui.label(tr(
                 de,
@@ -312,6 +323,10 @@ impl EditPanel {
     }
 
     pub(crate) fn cancel_operation(&mut self, tool: Tool, ctx: &mut PanelCtx<'_>) {
+        if tool == Tool::FusionCloud {
+            self.fusion.cancel(ctx);
+            return;
+        }
         match tool {
             Tool::Outliers | Tool::Islands | Tool::Quality => self.cleanup.cancel(ctx),
             Tool::Floor => floor_removal::clear(ctx),

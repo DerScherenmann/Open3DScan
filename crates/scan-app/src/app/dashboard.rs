@@ -1,4 +1,4 @@
-//! Startup only: no open scene to replace and no scanner transport.
+//! Start screen and reversible project picker. No scanner transport.
 mod library;
 mod thumbnail;
 
@@ -17,6 +17,9 @@ pub(super) struct Dashboard {
     ready: bool,
     query: String,
     opening: Option<u64>,
+    origin: Option<(WorkflowStage, u64)>,
+    current: Option<PathBuf>,
+    confirm: Option<PathBuf>,
 }
 struct Card {
     file: library::Entry,
@@ -24,11 +27,53 @@ struct Card {
 }
 enum Intent {
     Scan,
+    Back,
     Browse,
     Open(PathBuf),
 }
 
 impl RaptorStudioApp {
+    pub(super) fn can_open_switcher(&self, snap: &AppStateSnapshot) -> bool {
+        !capture_active(snap)
+            && snap.active_job.is_none()
+            && self.dashboard.is_none()
+            && self.project_dialog.is_none()
+            && !self.export_panel.dialog_open()
+            && !self.settings.open
+            && !self.wizard.open
+            && !self.preset_modal()
+    }
+
+    pub(super) fn open_switcher(&mut self, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>) {
+        if !self.can_open_switcher(snap) {
+            return;
+        }
+        let origin = self.stage;
+        // Keep Studio and Export intact behind the picker. Only Scan needs
+        // a real transition to suspend physical Start before showing it.
+        if origin == WorkflowStage::Scan {
+            self.set_stage(WorkflowStage::Export, snap, commands);
+            if self.stage == WorkflowStage::Scan {
+                return;
+            }
+        }
+        self.dashboard = Some(Dashboard {
+            origin: Some((origin, snap.project_epoch)),
+            current: snap.project_path.as_deref().map(library::document_path),
+            ..Default::default()
+        });
+    }
+
+    fn return_to_project(&mut self, snap: &AppStateSnapshot) {
+        if let Some((stage, _)) = self.dashboard.as_ref().and_then(|d| d.origin) {
+            if stage == WorkflowStage::Scan {
+                self.enter_scan(snap);
+            } else {
+                self.dashboard = None;
+            }
+        }
+    }
+
     /// Paired with WorkerBackend::for_dashboard in native startup. Use a
     /// non-Scan destination under the start screen until the user navigates.
     pub fn with_dashboard(mut self) -> Self {
@@ -75,26 +120,28 @@ impl RaptorStudioApp {
             return false;
         }
         let home = self.dashboard.as_mut().unwrap();
-        if let Some(epoch) = home.opening
-            && snap.active_job.is_none()
-        {
-            home.opening = None;
-            // Never dismiss on mere enqueue, or on a failed open.
-            if snap.project_epoch != epoch {
-                self.dashboard = None;
-                if snap.scene.iter().any(|n| {
-                    (n.kind == SceneNodeKind::PointCloud && n.vertex_count > 0)
-                        || (n.kind == SceneNodeKind::Mesh && n.triangle_count > 0)
-                }) {
-                    self.set_stage(WorkflowStage::Edit, snap, &mut Vec::new());
-                    if let Some(id) = snap.active_node {
-                        self.viewport.fit_node(snap, id);
-                    }
-                }
-                return false;
+        // Never dismiss on mere enqueue, or on a failed open. An externally
+        // replaced document also invalidates any pending confirmation.
+        let epoch = home.opening.or(home.origin.map(|(_, epoch)| epoch));
+        if snap.active_job.is_none() && epoch.is_some_and(|epoch| snap.project_epoch != epoch) {
+            self.dashboard = None;
+            self.project_dialog = None;
+            let editable = snap.scene.iter().any(|n| {
+                (n.kind == SceneNodeKind::PointCloud && n.vertex_count > 0)
+                    || (n.kind == SceneNodeKind::Mesh && n.triangle_count > 0)
+            });
+            let stage = if editable { WorkflowStage::Edit } else { WorkflowStage::Export };
+            self.set_stage(stage, snap, &mut Vec::new());
+            if editable && let Some(id) = snap.active_node {
+                self.viewport.fit_node(snap, id);
             }
+            return false;
         }
-        let idle = snap.active_job.is_none() && self.project_dialog.is_none();
+        if snap.active_job.is_none() {
+            home.opening = None;
+        }
+        let switching = home.origin.is_some();
+        let idle = snap.active_job.is_none() && self.project_dialog.is_none() && home.confirm.is_none();
         let prefs = &self.settings.saved;
         let key = if idle && !ui.ctx().egui_wants_keyboard_input() {
             ui.input(|i| i.events.iter().find_map(|e| prefs.controls.action(e)))
@@ -103,13 +150,25 @@ impl RaptorStudioApp {
         };
         let intent = home.draw(ui, prefs, &self.brand, idle, snap.active_job.is_some());
         let mut commands = Vec::new();
+        if idle && switching && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.return_to_project(snap);
+            return true;
+        }
         if idle {
             match intent.or(match key {
-                Some(Action::Scan) => Some(Intent::Scan),
+                Some(Action::Scan) if !switching => Some(Intent::Scan),
+                Some(Action::Cancel) if switching => Some(Intent::Back),
                 Some(Action::Open) => Some(Intent::Browse),
                 _ => None,
             }) {
-                Some(Intent::Scan) => self.enter_scan(snap),
+                Some(Intent::Back) => {
+                    self.return_to_project(snap);
+                    return true;
+                }
+                Some(Intent::Scan) => {
+                    self.enter_scan(snap);
+                    return true;
+                }
                 Some(Intent::Browse) => self.open_project_dialog(ProjectDialogMode::Open, snap),
                 Some(Intent::Open(path)) => {
                     commands.push(UiCommand::Project(ProjectCmd::OpenProject(path)))
@@ -118,13 +177,27 @@ impl RaptorStudioApp {
             }
         }
         self.ui_project_dialog(ui.ctx(), &mut commands);
-        if let Some(cmd @ UiCommand::Project(ProjectCmd::OpenProject(_))) = commands.pop() {
+        let home = self.dashboard.as_mut().unwrap();
+        let mut target = home.confirm_switch(ui.ctx(), &self.settings.saved, snap.active_job.is_none());
+        if let Some(UiCommand::Project(ProjectCmd::OpenProject(path))) = commands.pop() {
+            if switching && home.current.as_ref().is_some_and(|p| *p == library::document_path(&path)) {
+                self.return_to_project(snap);
+                return true;
+            }
+            if switching && (snap.project_path.is_some() || !snap.scene.is_empty() || snap.capture_integrity_report.is_some()) {
+                home.confirm = Some(path);
+                ui.ctx().request_repaint();
+            } else {
+                target = Some(path);
+            }
+        }
+        if let Some(path) = target {
             let current = self.backend.snapshot();
             if current.project_epoch == snap.project_epoch
                 && !capture_active(&current)
                 && current.active_job.is_none()
             {
-                match self.backend.send(cmd) {
+                match self.backend.send(UiCommand::Project(ProjectCmd::OpenProject(path))) {
                     Ok(()) => {
                         self.dashboard.as_mut().unwrap().opening = Some(current.project_epoch)
                     }
@@ -141,6 +214,31 @@ impl RaptorStudioApp {
 }
 
 impl Dashboard {
+    fn confirm_switch(&mut self, ctx: &egui::Context, p: &Preferences, enabled: bool) -> Option<PathBuf> {
+        let path = self.confirm.as_ref()?;
+        let mut accept = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Modal::new(egui::Id::unique(("switch-project", self.origin))).show(ctx, |ui| {
+            ui.set_width(400.);
+            ui.heading(p.text("Projekt wechseln?", "Switch project?"));
+            ui.label(RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).strong())
+                .on_hover_text(path.display().to_string());
+            ui.label(p.text(
+                "Nicht gespeicherte Änderungen am aktuellen Projekt gehen beim Wechsel verloren.",
+                "Unsaved changes to the current project will be lost when you switch.",
+            ));
+            ui.add_space(8.);
+            ui.columns(2, |cols| {
+                cancel |= secondary_button(&mut cols[0], p.text("Abbrechen", "Cancel"), true).clicked();
+                accept = primary_button(&mut cols[1], p.text("Projekt wechseln", "Switch project"), enabled).clicked();
+            });
+        });
+        if cancel {
+            self.confirm = None;
+        }
+        if accept { self.confirm.take() } else { None }
+    }
+
     #[cfg(test)]
     pub(super) fn fixture(path: PathBuf) -> Self {
         Self {
@@ -219,7 +317,14 @@ impl Dashboard {
                             vec2(w, 34.),
                             Layout::top_down(Align::Center),
                             |ui| {
-                                if primary_button(ui, p.text("Neuer Scan", "New scan"), idle)
+                                if self.origin.is_some() {
+                                    if primary_button(ui, p.text("Zurück zum Projekt", "Back to project"), idle)
+                                        .on_hover_text(p.text("Ohne Neuladen zurück (Esc)", "Return without reloading (Esc)"))
+                                        .clicked()
+                                    {
+                                        intent = Some(Intent::Back);
+                                    }
+                                } else if primary_button(ui, p.text("Neuer Scan", "New scan"), idle)
                                     .on_hover_text(p.text(
                                         "Zum Scanbereich wechseln, ohne die Aufnahme zu starten.",
                                         "Go to Scan without starting acquisition.",
@@ -323,8 +428,9 @@ impl Dashboard {
                         for row in results.chunks(cols) {
                             ui.horizontal(|ui| {
                                 for card in row {
-                                    if card.draw(ui, w, p, idle) {
-                                        intent = Some(Intent::Open(card.file.path.clone()));
+                                    let current = self.current.as_ref() == Some(&card.file.path);
+                                    if card.draw(ui, w, p, idle, current) {
+                                        intent = Some(if current { Intent::Back } else { Intent::Open(card.file.path.clone()) });
                                     }
                                 }
                             });
@@ -343,7 +449,7 @@ impl Card {
             .unwrap_or_default()
             .to_string_lossy()
     }
-    fn draw(&self, ui: &mut Ui, w: f32, p: &Preferences, idle: bool) -> bool {
+    fn draw(&self, ui: &mut Ui, w: f32, p: &Preferences, idle: bool, current: bool) -> bool {
         let h = w * 0.51;
         let (_, rect) = ui.allocate_space(vec2(w, h + 68.));
         let response = ui.interact(
@@ -397,6 +503,12 @@ impl Card {
                 font.clone(),
                 TEXT_MUTED,
             );
+        }
+        if current {
+            let badge = paint.layout_no_wrap(p.text("Geöffnet", "Open now").into(), font.clone(), ACCENT_CYAN);
+            let at = top.left_top() + vec2(16., 12.);
+            paint.rect_filled(Rect::from_min_size(at, badge.size()).expand2(vec2(6., 3.)), 4., SURFACE_BG);
+            paint.galley(at, badge, ACCENT_CYAN);
         }
         let pos = top.left_bottom() + vec2(15., 10.);
         let title = paint.layout_no_wrap(

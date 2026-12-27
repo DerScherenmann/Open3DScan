@@ -147,17 +147,13 @@ fn vs_point(
     let wp = (u_cam.model * vec4<f32>(inst.position, 1.0)).xyz;
     let local_n = decode_oct_normal(inst.normal_oct);
     let raw_wn = (u_cam.model * vec4<f32>(local_n, 0.0)).xyz;
-    let v_dir = normalize(u_cam.eye_pos.xyz - wp);
-    let wn = normalize(select(v_dir, raw_wn, dot(raw_wn, raw_wn) > 1e-8));
-
-    // Orient surfel in the surface tangent plane; smoothly tilt toward camera only at extreme
-    // grazing angles so silhouettes stay watertight while flat/curved faces merge cleanly.
-    let ndotv = dot(wn, v_dir);
-    let facing_n = select(-wn, wn, ndotv >= 0.0);
-    let disc_n = normalize(mix(v_dir, facing_n, smoothstep(0.0, 0.45, abs(ndotv))));
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(disc_n.y) > 0.9);
-    let tangent = normalize(cross(up_ref, disc_n));
-    let bitangent = cross(disc_n, tangent);
+    // Keep the disc in the measured tangent plane, even at grazing incidence.
+    // Only points without a usable normal face the camera (MISSING_NORMAL_OCT).
+    let oriented = inst.normal_oct != 0x80008000u && dot(raw_wn, raw_wn) > 1e-8;
+    let wn = normalize(select(u_cam.eye_pos.xyz - wp, raw_wn, oriented));
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.y) > 0.9);
+    let tangent = normalize(cross(up_ref, wn));
+    let bitangent = cross(wn, tangent);
 
     // World-space surfel radius coupled to voxel spacing, with screen-space floor/ceiling
     // so zoomed-out scans stay solid and zoomed-in views bound overdraw.

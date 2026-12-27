@@ -46,7 +46,7 @@ pub(super) struct SafeOutcome {
     pub applied_repair: Option<RepairParams>,
     pub repair_attempts: Vec<RepairParams>,
 }
-fn record(
+pub(super) fn record(
     attempts: &mut Vec<MeshSafetyAttempt>,
     stage: &str,
     attempt: usize,
@@ -82,6 +82,7 @@ pub(super) fn run(
     params: RepairParams,
     budget: f32,
     small_gaps: bool,
+    rounding: f32,
     finish: impl FnOnce(&RepairMesh, &mut RepairMesh) -> Result<(), String>,
 ) -> Result<SafeOutcome, String> {
     let metrics = scan_geom::safety::geometry_metrics(m);
@@ -114,6 +115,9 @@ pub(super) fn run(
         let mut candidate = original.clone();
         out.repair_attempts.push(p);
         let report = scan_geom::goal_repair(&mut candidate, &p);
+        if attempt < 4 && rounding > 0. {
+            scan_geom::solid::round_creases(&mut candidate, rounding / (1 << attempt) as f32, budget * 0.8);
+        }
         let result =
             scan_geom::safety::validate_stage(&original, &original, &candidate, budget, false)
                 .map(|_| ());
@@ -166,20 +170,23 @@ pub(super) fn run(
     if fill_requested {
         for attempt in 0..4 {
             let mut candidate = before.clone();
-            let added = if small_gaps {
-                super::holes::fill(
-                    &mut candidate.positions,
-                    &mut candidate.tri_faces,
-                    &candidate.quad_faces,
-                    perimeter,
-                    false,
-                )
-            } else {
-                scan_geom::fill_boundary_holes(&mut candidate, perimeter)
+            let added = match super::holes::checked_fill(
+                &mut candidate.positions,
+                &mut candidate.tri_faces,
+                &candidate.quad_faces,
+                perimeter,
+                false,
+            ) {
+                Ok(n) => n,
+                Err(reason) => {
+                    record(&mut out.attempts, "fill (inferred)", attempt, &candidate, perimeter, Err(reason.into()));
+                    // Lower limits can only remove already rejected candidates.
+                    break;
+                }
             };
-            let result =
-                scan_geom::safety::validate_stage(&original, &before, &candidate, budget, true)
-                    .map(|_| ());
+            let result = if added == 0 { Ok(()) } else {
+                scan_geom::safety::validate_stage(&original, &before, &candidate, budget, true).map(|_| ())
+            };
             if record(
                 &mut out.attempts,
                 "fill (inferred)",

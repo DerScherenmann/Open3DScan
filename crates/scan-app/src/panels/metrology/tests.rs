@@ -111,6 +111,21 @@ fn heatmap_needs_an_explicit_distinct_reference_in_the_current_project() {
 }
 
 #[test]
+fn staged_wall_picks_bind_direction_and_clear_on_cancel() {
+    with_ctx(|ctx| {
+        let mut panel=MetrologyPanel::default();
+        let pick=&mut ctx.interaction.surface;
+        pick.multi=true;
+        pick.axis=Some(scan_api::AxisConstraint::WorldAxis(2));
+        pick.automatic=4;
+        for x in [1.,1.,2.] {pick.add(ctx.snap.project_epoch,SceneNodeId(1),3,[x,0.,0.]);}
+        assert!(matches!(pick.command(ctx.snap,Default::default()),Some(MetrologyCmd::FitSurface {seeds,automatic:4,constraint:Some(scan_api::AxisConstraint::WorldAxis(2)),..}) if seeds.len()==2));
+        panel.cancel_operation(Tool::Cylinder,ctx);
+        assert!(ctx.interaction.surface.seeds.is_empty());
+        assert!(ctx.interaction.surface.axis.is_none());
+    });
+}
+#[test]
 fn apply_dispatches_only_the_selected_operation() {
     with_ctx(|ctx| {
         let mut panel = MetrologyPanel::default();

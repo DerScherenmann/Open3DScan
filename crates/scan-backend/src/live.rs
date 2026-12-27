@@ -7,7 +7,7 @@
 //! - Scanning and resuming are triggered by the physical Start/Pause button on the scanner
 //!   (when supported by the driver's capabilities).
 
-mod history;
+pub(crate) mod history;
 #[cfg(test)]
 mod history_tests;
 
@@ -23,6 +23,7 @@ use scan_api::{
     DetectedMarker, LaserLineSegment, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera,
     ScanMode, ScanSessionState, ScannerBackend, ScannerButtonAction, ScannerCameraPose, ScannerId,
     SceneCmd, SceneNode, SceneNodeId, SceneNodeKind, TrackingHealth, TrackingMode, UiCommand,
+    MarkerDistanceAdvice, MeshCmd, TrackingIssue,
 };
 use scan_cal::ScannerCalibration;
 use scan_cal::board::DetectedBlob;
@@ -42,7 +43,7 @@ use scan_io::raw_recording::{
     GapTracker, RawRecord, RawRecorder, SessionEventRecord, SessionPhase,
     SessionReason, SettingsEvent, SettingsField, SettingsValue, StreamKind,
 };
-use scan_slam::live::LiveRegistration;
+use scan_slam::live::{LiveRegistration, RegistrationFailure};
 use scan_slam::{
     BlobTrackSet, GlobalMarkerMap, ImuIntegrator, MarkerHole, MarkerMapMatch, Pose3, RelocTracker,
     RelocTuning, TextureKeypointTracker, evaluate_distance_z_range, rotation_align_to_plus_y,
@@ -50,6 +51,7 @@ use scan_slam::{
 
 use super::auto_exposure::{AeInput, AutoExposureController, classify_exposure_hint};
 use super::fusion_worker::{FinalSurface, FusionWorker, IntegrateJob};
+use super::mesh_job::{JobCompletion, MeshJobRunner};
 use super::ops::{
     SceneStore, compute_bounds, handle_edit_cmd, handle_mesh_cmd, handle_metrology_cmd,
     handle_project_cmd, identity_mat4, push_log,
@@ -108,6 +110,17 @@ fn pose_matches_gravity_with(prior: Option<([f64; 3], [f64; 3], f64)>, pose: &Po
     dot >= min_cos
 }
 
+pub(super) fn set_hybrid(d: &mut DeviceStatus, on: bool) -> Result<(), String> {
+    if matches!(d.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+        || (on && (d.scan_mode != ScanMode::BlueLaser7Line || d.tracking_mode != TrackingMode::Marker
+            || d.driver_id != "creality-raptor"))
+    {
+        return Err("Hybrid requires disarmed Raptor 7-line marker tracking".into());
+    }
+    d.hybrid_tracking = on;
+    Ok(())
+}
+
 fn profile_from_overrides(o: &ScannerComputeOverrides) -> ComputeProfile {
     ComputeProfile {
         stripes: StripeConfig {
@@ -151,6 +164,8 @@ fn profile_from_overrides(o: &ScannerComputeOverrides) -> ComputeProfile {
 }
 
 pub struct LiveScannerBackend {
+    hybrid: scan_slam::tracker::HybridReference,
+    recovery_round: usize,
     state: AppStateSnapshot,
     events: Vec<BackendEvent>,
     store: SceneStore,
@@ -236,6 +251,9 @@ pub struct LiveScannerBackend {
     /// the 3D viewport camera continuous across Armed -> Scanning.
     scan_start_rot: Option<[[f64; 3]; 3]>,
     consecutive_reg_failures: u32,
+    /// Points the last processed pair handed to registration (post z-filter); diagnostic
+    /// visibility into why registration fails on sparse NIR scenes.
+    last_reg_points: usize,
     frames_without_distance: u32,
     laser_profile: LaserProfileState,
     world_origin_mm: Option<[f64; 3]>,
@@ -274,6 +292,8 @@ pub struct LiveScannerBackend {
     last_reg_imu_rot: Option<[[f64; 3]; 3]>,
     /// 2D+3D visual texture keypoint tracker used as a pose prior in `TrackingMode::Texture`.
     texture_tracker: TextureKeypointTracker,
+    /// Single-slot cancellable runner for heavy mesh operations (fuse/smooth/decimate).
+    mesh_jobs: MeshJobRunner,
 }
 
 struct CaptureFinish {
@@ -348,6 +368,8 @@ impl LiveScannerBackend {
             visible_marker_indices: Vec::new(),
             observed_marker_holes: Vec::new(),
             current_marker_pose: None,
+            hybrid: Default::default(),
+            recovery_round: 0,
             reloc: RelocTracker::new(RelocTuning {
                 confirm_hits: 2,
                 max_dt_mm: 25.0,
@@ -400,6 +422,7 @@ impl LiveScannerBackend {
             latest_accel_cad: None,
             scan_start_rot: None,
             consecutive_reg_failures: 0,
+            last_reg_points: 0,
             frames_without_distance: 0,
             laser_profile: LaserProfileState::default(),
             world_origin_mm: None,
@@ -433,6 +456,7 @@ impl LiveScannerBackend {
             ae_settle_until_us: 0,
             last_reg_imu_rot: None,
             texture_tracker: TextureKeypointTracker::default(),
+            mesh_jobs: MeshJobRunner::new(),
         }
     }
 
@@ -500,6 +524,7 @@ impl LiveScannerBackend {
             d.laser_power = DeviceStatus::default().laser_power;
             d.blue_line_mask = 0x7f;
             d.blue_marker_light = None;
+            d.hybrid_tracking = false;
             if !self.emitter_shutdown_unconfirmed {
                 d.laser_enabled = false;
             }
@@ -705,6 +730,8 @@ impl LiveScannerBackend {
             self.state.device.detail_active = false;
             self.state.device.session_state = ScanSessionState::Disconnected;
             self.state.device.tracking_health = TrackingHealth::Idle;
+            self.state.device.tracking_issue = None;
+            self.state.device.marker_distance_advice = MarkerDistanceAdvice::Unknown;
             push_log(
                 &mut self.state,
                 &mut self.events,
@@ -1219,6 +1246,10 @@ impl LiveScannerBackend {
         self.synchronizer =
             StereoSynchronizer::with_tolerance_us(profile.quirks.stereo_pair_tolerance_us);
         self.registration = LiveRegistration::default();
+        self.clear_tracking_aids();
+        self.state.device.hybrid_bridges = 0;
+        self.state.device.hybrid_checks = 0;
+        self.state.device.hybrid_vetoes = 0;
         self.performance = Performance::default();
         self.performance_capture_counts = (0, 0);
         self.state.device.dropped_packets = 0;
@@ -1327,6 +1358,8 @@ impl LiveScannerBackend {
             ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
         );
         self.state.device.tracking_health = TrackingHealth::Idle;
+        self.state.device.tracking_issue = None;
+        self.state.device.marker_distance_advice = MarkerDistanceAdvice::Unknown;
         self.events.push(BackendEvent::NodeCreated(scan_id));
         push_log(
             &mut self.state,
@@ -1444,6 +1477,14 @@ impl LiveScannerBackend {
         }
     }
 
+    // Neither an expanded search nor a laser patch survives a change of map
+    // or capture segment. The caller owns the shared search throttle.
+    fn clear_tracking_aids(&mut self) {
+        self.hybrid = Default::default();
+        self.recovery_round = 0;
+        self.reloc.abort();
+    }
+
     fn pause_to_armed(&mut self) -> Result<(), String> {
         self.empty_laser_window = None;
         if let Some(sess) = &self.session {
@@ -1460,6 +1501,7 @@ impl LiveScannerBackend {
         self.is_armed_preview = true;
         self.visible_marker_indices.clear();
         self.consecutive_reg_failures = 0;
+        self.clear_tracking_aids();
         self.reloc.reset();
         self.state.device.detail_active = false;
         self.state.device.session_state = ScanSessionState::Paused;
@@ -1485,6 +1527,7 @@ impl LiveScannerBackend {
     }
 
     fn clear_stream_preview_state(&mut self) {
+        self.clear_tracking_aids();
         self.finish_resume();
         self.state.device.waiting_for_stereo = false;
         self.memory_baseline = None;
@@ -1567,7 +1610,7 @@ impl LiveScannerBackend {
                 self.visible_marker_indices.clear();
                 self.last_marker_timestamp = None;
             }
-            self.reloc.abort();
+            self.clear_tracking_aids();
             self.registration.clear_pose();
             self.state.device.detail_active = false;
             self.state.device.session_state = ScanSessionState::Scanning;
@@ -1859,6 +1902,7 @@ impl LiveScannerBackend {
         payload.extend_from_slice(b"RC-CAPTURE-1\n");
         payload.push(3 | (u8::from(d.capabilities.has_rgb)<<2) | (u8::from(d.capabilities.has_imu)<<3));
         if d.scan_mode == ScanMode::BlueLaser7Line {
+            payload.extend_from_slice(format!("\nhybrid_tracking={}\n", d.hybrid_tracking).as_bytes());
             payload.extend_from_slice(format!("\nblue_line_mask={}\nblue_marker_light={:?}\n", d.blue_line_mask, d.blue_marker_light).as_bytes());
         }
         if let Some(reason) = self.rgb_compatibility_warning() {
@@ -1949,6 +1993,16 @@ impl LiveScannerBackend {
     }
 
     fn send_inner(&mut self, cmd: UiCommand) -> Result<(), String> {
+        if matches!(cmd, UiCommand::Mesh(MeshCmd::CancelJob)) {
+            return self.mesh_jobs.cancel().then_some(()).ok_or_else(|| "No mesh job running".into());
+        }
+        // A job owns the source revision until its result is published or discarded.
+        if self.mesh_jobs.busy() && !matches!(&cmd,
+            UiCommand::Capture(CaptureCmd::StopScan | CaptureCmd::SetIdleButtonsSuspended(_))
+            | UiCommand::Scene(SceneCmd::SelectNode(_) | SceneCmd::SetNodeVisible(_, _)
+                | SceneCmd::SetSelectionTool(_) | SceneCmd::SetShadingMode(_))) {
+            return Err("A mesh job is already running".into());
+        }
         if self.resuming && matches!(cmd, UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(_) | CaptureCmd::ClearGlobalMarkers | CaptureCmd::SetTrackingMode(_))) {
             return Err("Markerbezug beim Fortsetzen gesperrt".into());
         }
@@ -1986,6 +2040,7 @@ impl LiveScannerBackend {
                         self.state.device.factory_calibration_text.clear();
                     }
                     self.state.device.scan_mode = mode;
+                    if mode != ScanMode::BlueLaser7Line { self.state.device.hybrid_tracking = false; }
                     self.state
                         .device
                         .capabilities
@@ -2009,6 +2064,14 @@ impl LiveScannerBackend {
                         return Err("Stop scanning before changing tracking".into());
                     }
                     self.state.device.tracking_mode = mode;
+                    if mode != TrackingMode::Marker { self.state.device.hybrid_tracking = false; }
+                }
+                CaptureCmd::SetHybridTracking(on) => {
+                    if self.session.is_some() || self.emitter_shutdown_unconfirmed || self.resuming {
+                        return Err("Disarm before changing hybrid tracking".into());
+                    }
+                    set_hybrid(&mut self.state.device, on)?;
+                    self.clear_tracking_aids();
                 }
                 CaptureCmd::SetColorMapping(en) => {
                     if self.session.is_some() {
@@ -2278,11 +2341,11 @@ impl LiveScannerBackend {
                         .map_err(|e| format!("Load global markers failed: {e}"))?;
                     let count = loaded.len();
                     self.marker_map = loaded;
+                    self.clear_tracking_aids();
                     self.marker_curvatures_cad = vec![[0.0; 3]; count];
                     self.marker_map_preloaded = true;
                     self.visible_marker_indices.clear();
                     self.current_marker_pose = None;
-                    self.reloc.abort();
                     self.registration.clear_pose();
                     if self.world_origin_mm.is_none() {
                         self.world_origin_mm = Some([66.8, 0.0, 275.0]);
@@ -2297,6 +2360,7 @@ impl LiveScannerBackend {
                     );
                 }
                 CaptureCmd::ClearGlobalMarkers => {
+                    self.clear_tracking_aids();
                     let prev_count = self.marker_map.len();
                     self.marker_map.reset();
                     self.marker_curvatures_cad.clear();
@@ -2368,10 +2432,21 @@ impl LiveScannerBackend {
                 handle_edit_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
             }
             UiCommand::Mesh(cmd) => {
+                if matches!(cmd, MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..))
+                    && (self.session.is_some() || self.final_surface.is_some() || self.capture_finish.is_some()) {
+                    return Err("Finish capture before offline fusion".into());
+                }
                 if self.session.is_some() && matches!(cmd, scan_api::MeshCmd::ReconstructMeasured { .. }) {
                     return Err("Stop scanning before measured offline reconstruction".into());
                 }
-                handle_mesh_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
+                if matches!(cmd, MeshCmd::FuseAndMesh { .. } | MeshCmd::SmoothMesh { .. } | MeshCmd::DecimateMesh { .. }) {
+                    if self.session.is_some() || self.final_surface.is_some() || self.capture_finish.is_some() {
+                        return Err("Finish capture before processing a mesh".into());
+                    }
+                    super::ops::mesh::dispatch_mesh_job(&mut self.store, &mut self.state, &mut self.events, cmd, Some(&mut self.mesh_jobs))?;
+                } else {
+                    handle_mesh_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
+                }
             }
             UiCommand::Metrology(cmd) => {
                 handle_metrology_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
@@ -2401,6 +2476,7 @@ impl LiveScannerBackend {
                 handle_project_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
                 if self.state.project_epoch!=epoch {
                     self.active_scan_node=None;
+                    self.clear_tracking_aids();
                     self.marker_map.reset();
                     self.marker_map_preloaded=false;
                 }
@@ -2501,6 +2577,7 @@ impl LiveScannerBackend {
         }
         if let Some(err) = inbox.tsdf_error {
             self.state.device.tracking_health = TrackingHealth::Lost;
+            self.state.device.tracking_issue = None;
             push_log(&mut self.state, &mut self.events, LogLevel::Error, err);
         }
         if let Some(required) = inbox.volume_full {
@@ -2935,6 +3012,15 @@ impl LiveScannerBackend {
                 } else {
                     self.state.device.imu_temp_c = None;
                 }
+                // Factory IMU bias correction (prop 4036) in the raw sensor frame, before
+                // the IMU->CAD axis remap. A default calibration (zero bias) is a no-op,
+                // leaving the integrator's online bias learning as the fallback.
+                let imu_cal = self.calibration.as_ref().map(|c| c.imu).unwrap_or_default();
+                let sample = scan_driver::hid::ImuSample {
+                    accel_mps2: imu_cal.correct_accel(sample.accel_mps2),
+                    gyro_rads: imu_cal.correct_gyro(sample.gyro_rads),
+                    ..sample
+                };
                 // Lock world +Y to real-world gravity Up on first valid 1g accelerometer sample.
                 // Verified from live Raptor IMU telemetry: IMU axes match optical (+X, +Y, +Z),
                 // so the same right-handed 180° X-rotation (+x, -y, -z) maps raw IMU -> CAD world.
@@ -3150,6 +3236,7 @@ impl LiveScannerBackend {
             .zip(self.last_ir1_wrap_at)
             .is_some_and(|(seeded, wrap)| seeded >= wrap);
         if !self.marker_map_preloaded && seeded_after_wrap && self.marker_map.len() < 12 {
+            self.clear_tracking_aids();
             self.marker_map.reset();
             self.map_seeded_at = None;
             self.marker_curvatures_cad.clear();
@@ -3240,7 +3327,7 @@ impl LiveScannerBackend {
             return;
         };
         let mut exp_changed = false;
-        if (one_shot || upd.exposure_us != self.state.device.exposure_us)
+        if !sess.fixed_laser_drive() && (one_shot || upd.exposure_us != self.state.device.exposure_us)
             && sess.set_exposure_us(upd.exposure_us).is_ok()
         {
             self.state.device.exposure_us = upd.exposure_us;
@@ -3250,7 +3337,8 @@ impl LiveScannerBackend {
             self.state.device.gain = upd.gain;
         }
         if one_shot {
-            let denom = (1_000_000.0 / upd.exposure_us.max(1) as f64)
+            let exposure = self.state.device.exposure_us;
+            let denom = (1_000_000.0 / exposure.max(1) as f64)
                 .round()
                 .max(1.0) as u32;
             let iso = ((upd.gain as f64
@@ -3262,8 +3350,7 @@ impl LiveScannerBackend {
                 &mut self.events,
                 LogLevel::Info,
                 format!(
-                    "One-shot auto-exposure locked: 1/{denom} s ({} µs), ISO {iso}",
-                    upd.exposure_us
+                    "One-shot auto-exposure locked: 1/{denom} s ({exposure} µs), ISO {iso}"
                 ),
             );
         }
@@ -3339,6 +3426,13 @@ impl LiveScannerBackend {
         let mut stereo_marker_zs: Vec<f64> = Vec::new();
         let mut frame_stereo_markers = None;
         let mut marker_rms_mm = None;
+        let hybrid = self.state.device.hybrid_tracking && !self.resuming
+            && self.state.device.scan_mode == ScanMode::BlueLaser7Line
+            && self.state.device.tracking_mode == TrackingMode::Marker
+            && self.state.device.driver_id == "creality-raptor";
+        let mut relock = None;
+        let mut strong_anchor = false;
+        let mut fresh_marker_pose = false;
         {
             // Keep the last locked pose as local-tracking prior across brief blinks,
             // but clear it once tracking is genuinely Lost so full-360° relocalization can run.
@@ -3499,8 +3593,19 @@ impl LiveScannerBackend {
                         // Hit counting, global-search throttle, and the hand-repositioning
                         // continuity limits live in `scan_slam::RelocTracker`; the marker-map
                         // solves are injected as closures with gravity filtering inside.
-                        let map = &self.marker_map;
-                        self.reloc.step(
+                        // Keep the search set fixed through confirmation. Expand only
+                        // after a failed, non-throttled attempt, never on a timer tick.
+                        let due = self.reloc.pending() || self.reloc.global_search_due(timestamp_us, 140_000);
+                        let extra = [0, 8, 24, 64][self.recovery_round];
+                        let view = (due && extra > 0).then(|| self.marker_map.recovery_view(extra));
+                        let map = view.as_ref().unwrap_or(&self.marker_map);
+                        // Apply the stronger gate on both the seed and its independent
+                        // verification. A rejected seed must not restart at round zero.
+                        let eligible = |m: &MarkerMapMatch| {
+                            (m.matched_known >= 6 && m.rms_mm <= 0.65)
+                                || m.matched_indices.iter().all(|&i| self.marker_map.is_reference_candidate(i))
+                        };
+                        let result = self.reloc.step(
                             timestamp_us,
                             |cand| {
                                 map.verify_relocalize_with_diameters(
@@ -3514,6 +3619,7 @@ impl LiveScannerBackend {
                                     pose_matches_gravity_with(gravity_prior, &m.pose)
                                         || (m.matched_known >= 6 && m.rms_mm <= 0.65)
                                 })
+                                .filter(eligible)
                             },
                             || {
                                 map.localize_with_prior(
@@ -3526,6 +3632,7 @@ impl LiveScannerBackend {
                                     min_reloc_markers,
                                 )
                                 .filter(|m| pose_matches_gravity_with(gravity_prior, &m.pose))
+                                .filter(eligible)
                                 .or_else(|| {
                                     // Uncalibrated IMU axes can disagree with optical frame when
                                     // the scanner is rolled/tilted after pause. Allow a strict
@@ -3546,8 +3653,22 @@ impl LiveScannerBackend {
                                     }
                                 })
                             },
-                        )
+                        );
+                        if result.is_some() {
+                            self.recovery_round = 0;
+                        } else if due && !self.reloc.pending() && markers_3d.len() >= min_reloc_markers {
+                            self.recovery_round = (self.recovery_round + 1).min(3);
+                        }
+                        result
                     } else {
+                        self.recovery_round = 0;
+                        if self.marker_map.prune_dead_markers() > 0 {
+                            // Side caches use positional indices. Never attach a deleted
+                            // marker's surface fit or visibility to its successor.
+                            self.marker_curvatures_cad.clear();
+                            self.visible_marker_indices.clear();
+                            self.sync_persistent_markers_to_state();
+                        }
                         self.marker_map.track_local_with_prior(
                             &markers_3d,
                             Some(&diameters_mm),
@@ -3560,7 +3681,18 @@ impl LiveScannerBackend {
                         )
                     };
                     if let Some(m) = accepted {
-                        if relocalizing {
+                        fresh_marker_pose = true;
+                        if !relocalizing {
+                            self.marker_map.observe_stereo(|i| {
+                                let pair = sized.get(i)?;
+                                let a = blobs.get(pair.left)?.circularity;
+                                let b = self.last_ir2_blobs.get(pair.right)?.circularity;
+                                Some((pair.reprojection_rms_px?, (1.0 - (a-b).abs()).clamp(0., 1.)))
+                            });
+                        }
+                        if relocalizing && hybrid {
+                            relock = Some((m.matched_known, markers_3d.len(), m.rms_mm));
+                        } else if relocalizing {
                             push_log(
                                 &mut self.state,
                                 &mut self.events,
@@ -3592,6 +3724,8 @@ impl LiveScannerBackend {
                         }
                         self.last_marker_fit_weak =
                             m.rms_mm > 0.8 || m.matched_known * 5 < markers_3d.len().max(1) * 3;
+                        strong_anchor = !was_empty && !relocalizing && !self.last_marker_fit_weak
+                            && m.matched_known >= 4 && m.rms_mm <= 0.65;
                         self.last_marker_timestamp = Some(timestamp_us);
                         self.visible_marker_indices = m.matched_indices;
                         self.sync_persistent_markers_to_state();
@@ -3785,6 +3919,7 @@ impl LiveScannerBackend {
                     }
                     Err(e) => {
                         self.state.device.tracking_health = TrackingHealth::Lost;
+                        self.state.device.tracking_issue = None;
                         self.state.laser_lines.clear();
                         self.report_error(e);
                         return;
@@ -3798,6 +3933,7 @@ impl LiveScannerBackend {
                     Ok(frame) => (frame.points, frame.normals, Vec::new()),
                     Err(e) => {
                         self.state.device.tracking_health = TrackingHealth::Lost;
+                        self.state.device.tracking_issue = None;
                         self.state.laser_lines.clear();
                         self.report_error(e);
                         return;
@@ -3818,6 +3954,11 @@ impl LiveScannerBackend {
         }
         let opt_range = self.state.device.capabilities.working_distance_mm;
         let bar_range = self.state.device.capabilities.distance_bar_range_mm;
+        // Aggregate marker working-distance advice (reference SDK renders this per
+        // marker as TOO_CLOSE/TOO_FAR/NORMAL): median optical marker distance vs
+        // the device's optimal range.
+        self.state.device.marker_distance_advice =
+            marker_distance_advice_from_zs(&stereo_marker_zs, opt_range);
         let telem = if z_samples.len() < 3 || (z_samples.len() < 15 && stereo_marker_zs.is_empty())
         {
             scan_slam::DistanceTelemetry::default()
@@ -3919,6 +4060,8 @@ impl LiveScannerBackend {
             }
         };
 
+        self.last_reg_points = pts_mm.len();
+
         let look_dist_mm = self
             .state
             .device
@@ -3990,9 +4133,24 @@ impl LiveScannerBackend {
         }
 
         self.frame_index += 1;
+        if let Some((matched, seen, rms)) = relock && let Some(pose) = self.current_marker_pose {
+            let check = self.hybrid.check_pose(&pts_mm, pose);
+            self.state.device.hybrid_checks += u64::from(check.is_some());
+            if check == Some(false) {
+                self.state.device.hybrid_vetoes += 1;
+                self.current_marker_pose = None;
+                self.last_marker_timestamp = None;
+                marker_rms_mm = None;
+                self.visible_marker_indices.clear();
+                self.sync_persistent_markers_to_state();
+            } else {
+                push_log(&mut self.state, &mut self.events, LogLevel::Info,
+                    format!("Tracking relocalized ({matched} / {seen} visible markers matched, RMS {rms:.2} mm, surface {check:?})"));
+            }
+        }
         let marker_pose = self.current_marker_pose.filter(|_| {
             self.last_marker_timestamp
-                .is_some_and(|t| timestamp_us >= t && timestamp_us - t <= 40_000)
+                .is_some_and(|t| if hybrid { fresh_marker_pose } else { timestamp_us >= t && timestamp_us - t <= 40_000 })
         });
         let registration_start = Instant::now();
         let compute_normals =
@@ -4031,16 +4189,35 @@ impl LiveScannerBackend {
         } else {
             None
         };
+        // A bridge is a geometrically estimated pose, never a marker measurement.
+        // Do not renew the marker timestamp, learn anchors or re-seed from it.
+        let bridge = if hybrid && marker_pose.is_none() && self.state.device.tracking_health != TrackingHealth::Lost
+            && let Some(prior) = imu_prior_pose.or(self.registration.pose())
+            && let Some(sized) = &frame_stereo_markers && sized.len() >= 2 {
+            let obs: Vec<_> = sized.iter().map(|m| m.marker.position_mm).collect();
+            let ds: Vec<_> = sized.iter().map(|m| m.marker.diameter_mm).collect();
+            self.hybrid.bridge(timestamp_us, &pts_mm, prior, &self.marker_map, &obs, &ds)
+        } else { None };
         let registered = self.registration.register_with_prior_and_normals(
             &pts_mm,
             precomputed_normals.as_deref(),
-            marker_pose,
+            marker_pose.or(bridge),
             imu_prior_pose,
             self.state.device.tracking_mode == TrackingMode::Marker,
             compute_normals,
         );
         self.performance
             .record(Stage::Registration, registration_start.elapsed());
+        if hybrid && let Some(reg) = &registered {
+            if bridge.is_some() {
+                self.state.device.hybrid_bridges += 1;
+                self.current_marker_pose = None;
+                self.visible_marker_indices.clear();
+                self.sync_persistent_markers_to_state();
+            } else if strong_anchor {
+                self.hybrid.anchor(timestamp_us, &pts_mm, reg.pose);
+            }
+        }
         if let Some((mut frame, mut laser)) = archival_frame {
             if let Some(reg) = &registered {
                 // Match the exact optical -> CAD fusion transform below, including
@@ -4119,7 +4296,7 @@ impl LiveScannerBackend {
                     // (V14 enable + strobe + blue-laser mode), NOT the full emitter
                     // batch (LED/emitter-enable writes mid-stream can trigger wraps).
                     let result = sess.set_laser_enabled(true)
-                        .and_then(|_| sess.set_exposure_us(expo_us))
+                        .and_then(|_| if sess.fixed_laser_drive() { Ok(()) } else { sess.set_exposure_us(expo_us) })
                         .and_then(|_| sess.set_gain(gain));
                     let (level, message) = match result {
                         Ok(()) => {
@@ -4162,6 +4339,26 @@ impl LiveScannerBackend {
                 return;
             }
             self.consecutive_reg_failures = self.consecutive_reg_failures.saturating_add(1);
+            // Surface the specific registration failure as a user-facing tracking
+            // issue (reference SDK OBScanTrackingStatus taxonomy). An empty cloud
+            // from a valid non-marker frame means the scene has no texture for
+            // ZNCC to match — a distinct, actionable reason.
+            self.state.device.tracking_issue = match self.registration.last_failure() {
+                Some(RegistrationFailure::Markerless) => Some(TrackingIssue::Markerless),
+                Some(RegistrationFailure::AmbiguousPlane) => Some(TrackingIssue::AmbiguousPlane),
+                Some(RegistrationFailure::MovingTooFast) => Some(TrackingIssue::MovingTooFast),
+                Some(RegistrationFailure::InsufficientPoints) => {
+                    if pts_mm.is_empty() && self.state.device.tracking_mode != TrackingMode::Marker
+                    {
+                        Some(TrackingIssue::Textureless)
+                    } else {
+                        Some(TrackingIssue::InsufficientPoints)
+                    }
+                }
+                // Unspecified failure (e.g. keyframe relocalization miss, bad-fit
+                // RMS): the error log or generic banner already covers it.
+                None => None,
+            };
             let acquiring_markers = self.state.device.tracking_mode == TrackingMode::Marker
                 && self.marker_map.is_empty();
             let lost_threshold = if acquiring_markers { 10 } else { 15 };
@@ -4201,6 +4398,7 @@ impl LiveScannerBackend {
             return;
         };
         self.consecutive_reg_failures = 0;
+        self.state.device.tracking_issue = None;
         self.reloc.reset();
         let was_lost = self.state.device.tracking_health == TrackingHealth::Lost;
         if self.state.device.tracking_health != TrackingHealth::Locked
@@ -4816,6 +5014,26 @@ fn smooth_detected_markers(
         .collect()
 }
 
+/// Aggregate visible-marker optical distances into working-distance advice:
+/// median vs the device's optimal range. The reference SDK reports this per
+/// marker (`OBScanMarkerStatus` NORMAL/TOO_CLOSE/TOO_FAR) and color-codes the
+/// rendered markers; we aggregate to one operator-facing hint.
+fn marker_distance_advice_from_zs(zs_mm: &[f64], opt_range: [f32; 2]) -> MarkerDistanceAdvice {
+    if zs_mm.is_empty() {
+        return MarkerDistanceAdvice::Unknown;
+    }
+    let mut zs = zs_mm.to_vec();
+    zs.sort_by(f64::total_cmp);
+    let median = zs[zs.len() / 2];
+    if median < opt_range[0] as f64 {
+        MarkerDistanceAdvice::TooClose
+    } else if median > opt_range[1] as f64 {
+        MarkerDistanceAdvice::TooFar
+    } else {
+        MarkerDistanceAdvice::Normal
+    }
+}
+
 fn mat3_mul_vec(r: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
         r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
@@ -5005,6 +5223,15 @@ fn downsample_rgb_to_rgba(
 
 impl ScannerBackend for LiveScannerBackend {
     fn tick(&mut self, dt_secs: f32) {
+        if let Some(done) = self.mesh_jobs.poll() {
+            match done {
+                JobCompletion::Finished { outcome } => {
+                    super::ops::mesh::apply_mesh_job(&mut self.store, &mut self.state, &mut self.events, outcome);
+                }
+                JobCompletion::Cancelled { label } => self.report_info(format!("{label} cancelled")),
+                JobCompletion::Failed { label, error } => self.report_error(format!("{label} failed: {error}")),
+            }
+        }
         if !self.capture_stop.pending() && self.memory_sample.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             if self.session.is_none() { self.memory_baseline = None; }
             self.refresh_memory();
@@ -5032,7 +5259,7 @@ impl ScannerBackend for LiveScannerBackend {
 
         // Keep polling USB presence and physical Start button even when idle (not scanning / not armed)
         if self.session.is_none() {
-            self.poll_idle_buttons();
+            if !self.mesh_jobs.busy() { self.poll_idle_buttons(); }
             self.usb_poll_accum += dt_secs;
             if !self.idle_buttons_suspended && self.usb_poll_accum >= 1.5 {
                 self.usb_poll_accum = 0.0;
@@ -5104,7 +5331,21 @@ impl ScannerBackend for LiveScannerBackend {
 
     fn snapshot(&self) -> AppStateSnapshot {
         let mut s=self.state.clone();
+        s.active_job = self.mesh_jobs.active_job();
+        s.device.marker_assessments = (0..self.marker_map.len()).map(|i| {
+            let q = self.marker_map.marker_quality(i);
+            scan_api::MarkerAssessment {
+                trusted: self.marker_map.is_reference_candidate(i),
+                score: q.map(|q| q.score),
+                samples: q.map_or(0, |q| q.samples),
+                position_rms_mm: q.map(|q| q.position_rms_mm),
+                spacing_rms_mm: q.map(|q| q.spacing_rms_mm),
+                reprojection_rms_px: q.and_then(|q| q.reprojection_rms_px),
+                views: q.map_or(0, |q| q.views),
+            }
+        }).collect();
         s.active_cloud_revision = s.active_node.and_then(|id| self.store.clouds.get(&id)).map(|c| c.revision);
+        s.active_oriented_import = s.active_node.is_some_and(|id| self.store.oriented_import(id));
         if self.session.is_none() && self.final_surface.is_none() && self.capture_finish.is_none() {
             for (&node, log) in &self.store.timelines {
                 let t=log.lock().unwrap();
@@ -5254,6 +5495,26 @@ mod capture_rc_tests {
         fn health(&self) -> scan_driver::SessionHealth { scan_driver::SessionHealth { fatal_error:self.disconnected.then(||"fake device disconnected".into()), ..Default::default() } }
         fn stop(&mut self) {}
     }
+    #[test]
+    fn hybrid_is_opt_in_and_disarmed_only() {
+        let mut b = LiveScannerBackend::offline();
+        let set = |on| UiCommand::Capture(CaptureCmd::SetHybridTracking(on));
+        assert!(!b.snapshot().device.hybrid_tracking);
+        b.state.device.scan_mode = ScanMode::NirStructuredLight;
+        assert!(b.send_inner(set(true)).is_err());
+        b.state.device.scan_mode = ScanMode::BlueLaser7Line;
+        b.state.device.tracking_mode = TrackingMode::Marker;
+        b.state.device.driver_id = "creality-raptor".into();
+        b.send_inner(set(true)).unwrap();
+        assert!(b.snapshot().device.hybrid_tracking);
+        b.session = Some(Box::new(FakeSession { sink: Default::default(), disconnected: false }));
+        assert!(b.send_inner(set(false)).is_err());
+        b.session = None;
+        b.send_inner(UiCommand::Capture(CaptureCmd::SetTrackingMode(TrackingMode::Geometry))).unwrap();
+        assert!(!b.snapshot().device.hybrid_tracking);
+        assert!(b.send_inner(set(true)).is_err());
+    }
+
     #[test]
     fn blue_options_are_disarmed_only_and_preserve_tracking() {
         let mut b = LiveScannerBackend::offline();
@@ -6412,6 +6673,40 @@ mod scheduling_tests {
     }
 
     #[test]
+    fn async_mesh_cancel_preserves_input_and_completed_edit_can_be_undone() {
+        let mut b = LiveScannerBackend::offline();
+        b.idle_buttons_suspended = true;
+        let target = b.save_live_adaptive_mesh(&scan_slam::tsdf::TsdfMesh {
+            vertices: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            indices: vec![[0, 1, 2]],
+            ..Default::default()
+        });
+        let original = b.store.meshes[&target].clone();
+        let smooth = UiCommand::Mesh(scan_api::MeshCmd::SmoothMesh { target, iterations: 1, lambda: 0.1 });
+        let finish = |b: &mut LiveScannerBackend| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while b.snapshot().active_job.is_some() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+                b.tick(0.0);
+            }
+        };
+        b.send(smooth.clone()).unwrap();
+        assert!(b.snapshot().active_job.is_some());
+        assert!(b.send(UiCommand::Scene(SceneCmd::DeleteNode(target))).is_err());
+        assert!(b.send(UiCommand::Project(scan_api::ProjectCmd::NewProject)).is_err());
+        b.send(UiCommand::Mesh(scan_api::MeshCmd::CancelJob)).unwrap();
+        finish(&mut b);
+        assert!(Arc::ptr_eq(&original, &b.store.meshes[&target]));
+        b.send(smooth).unwrap();
+        finish(&mut b);
+        assert_eq!(b.store.meshes[&target].revision, original.revision + 1);
+        b.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+        assert_eq!(b.store.meshes[&target].positions, original.positions);
+    }
+
+    #[test]
     fn dashboard_starts_without_discovery_or_idle_buttons() {
         let mut b = LiveScannerBackend::for_dashboard();
         assert!(b.idle_buttons_suspended && b.idle_hid.is_none());
@@ -6750,6 +7045,72 @@ mod scheduling_tests {
     }
 
     #[test]
+    fn factory_imu_calibration_corrects_samples_before_integration() {
+        let make_backend = |imu: Option<scan_cal::ImuCalibration>| {
+            let mut b = LiveScannerBackend::disconnected();
+            let k = scan_cal::CameraIntrinsics {
+                width: 128,
+                height: 64,
+                fx: 100.,
+                fy: 100.,
+                cx: 64.,
+                cy: 32.,
+            };
+            b.calibration = Some(ScannerCalibration {
+                ir1_intrinsics: k,
+                ir2_intrinsics: scan_cal::CameraIntrinsics { cx: 72., ..k },
+                rgb_intrinsics: k,
+                ir1_distortion: Default::default(),
+                ir2_distortion: Default::default(),
+                rgb_distortion: Default::default(),
+                ir1_to_ir2: Default::default(),
+                ir1_to_rgb: Default::default(),
+                laser_planes: Vec::new(),
+                imu: imu.unwrap_or_default(),
+                frame_mapping: Default::default(),
+            });
+            b
+        };
+        let g = 9.80665f32;
+        let dps = std::f32::consts::PI / 180.0;
+        // Raw sample: accel reads 1g plus a +0.1 g z bias; gyro reads 1.5 deg/s yaw
+        // (around the gravity axis) — factory bias is 1 deg/s, so the true yaw is 0.5 deg/s.
+        let feed = |b: &mut LiveScannerBackend| {
+            for i in 0..10u64 {
+                b.process_capture_packet(
+                    SessionPacket::Imu(scan_driver::hid::ImuSample {
+                        timestamp_us: 1_000_000 + i * 10_000,
+                        accel_mps2: [0.0, 0.0, g * 1.1],
+                        gyro_rads: [0.0, 0.0, 1.5 * dps],
+                        temperature_c: 35.0,
+                    }),
+                    Instant::now(),
+                );
+            }
+        };
+
+        // With factory calibration: the corrected yaw (0.5 deg/s) stays below the
+        // stationary deadband, so no rotation integrates past the gravity snap, and the
+        // accel bias is removed from the locked gravity vector.
+        let mut b = make_backend(Some(scan_cal::ImuCalibration {
+            accel_bias: [0.0, 0.0, 0.1],
+            gyro_bias: [0.0, 0.0, 1.0], // deg/s
+            ..Default::default()
+        }));
+        feed(&mut b);
+        assert_eq!(b.imu.orientation, [0.0, 1.0, 0.0, 0.0]);
+        let a = b.latest_accel_cad.expect("accel");
+        // 1.1 g raw minus 0.1 g factory bias = exactly 1.0 g.
+        assert!((a[2] + g as f64).abs() < 1e-3, "z={}", a[2]);
+
+        // Without calibration: the full 1.5 deg/s gyro exceeds the deadband and integrates
+        // a small rotation on top of the gravity snap.
+        let mut b = make_backend(None);
+        feed(&mut b);
+        assert_ne!(b.imu.orientation, [0.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn pause_returns_to_armed_preview_with_live_tracking_and_stop_clears_preview() {
         let mut backend = LiveScannerBackend::disconnected();
         backend.state.device.scan_mode = ScanMode::BlueLaser7Line;
@@ -6774,9 +7135,11 @@ mod scheduling_tests {
         assert!(initial_pose.attach_viewport);
 
         // Pausing returns to Armed preview: emitters/laser stay enabled and viewport stays attached.
+        backend.recovery_round = 3;
         backend
             .send(UiCommand::Capture(CaptureCmd::PauseScan))
             .unwrap();
+        assert_eq!(backend.recovery_round, 0, "resume starts with trusted markers only");
         assert_eq!(backend.state.device.session_state, ScanSessionState::Paused);
         assert!(backend.is_armed_preview);
         assert!(backend.state.device.laser_enabled);
@@ -6934,5 +7297,306 @@ mod scheduling_tests {
         backend.clear_stream_preview_state();
         let flags_after: Vec<bool> = backend.state.markers.iter().map(|m| m.visible).collect();
         assert_eq!(flags_after, vec![false, false, false, false]);
+    }
+}
+
+#[cfg(test)]
+mod nir_capture_tests {
+    //! Replay a retained NIR stereo capture through the live backend path to prove
+    //! NIR + marker tracking seeds and holds (regression: NIR scan lost tracking
+    //! instantly on scan start while offline replay of the same frames succeeded).
+    use super::*;
+    use scan_io::raw_recording::{RawReader, StreamKind};
+    use std::{
+        fs::File,
+        io::BufReader,
+        path::{Path, PathBuf},
+    };
+
+    fn capture_inputs() -> Option<(PathBuf, PathBuf)> {
+        let captures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures");
+        let raw = captures.join("ir-baseline-20261206/stereo.raptor-raw");
+        let cal_dir = captures.join("calib-nir-20261206");
+        let cal_ready = cal_dir.join("prop_4026_baseline.bin").is_file()
+            && cal_dir.join("prop_4027_calib_table.bin").is_file();
+        (raw.is_file() && cal_ready).then_some((raw, cal_dir))
+    }
+
+    #[test]
+    fn nir_marker_scan_seeds_and_holds_tracking() {
+        let Some((raw_path, cal_dir)) = capture_inputs() else {
+            eprintln!("skipping: NIR capture or calibration absent");
+            return;
+        };
+        let cal = scan_cal::orbbec_flash::nir_stereo_calibration(
+            &std::fs::read(cal_dir.join("prop_4026_baseline.bin")).unwrap(),
+            &std::fs::read(cal_dir.join("prop_4027_calib_table.bin")).unwrap(),
+            1280,
+            800,
+        )
+        .unwrap();
+
+        let mut backend = LiveScannerBackend::disconnected();
+        backend.calibration = Some(cal.clone());
+        // Mirror the driver's NIR-mode compute overrides (NIR marker detector on).
+        let mut profile = ComputeProfile::default();
+        profile.markers.use_nir_detector = true;
+        backend.pipeline = DepthPipeline::cpu_reference(profile);
+        backend.state.device.scan_mode = ScanMode::NirStructuredLight;
+        backend.state.device.tracking_mode = TrackingMode::Marker;
+        backend.state.device.session_state = ScanSessionState::Scanning;
+        backend.capture_after_us = 0;
+        let (x_l, x_r, y_t, y_b) = nir_stereo_overlap_bounds(&cal, 275.0);
+        backend.world_origin_mm = Some([0.5 * (x_l + x_r), 0.5 * (y_t + y_b), 275.0]);
+
+        let mut reader =
+            RawReader::open(BufReader::new(File::open(&raw_path).unwrap())).unwrap();
+        let mut pairs = 0usize;
+        let mut seeded_at: Option<usize> = None;
+        while let Some(rec) = reader.next_record().unwrap() {
+            if !matches!(rec.kind, StreamKind::Ir1 | StreamKind::Ir2) {
+                continue;
+            }
+            let packet = if rec.kind == StreamKind::Ir1 {
+                SessionPacket::Ir1 {
+                    sequence: rec.sequence,
+                    timestamp_us: rec.timestamp_us,
+                    width: u32::from(rec.width),
+                    height: u32::from(rec.height),
+                    gray8: rec.payload,
+                    is_laser_frame: false,
+                }
+            } else {
+                SessionPacket::Ir2 {
+                    sequence: rec.sequence,
+                    timestamp_us: rec.timestamp_us,
+                    width: u32::from(rec.width),
+                    height: u32::from(rec.height),
+                    gray8: rec.payload,
+                }
+            };
+            if let Some(pair) = backend.synchronizer.push(packet) {
+                backend.process_pair(pair);
+                pairs += 1;
+                if seeded_at.is_none() && !backend.marker_map.is_empty() {
+                    seeded_at = Some(pairs);
+                }
+                if pairs >= 120 {
+                    break;
+                }
+            }
+        }
+
+        assert!(pairs >= 100, "only {pairs} stereo pairs from capture");
+        let seeded = seeded_at.expect("NIR marker map never seeded during live replay");
+        eprintln!("seeded after {seeded} pairs; map={} health={:?}", backend.marker_map.len(), backend.state.device.tracking_health);
+        assert!(
+            backend.marker_map.len() >= 3,
+            "marker map seeded with only {} markers",
+            backend.marker_map.len()
+        );
+        assert_eq!(
+            backend.state.device.tracking_health,
+            TrackingHealth::Locked,
+            "tracking not Locked after seeding"
+        );
+        // Tracking must hold over the remaining frames (no instant loss).
+        assert!(
+            backend.current_marker_pose.is_some(),
+            "marker pose dropped after seeding"
+        );
+    }
+
+    #[test]
+    fn marker_distance_advice_matches_optical_range() {
+        let opt = [150.0f32, 400.0];
+        assert_eq!(
+            marker_distance_advice_from_zs(&[], opt),
+            MarkerDistanceAdvice::Unknown
+        );
+        assert_eq!(
+            marker_distance_advice_from_zs(&[120.0, 130.0, 140.0], opt),
+            MarkerDistanceAdvice::TooClose
+        );
+        assert_eq!(
+            marker_distance_advice_from_zs(&[420.0, 450.0, 500.0], opt),
+            MarkerDistanceAdvice::TooFar
+        );
+        assert_eq!(
+            marker_distance_advice_from_zs(&[200.0, 250.0, 300.0], opt),
+            MarkerDistanceAdvice::Normal
+        );
+        // Median, not mean: one stray close marker must not flip the advice.
+        assert_eq!(
+            marker_distance_advice_from_zs(&[80.0, 260.0, 270.0, 280.0, 290.0], opt),
+            MarkerDistanceAdvice::Normal
+        );
+    }
+}
+
+#[cfg(test)]
+mod hardware_tests {
+    //! Live hardware probe for marker tracking (run with `--ignored` on a connected Raptor).
+    //! Drives the real backend: arm -> simulated physical Start -> tick loop, printing
+    //! tracking-health transitions, marker counts, and backend logs for diagnosis.
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn probe(mode: ScanMode, label: &str, seconds: u64) {
+        let mut backend = LiveScannerBackend::new();
+        assert!(
+            backend.state.device.connected,
+            "no scanner connected for hardware probe"
+        );
+        backend
+            .send(UiCommand::Capture(CaptureCmd::SetScanMode(mode)))
+            .expect("set scan mode");
+        backend
+            .send(UiCommand::Capture(CaptureCmd::SetTrackingMode(
+                TrackingMode::Marker,
+            )))
+            .expect("set tracking mode");
+        backend
+            .send(UiCommand::Capture(CaptureCmd::StartScan))
+            .expect("arm scanner");
+
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            backend.tick(0.016);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let snap = backend.snapshot();
+        eprintln!(
+            "[{label}] armed: exposure_us={} gain={} exposure_range={:?} state={:?} detected={} preview_markers={} health={:?} settle={} ctrl_settle={}",
+            snap.device.exposure_us,
+            snap.device.gain,
+            snap.device.capabilities.exposure_range_us,
+            snap.device.session_state,
+            snap.device.detected_markers,
+            backend.state.markers.len(),
+            snap.device.tracking_health,
+            backend.ae_settle_until_us,
+            backend.session.as_ref().map_or(0, |s| s.control_settle_until_us()),
+        );
+
+        backend.toggle_physical_start_pause();
+        let start = Instant::now();
+        let mut last_health = None;
+        let mut first_seed: Option<(u64, usize)> = None;
+        let mut diag_done = false;
+        let mut next_telemetry = 1.0f64;
+        while start.elapsed() < Duration::from_secs(seconds) {
+            backend.tick(0.016);
+            std::thread::sleep(Duration::from_millis(8));
+            if !diag_done && let Some((w, h, gray)) = backend.last_ir2_gray.as_ref() {
+                diag_done = true;
+                let cfg = &backend.pipeline.profile.markers;
+                eprintln!(
+                    "[{label}] frame {w}x{h} marker cfg: use_nir={} z={}..{} map_tol={}",
+                    cfg.use_nir_detector, cfg.z_min_mm, cfg.z_max_mm, cfg.map_tol_mm,
+                );
+                if let Some(cal) = &backend.calibration {
+                    eprintln!(
+                        "[{label}] cal: {}x{} fx={:.2} baseline_tx={:.3}",
+                        cal.ir1_intrinsics.width,
+                        cal.ir1_intrinsics.height,
+                        cal.ir1_intrinsics.fx,
+                        cal.ir1_to_ir2.translation[0],
+                    );
+                }
+                let det = backend.pipeline.detect_blobs(gray, *w, *h, backend.calibration.as_ref());
+                eprintln!("[{label}] pipeline detect_blobs on live IR2: {}", det.len());
+                let direct = scan_cal::board::detect_nir_markers(
+                    gray, *w, *h, backend.calibration.as_ref(), 150.0, 650.0,
+                );
+                eprintln!("[{label}] detect_nir_markers(150..650) on live IR2: {}", direct.len());
+                eprintln!(
+                    "[{label}] emitters: blue_markers={} white_leds={} tracking={:?} rgb={}",
+                    backend.state.device.tracking_mode == TrackingMode::Marker,
+                    backend.state.device.color_mapping
+                        || backend.state.device.tracking_mode == TrackingMode::Texture,
+                    backend.state.device.tracking_mode,
+                    backend.state.device.color_mapping,
+                );
+            }
+            if start.elapsed().as_secs_f64() >= next_telemetry {
+                next_telemetry += 1.0;
+                let now_us = monotonic_us();
+                let sess = backend.session.as_ref();
+                eprintln!(
+                    "[{label} +{:.1}s] health={:?} ir1_markers={} ir2_blobs={} map={} pose={} reg_pts={} reg_fails={} exp={}us gain={} dist={:?} cap_open_ms={:.0} ae_settle_ms={:.0} ctrl_settle_ms={:.0} sync_drop={} pkt_drop={} rej={}",
+                    start.elapsed().as_secs_f64(),
+                    backend.state.device.tracking_health,
+                    backend.state.device.detected_markers,
+                    backend.last_ir2_blobs.len(),
+                    backend.marker_map.len(),
+                    backend.current_marker_pose.is_some(),
+                    backend.last_reg_points,
+                    backend.consecutive_reg_failures,
+                    backend.state.device.exposure_us,
+                    backend.state.device.gain,
+                    backend.state.device.working_distance_mm,
+                    (now_us - backend.capture_after_us).max(0) as f64 / 1000.0,
+                    (backend.ae_settle_until_us - now_us).max(0) as f64 / 1000.0,
+                    sess.map_or(0, |s| (s.control_settle_until_us() - now_us).max(0)) as f64
+                        / 1000.0,
+                    backend.synchronizer.discarded,
+                    backend.performance_capture_counts.0,
+                    backend.performance_capture_counts.1,
+                );
+            }
+            let health = backend.state.device.tracking_health;
+            if last_health != Some(health) {
+                eprintln!(
+                    "[{label} +{:.1}s] health {:?} -> {:?} detected={} map={} pose={} sync_discarded={}",
+                    start.elapsed().as_secs_f64(),
+                    last_health.unwrap_or(TrackingHealth::Idle),
+                    health,
+                    backend.state.device.detected_markers,
+                    backend.marker_map.len(),
+                    backend.current_marker_pose.is_some(),
+                    backend.synchronizer.discarded,
+                );
+                last_health = Some(health);
+            }
+            if first_seed.is_none() && !backend.marker_map.is_empty() {
+                first_seed = Some((start.elapsed().as_secs_f64() as u64, backend.marker_map.len()));
+            }
+        }
+        eprintln!(
+            "[{label}] after {seconds}s: health={:?} detected={} map={} pose={} first_seed={:?} capture_after={} now={} ae_settle={} fps_frames={} reg_failures={} reg_pts={} sync_drop={} pkt_drop={} rej={} exp={}us gain={}",
+            backend.state.device.tracking_health,
+            backend.state.device.detected_markers,
+            backend.marker_map.len(),
+            backend.current_marker_pose.is_some(),
+            first_seed,
+            backend.capture_after_us,
+            monotonic_us(),
+            backend.ae_settle_until_us,
+            backend.fps_frames,
+            backend.consecutive_reg_failures,
+            backend.last_reg_points,
+            backend.synchronizer.discarded,
+            backend.performance_capture_counts.0,
+            backend.performance_capture_counts.1,
+            backend.state.device.exposure_us,
+            backend.state.device.gain,
+        );
+        for entry in &backend.state.logs {
+            eprintln!("[{label} log {:?}] {}", entry.level, entry.message);
+        }
+        let _ = backend.send(UiCommand::Capture(CaptureCmd::StopScan));
+    }
+
+    #[test]
+    #[ignore]
+    fn nir_marker_live_probe() {
+        probe(ScanMode::NirStructuredLight, "nir", 20);
+    }
+
+    #[test]
+    #[ignore]
+    fn laser_marker_live_probe() {
+        probe(ScanMode::BlueLaser7Line, "laser", 20);
     }
 }

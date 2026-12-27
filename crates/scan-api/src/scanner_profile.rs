@@ -241,6 +241,9 @@ impl ScannerProfile {
             d.white_led_level = 0;
         }
         d.tracking_mode = self.tracking;
+        if self.mode != ScanMode::BlueLaser7Line || self.tracking != TrackingMode::Marker {
+            d.hybrid_tracking = false;
+        }
         d.auto_exposure = self.auto_exposure;
         d.exposure_us = self.exposure_us;
         d.gain = self.gain;
@@ -366,6 +369,7 @@ mod tests {
             ..Default::default()
         };
         let mut d = DeviceStatus {
+            hybrid_tracking: true,
             color_mapping: true,
             white_led_level: 3,
             laser_power: 2,
@@ -376,6 +380,7 @@ mod tests {
             .push((source.scan_mode, [120., 380.]));
         let profile = ScannerProfile::from_device(&source);
         profile.apply(&mut d);
+        assert!(!d.hybrid_tracking);
         assert_eq!(ScannerProfile::from_device(&d), profile);
         assert_eq!(d.capabilities.working_distance_mm, [120., 380.]);
         assert_eq!((d.color_mapping, d.white_led_level), (false, 0));

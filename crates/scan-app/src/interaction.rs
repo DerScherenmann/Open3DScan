@@ -3,6 +3,8 @@
 
 use egui::Color32;
 use scan_api::SceneNodeId;
+mod surface;
+pub(crate) use surface::axis_name;
 
 /// A 3D point picked by clicking a marker or surface point in the viewport.
 #[derive(Debug, Clone, Copy)]
@@ -23,8 +25,7 @@ pub enum SinglePickMode {
     SelectMarkers,
     /// Click up to 3 points or markers to define the X-Z base plane in Coordinate System Align.
     CoordThreePoint,
-    /// Click a bore wall point to seed a Gauß cylinder measurement (AP 1b).
-    /// One-shot: the mode clears itself after the seed is sent.
+    /// Single or staged surface picks; surface.plane selects a datum fit.
     MetrologyCyl,
     PrecisionWall,
 }
@@ -140,6 +141,7 @@ impl Default for MetrologyPickParams {
 /// Shared interactive state between workflow panels (`EditPanel`, `AlignPanel`) and `ViewportWidget`.
 #[derive(Debug, Default)]
 pub struct ViewportInteraction {
+    pub(crate) surface: surface::SurfacePick,
     pub(crate) hole_tool: crate::hole_tool::HoleTool,
     #[cfg(feature = "experimental-t14")]
     pub voxel_display: VoxelDisplay,

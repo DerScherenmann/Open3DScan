@@ -204,7 +204,7 @@ pub(crate) fn extract_sources(
     (out, voxel)
 }
 
-fn weld_coincident(mesh: &mut TsdfMesh) {
+pub(super) fn weld_coincident(mesh: &mut TsdfMesh) {
     let mut vertices = HashMap::new();
     let mut remap = Vec::with_capacity(mesh.vertices.len());
     for (i, p) in mesh.vertices.iter().copied().enumerate() {
@@ -226,6 +226,10 @@ fn weld_coincident(mesh: &mut TsdfMesh) {
         key.sort_unstable();
         key.windows(2).all(|p| p[0] != p[1]) && quads.insert(key)
     });
+    compact_vertices(mesh, &mut remap);
+}
+
+pub(super) fn compact_vertices(mesh: &mut TsdfMesh, remap: &mut [u32]) {
     let mut used = vec![false; mesh.vertices.len()];
     for i in mesh
         .indices

@@ -368,7 +368,8 @@ fn native_historical_report_is_complete_honest_and_does_not_change_draft() {
         request_id: 1,
     };
     publish(&mut snap, request);
-    let mut panel = MeshPanel::default();
+    // Keep this draft independent of the part workflow's startup settings.
+    let mut panel = MeshPanel { goals: MeshGoals::BALANCED, ..Default::default() };
     snap.mesh_report
         .as_mut()
         .unwrap()
@@ -381,6 +382,8 @@ fn native_historical_report_is_complete_honest_and_does_not_change_draft() {
         });
     panel.variants.slots = [Some(selection(&snap, 0)), Some(selection(&snap, 1))];
     let ctx = egui::Context::default();
+    ctx.global_style_mut(|style| style.animation_time = 0.);
+    assert!(click(&mut panel, &snap, &ctx, "Erweitert").is_empty());
     let (commands, text) = frame(&mut panel, &snap, &ctx, vec![]);
     let text = text
         .into_iter()

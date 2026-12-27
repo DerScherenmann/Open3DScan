@@ -38,9 +38,9 @@ Entering a category and running a tool are separate decisions. Category availabi
 
 | Category | Scene prerequisite | Ordered workflow groups | Examples of secondary access |
 | --- | --- | --- | --- |
-| Bearbeiten / Edit | Non-empty cloud or mesh | Selection → Cleanup → Surface | Rectangle ▾ offers Lasso and Brush. Selection footer includes invert, clear and deletion. Cleanup footer includes islands and quality. |
+| Cloud | Non-empty point cloud | Model → Selection → Cleanup | Fusion model and Clone original act on the selected cloud. Rectangle ▾ offers Lasso and Brush. Selection footer includes invert, clear and deletion. Cleanup footer includes islands and quality. |
 | Ausrichten / Align | Non-empty cloud or mesh | Reference → Registration | Coordinates, base and transform precede multi-scan, register and merge. |
-| Netz / Mesh | Non-empty cloud or mesh | Build → Repair → Surface | Build footer exposes Reconstruct. Surface footer exposes Features. Smoothing shares its identity with Edit. |
+| Netz / Mesh | Non-empty cloud or mesh | Build → Repair → Surface | Build footer exposes Reconstruct. Surface footer exposes Features. Whole-mesh smoothing is a Mesh tool. |
 | Textur / Texture | Mesh with triangles | Mapping → Shading | Baking is an operation. The textured-view arrow offers vertex colors, Matcap and solid shading without rebaking. |
 | Messen / Measure | Any scene node | Measure → Analysis → Results | Plane ▾ offers sphere, cylinder fit and cone. Analysis footer includes heatmap, datum and CAD import. |
 
@@ -63,6 +63,12 @@ Scan and Export are reachable without an object. Exporting an object still requi
 
 Pinning a footer command or variant promotes it to a tile in its group, after its standard tiles. Never duplicate a primary tile, remove the catalog entry or repeat a grouped tool in the right-hand strip. Show a star in each pinned row. Update the star, toggle wording and visible strip immediately. Unpinning removes only a reference. Re-pinning appends the same ID. Batch editing supports adding, removing and reordering. The global default order is `Fit`, `Grid`, `Undo`. **Empty is valid:** removing the last pin and restarting must not reload the defaults. Reset is explicit.
 
+### Mesh → Build mesh
+
+Show edge rounding (relative strength, not a CAD radius), small-hole filling (maximum **perimeter** in mm, initially 6 mm) and an opt-in solid check. Keep voxel and legacy profile controls collapsed. A filled patch is an estimate, never a measurement. Batch filling skips exterior, ambiguous and intersecting patches. A fully measured through-bore has no open rim and is not a hole to fill.
+
+Solid requires one connected oriented shell without boundary, pinched vertices, degenerate faces or self-intersections and with positive volume. Reject unrepairable inputs before publishing a result. Studio stores the verified triangulation; Export → Objects → STEP revalidates the current geometry and writes a B-rep with shared edges and planar triangle faces in mm. It does not infer a feature tree or analytic fillets. Prefer smaller meshes for CAD transfer. Reconstruct uses a fixed 6 mm cap when its solid option is enabled.
+
 ## 4. Inspector and operation lifecycle
 
 **Einstellungen → Darstellung → Werkzeugdarstellung** / **Settings → Appearance → Tool inspector** selects the host. A tool has one parameter model and one dispatch path, regardless of how it was opened.
@@ -74,6 +80,12 @@ Pinning a footer command or variant promotes it to a tile in its group, after it
 | Center | Remaining space | Vulkan viewport, camera controls, selection overlays and operation previews. |
 | Optional right panel | 296 wide, range 250–400 | Camera and distance HUD in Scan; feature tree outside Scan. Keep widths and scrolling independent. |
 | Bottom | Status 26; console 150, range 90–340 | Keep transient status separate from scrollable diagnostics and job details. |
+
+### Shared tool fields (docked and floating)
+
+Use the same reading order everywhere: active source and units, decisive input, current step, optional details. `ui_kit::fields::step` combines the existing Neutral Dark card and uppercase muted heading. Use `fields::number` with a suffix inside a wrapping row, `segment` for short choices, and a labelled dropdown for references. Never abbreviate the selected reference to its direction alone. Use one cyan `primary_button` per step, neutral alternatives, then `fields::advanced` (closed by default). Keep validation adjacent to the input. Preserve the fixed host footer; no new dialog or color palette.
+
+Fusion: grid → preview → create a visible mesh plus a hidden full-source cloud in one undo step, or adopt only the cloud. Fitting: surface points → direction → evaluate. The right tree controls overlays independently of the source; signed colors use a labelled millimetre scale, not a pass/fail judgement.
 
 ### Click contract
 

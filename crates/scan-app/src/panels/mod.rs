@@ -60,7 +60,7 @@ impl WorkflowStage {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Scan => "Scan",
-            Self::Edit => "Edit",
+            Self::Edit => "Cloud",
             Self::Align => "Align",
             Self::Mesh => "Mesh",
             Self::Texture => "Texture",
@@ -72,7 +72,7 @@ impl WorkflowStage {
     pub fn full_title(self) -> &'static str {
         match self {
             Self::Scan => "Live Capture",
-            Self::Edit => "Point Cloud & Mesh",
+            Self::Edit => "Edit and fuse point clouds",
             Self::Align => "Multi-Scan Alignment",
             Self::Mesh => "Meshing & Repair",
             Self::Texture => "UV & Texturing",

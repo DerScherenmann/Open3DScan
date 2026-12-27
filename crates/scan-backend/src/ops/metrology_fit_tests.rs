@@ -13,6 +13,15 @@ use scan_api::{
 
 use super::SceneStore;
 use super::metrology::handle_metrology_cmd;
+use scan_api::AxisConstraint::{ParallelToMeasurement, PerpendicularToDatum};
+mod cross_node;
+mod surface_project;
+fn click(s: &AppStateSnapshot, target: scan_api::SceneNodeId, seed_mm: [f32; 3], constraint: scan_api::AxisConstraint, held_radius_mm: Option<f32>) -> MetrologyCmd {
+    MetrologyCmd::FitConstrainedCylinderFromPoint {
+        target, seed_mm, project_epoch: s.project_epoch, constraint,
+        sigma_factor: 3., held_radius_mm, window_inset_mm: Some([0.5, 0.5]),
+    }
+}
 
 /// Deterministic LCG (same convention as the gauss_fit tests).
 struct Rng(u64);
@@ -99,6 +108,32 @@ fn insert_cloud_node(
     id
 }
 
+#[test]
+fn search_points_unite_separate_walls_and_reject_other_bores() {
+    let (mut pts,mut normals)=bore_wall(6.35,10.,360.,&mut Rng(51),0.008);
+    let part=pts.len();
+    for (x,z) in [(0.,15.),(25.,0.)] {
+        for i in 0..part {
+            let p=pts[i]; pts.push([p[0]+x,p[1],p[2]+z]); normals.push(normals[i]);
+        }
+    }
+    let mut store=SceneStore::default(); let mut s=AppStateSnapshot::default();
+    let target=insert_cloud_node(&mut store,&mut s,pts,normals,"Wand");
+    let project_epoch=s.project_epoch;
+    let fit=|seeds,automatic| MetrologyCmd::FitSurface {target,project_epoch,revision:1,seeds,automatic,
+        plane:false,constraint:Some(scan_api::AxisConstraint::WorldAxis(2)),sigma_factor:0.,held_radius_mm:None,window_inset_mm:None};
+    let start=[6.35,0.,5.];
+    for cmd in [fit(vec![start,start,[6.35,0.,20.]],0),fit(vec![start],4)] {
+        handle_metrology_cmd(&mut store,&mut s,&mut vec![],cmd).unwrap();
+        let m=s.cylinder_measurements.last().unwrap();
+        assert!(m.used.len()>part && m.used.iter().all(|&i| (i as usize)<2*part));
+        assert!(m.used.windows(2).all(|p|p[0]<p[1]));
+        assert!(m.axis[2].abs()>0.99999 && m.free_fit.is_some());
+    }
+    assert!(handle_metrology_cmd(&mut store,&mut s,&mut vec![],fit(vec![start,[31.35,0.,5.]],0)).is_err());
+    assert_eq!(s.cylinder_measurements.len(),2);
+    assert!(store.clouds[&target].deviation_mm.is_none());
+}
 #[test]
 fn click_seed_measures_bore_and_colors_residuals() {
     let mut rng = Rng(0x5EED_BACC);
@@ -197,6 +232,29 @@ fn fit_primitive_cylinder_uses_same_kernel_on_whole_node() {
         .last()
         .expect("primitive cylinder fit must report");
     assert!((r.radius_mm - 4.5).abs() < 0.03, "radius {}", r.radius_mm);
+    assert!(store.clouds[&id].deviation_mm.is_none(),"The eye must hide the entire measurement, not leave a baked heatmap");
+}
+
+#[test]
+fn search_points_plane_across_gap_with_other_plane() {
+    let (mut pts,mut normals)=plane_patch(0.25,25,&mut Rng(8),0.002);
+    let count=pts.len();
+    for (x,y) in [(25.,0.),(50.,2.)]{for i in 0..count {
+        let p=pts[i];pts.push([p[0]+x,p[1]+y,p[2]]);normals.push([0.,1.,0.]);
+    }}
+    let mut store=SceneStore::default(); let mut s=AppStateSnapshot::default();
+    let target=insert_cloud_node(&mut store,&mut s,pts,normals,"Pads");
+    let project_epoch=s.project_epoch;
+    let run=|seeds,automatic,revision|MetrologyCmd::FitSurface {target,project_epoch,revision,seeds,automatic,plane:true,constraint:None,sigma_factor:0.,held_radius_mm:None,window_inset_mm:None};
+    let a=[3.,0.,3.];let b=[28.,0.,3.];
+    for cmd in [run(vec![a,b],0,1),run(vec![a],4,1)]{
+        handle_metrology_cmd(&mut store,&mut s,&mut vec![],cmd).unwrap();
+        let d=s.datums.last().unwrap();
+        assert!(d.normal[1].abs()>0.999 && d.rms_mm<0.005);
+        assert!(d.used.iter().any(|&i|i as usize>=count) && d.used.iter().all(|&i|(i as usize)<count*2));
+    }
+    for cmd in [run(vec![a,b],1,2),run(vec![a,[53.,2.,3.]],0,1)] {assert!(handle_metrology_cmd(&mut store,&mut s,&mut vec![],cmd).is_err());}
+    assert_eq!(s.datums.len(),2);
 }
 
 #[test]

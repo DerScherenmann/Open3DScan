@@ -148,7 +148,7 @@ impl Settings {
         }
         let (a, b) = match s {
             Scan => ("Scan", "Live-Aufnahme"),
-            Edit => ("Bearbeiten", "Punktwolke & Netz"),
+            Edit => ("Cloud", "Punktwolken bearbeiten und fusionieren"),
             Align => ("Ausrichten", "Scans ausrichten"),
             Mesh => ("Netz", "Vernetzung & Reparatur"),
             Texture => ("Textur", "UV & Textur"),

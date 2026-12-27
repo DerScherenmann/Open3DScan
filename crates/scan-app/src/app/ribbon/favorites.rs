@@ -413,16 +413,18 @@ fn group_tiles_promote_only_their_own_pins_in_scope_order() {
     }
     let visible = pins.visible(Workspace::Studio);
     let edit = groups(WorkflowStage::Edit);
-    let (tiles, menu) = edit[1].contents(&visible);
+    let (tiles, menu) = edit[2].contents(&visible);
     assert_eq!(tiles, [Outliers, Balance, Floor, Quality, Islands]);
     assert_eq!(menu, [Outliers, Balance, Floor, Islands, Quality]);
-    assert_eq!(edit[0].contents(&visible).0, [BoxPick, Selection, Lasso]);
-    assert_eq!(edit[2].contents(&visible).0, [Smooth]);
+    assert_eq!(edit[1].contents(&visible).0, [BoxPick, Selection, Lasso]);
+    assert_eq!(edit[0].contents(&visible).0, [FusionCloud, CloneCloud]);
+    assert_eq!(Smooth.stage(), Some(WorkflowStage::Mesh));
+    assert_eq!(FusionCloud.stage(), Some(WorkflowStage::Edit));
     for group in groups(WorkflowStage::Mesh) {
         assert_eq!(group.contents(&visible).0, group.1);
     }
     pins.toggle(studio, Islands);
-    let (tiles, after) = edit[1].contents(&pins.visible(Workspace::Studio));
+    let (tiles, after) = edit[2].contents(&pins.visible(Workspace::Studio));
     assert_eq!(tiles, [Outliers, Balance, Floor, Quality]);
     assert_eq!(after, menu);
 }

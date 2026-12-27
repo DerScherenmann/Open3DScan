@@ -7,6 +7,7 @@ pub mod gauss_fit;
 pub mod goal_repair;
 pub mod hole_patch;
 pub mod safety;
+pub mod solid;
 #[cfg(test)]
 mod goal_stress_tests;
 

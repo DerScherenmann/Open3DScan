@@ -5,6 +5,190 @@ const CLOUD: &str = "Ausreißer (defekt)";
 const MESH: &str = "Ganzes Netz glätten";
 
 #[test]
+fn surface_inspector_exposes_search_and_direction_before_dimensions() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    snap.scene[0].visible = true;
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Arc::new(Mutex::new(snap)), Default::default())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Metrology;
+    press(&mut app, &ctx, "Zylinder");
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("Zylinderachse") && frame.contains("Automatisch ergänzen"), "{frame}");
+    assert!(!frame.contains("Fester Ø") && !frame.contains("(Esc) (Escape)"), "{frame}");
+    press(&mut app, &ctx, "Mehrere");
+    assert!(app_frame(&mut app, &ctx).contains("Auswahl auswerten"));
+    press(&mut app, &ctx, "Ebene");
+    let frame = app_frame(&mut app, &ctx);
+    assert!(app.interaction.surface.plane && !frame.contains("Zylinderachse"));
+    assert!(!frame.contains("(Esc) (Escape)"));
+}
+
+#[test]
+fn small_mesh_inspector_keeps_rounding_and_confirmation_visible() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Arc::new(Mutex::new(snap)), Default::default())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Mesh;
+    press(&mut app, &ctx, "Vernetzen");
+    // 960 × 620 at 125% scale. Let the viewport area settle after resizing.
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut visible = Vec::new();
+    for _ in 0..3 {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(768., 496.))),
+            ..Default::default()
+        }, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+        visible.clear();
+        for s in out.shapes {
+            if let egui::epaint::Shape::Text(t) = s.shape
+                && s.clip_rect.contains(t.visual_bounding_rect().center()) {
+                visible.push(t.galley.text().to_owned());
+            }
+        }
+    }
+    for label in ["Kantenverrundung", "Anwenden", "Abbrechen"] {
+        assert!(visible.iter().any(|s| s == label), "missing {label}: {visible:?}");
+    }
+    assert!(!visible.iter().any(|s| s == "Lasso"));
+}
+
+#[test]
+fn simple_part_controls_and_solid_dispatch() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    let ctx = egui::Context::default();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Arc::new(Mutex::new(snap)), control.clone())), WindowState::default(), None);
+    app.stage = WorkflowStage::Mesh;
+    press(&mut app, &ctx, "Vernetzen");
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("Kantenverrundung") && frame.contains("Kleine Löcher schließen"), "{frame}");
+    assert!(frame.contains("Nur Hauptfläche"), "{frame}");
+    press(&mut app, &ctx, "Nur Hauptfläche");
+    assert!(!frame.contains("ZIELPROFIL (INTERAKTIV)") && !frame.contains("Oktree-Tiefe"));
+    press(&mut app, &ctx, "Wasserdichten Körper erzeugen");
+    assert!(app_frame(&mut app, &ctx).contains("STEP"));
+    press(&mut app, &ctx, "Anwenden");
+    assert!(matches!(control.lock().unwrap().edits.last(), Some(UiCommand::Mesh(MeshCmd::PartMesh { solid:true, main_only:false, max_perimeter_mm:6., .. }))));
+}
+
+#[test]
+fn cloud_category_hosts_fusion_without_mesh_controls() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Arc::new(Mutex::new(snap)), Default::default())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("Cloud") && frame.contains("Fusionsmodell"));
+    assert!(!frame.contains(MESH));
+    press(&mut app, &ctx, "Fusionsmodell");
+    assert!(app_frame(&mut app, &ctx).contains("Keine Messzeitleiste"));
+}
+
+#[test]
+fn fusion_inspector_targets_the_loaded_branch_and_explicit_preview() {
+    for model in [false,true] {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    let node = snap.scene[0].id;
+    snap.active_node = Some(node);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_cloud_revision = Some(42);
+    snap.timelines.push(ScanTimeline {
+        node, cursor: 3, frames: 3, voxel_mm: 0.25, noise: NoiseFilter::Classic,
+        steps: Arc::new([0,1,1].into_iter().map(|parent| ScanStep {
+            parent, timestamp_us: 0, sample: vec![], laser: None,
+        }).collect()),
+    });
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(snap));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())), WindowState::default(), None);
+    app.stage = WorkflowStage::Edit;
+    press(&mut app, &ctx, "Fusionsmodell");
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("2 Messschritte") && frame.contains("Fusionsraster"), "{frame}");
+    // At 125% scaling the minimum window must still let the user reach the controls.
+    let mut small = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(768., 496.))),
+        ..Default::default()
+    }, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()));
+    small.textures_delta.clear();
+    assert!(small.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t)
+        if t.galley.text() == "Fusionsraster" && s.clip_rect.contains(t.visual_bounding_rect().center()))));
+    assert!(control.lock().unwrap().edits.is_empty());
+    press(&mut app, &ctx, "Vorschau berechnen");
+    let (r, stop) = match control.lock().unwrap().edits.as_slice() {
+        [UiCommand::Mesh(MeshCmd::FusionPreview(r, stop))] => (*r, stop.clone()),
+        _ => panic!("expected one preview"),
+    };
+    assert_eq!((r.source, r.cursor, r.revision), (node, 3, 42));
+    assert!(!r.optimize);
+    app.settings.saved.language = crate::preferences::Language::English;
+    app.settings.saved.floating_tools = true;
+    app_frame(&mut app, &ctx);
+    assert!(app_frame(&mut app, &ctx).contains("Fusion grid"));
+    state.lock().unwrap().timelines[0].cursor = 2;
+    app_frame(&mut app, &ctx);
+    assert!(stop.load(std::sync::atomic::Ordering::Acquire));
+    assert!(matches!(control.lock().unwrap().edits.last(), Some(UiCommand::Mesh(MeshCmd::FusionCancel))));
+    app.settings.saved.floating_tools = false;
+    let tool = ribbon::catalog::Tool::FusionCloud;
+    let mut preset = app.edit_panel.parameters(tool);
+    assert!(app.edit_panel.restore(tool, &preset));
+    preset["voxel"] = serde_json::json!(0.0);
+    assert!(!app.edit_panel.restore(tool, &preset));
+    press(&mut app, &ctx, "Compute preview");
+    let (r, stop) = match control.lock().unwrap().edits.last().unwrap() {
+        UiCommand::Mesh(MeshCmd::FusionPreview(r, stop)) => (*r, stop.clone()),
+        _ => panic!("expected a fresh preview"),
+    };
+    state.lock().unwrap().fusion_preview = Some(Arc::new(FusionPreview {
+        request:r, cloud:Default::default(), full:0, frames:2, bytes:0, rms:None,
+        pairs:0, quality:0., evidence:[0.;4],
+    }));
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("Preview") && !frame.contains("Robust weighting"));
+    assert!(frame.contains("Create model"), "{frame}");
+    press(&mut app, &ctx, "Show source for comparison");
+    assert!(!app.edit_panel.show_fusion(&state.lock().unwrap()));
+    press(&mut app, &ctx, if model {"Create model"} else {"Apply as new point cloud"});
+    app.finish_operation(&state.lock().unwrap(), &mut vec![], true);
+    assert!(!stop.load(std::sync::atomic::Ordering::Acquire));
+    if model {
+        assert!(matches!(control.lock().unwrap().edits.as_slice(), [_,_,_,UiCommand::Mesh(MeshCmd::FusionModel(req,0))] if *req == r));
+    } else {
+        assert!(matches!(control.lock().unwrap().edits.as_slice(), [_,_,_,UiCommand::Mesh(MeshCmd::FusionApply(req))] if *req == r));
+    }
+    }
+}
+
+#[test]
 fn density_balance_requires_timeline_and_explicit_confirmation() {
     use ribbon::catalog::Tool;
     use serde_json::json;
@@ -130,6 +314,8 @@ fn edit_reasons_and_exact_commands() {
                 .unwrap_err().contains(reason));
         }
         *state.lock().unwrap() = s;
+        let mesh = matches!(id, 11 | 12 | 22);
+        app.stage = if mesh { WorkflowStage::Mesh } else { WorkflowStage::Edit };
         let frame = app_frame_events(&mut app, &ctx, vec![]);
         if recording {
             assert_eq!(app.stage, WorkflowStage::Scan);
@@ -142,10 +328,8 @@ fn edit_reasons_and_exact_commands() {
             "missing {reason}: {:?}",
             &frame[..frame.len().min(28)]
         );
-        for label in [CLOUD, MESH] {
-            press(&mut app, &ctx, label);
-            assert!(control.lock().unwrap().edits.is_empty());
-        }
+        press(&mut app, &ctx, if mesh { MESH } else { CLOUD });
+        assert!(control.lock().unwrap().edits.is_empty());
     }
     app.set_stage(WorkflowStage::Edit, &snap, &mut Vec::new());
     for (id, label, why) in [
@@ -155,7 +339,9 @@ fn edit_reasons_and_exact_commands() {
         let mut s = snap.clone();
         s.active_node = Some(SceneNodeId(id));
         *state.lock().unwrap() = s;
+        app.stage = if label == CLOUD { WorkflowStage::Mesh } else { WorkflowStage::Edit };
         assert!(app_frame(&mut app, &ctx).contains(why));
+        app.stage = if label == CLOUD { WorkflowStage::Edit } else { WorkflowStage::Mesh };
         let count = control.lock().unwrap().edits.len();
         press(&mut app, &ctx, label);
         assert_eq!(control.lock().unwrap().edits.len(), count);
@@ -205,6 +391,9 @@ fn edit_mesh_only_respects_presets_and_does_not_retarget_a_held_click() {
     let tab = app.settings.stage(WorkflowStage::Edit, false);
     press(&mut app, &ctx, tab);
     assert_eq!(app.stage, WorkflowStage::Edit);
+    assert!(!app_frame(&mut app, &ctx).contains(MESH));
+    press(&mut app, &ctx, "Netz");
+    assert_eq!(app.stage, WorkflowStage::Mesh);
     let panel_ctx = egui::Context::default();
     click(&mut app.mesh_panel, &snap, &panel_ctx, "Glättung aus");
     assert!(app_frame(&mut app, &ctx).contains("Glättung aus"));
@@ -260,7 +449,7 @@ fn press(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
     let pos = shapes
         .iter()
         .find(|(t, _)| t == label)
-        .unwrap_or_else(|| panic!("missing {label} in Bearbeiten"))
+        .unwrap_or_else(|| panic!("missing {label} in {:?}", app.stage))
         .1;
     if matches!(label, CLOUD | MESH) {
         assert!(pos.y < 180., "{label} below quick actions: {pos:?}");
@@ -677,6 +866,7 @@ fn edit_click_changes_only_selected_geometry() {
             .collect::<Vec<_>>()
     };
     for label in [CLOUD, MESH] {
+        app.stage = if label == CLOUD { WorkflowStage::Edit } else { WorkflowStage::Mesh };
         let before = geometry(&app);
         press(&mut app, &ctx, label);
         assert_eq!(geometry(&app), before);
@@ -694,7 +884,9 @@ fn edit_click_changes_only_selected_geometry() {
             )))))
             .unwrap();
         let before = geometry(&app);
+        app.stage = if wrong == CLOUD { WorkflowStage::Edit } else { WorkflowStage::Mesh };
         press(&mut app, &ctx, wrong);
+        app.stage = if label == CLOUD { WorkflowStage::Edit } else { WorkflowStage::Mesh };
         assert_eq!(archive_state(&app), frozen);
         assert_eq!(geometry(&app), before);
         press(&mut app, &ctx, label);

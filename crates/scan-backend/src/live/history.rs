@@ -13,7 +13,7 @@ pub(super) struct Pending {
     undo: crate::ops::SceneSnapshot,
 }
 
-fn geometry(c: &PointCloudBuffer) -> [u8; 32] {
+pub(crate) fn geometry(c: &PointCloudBuffer) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update((c.positions.len() as u64).to_le_bytes());
     for &v in c.positions.iter().flatten() {
@@ -108,11 +108,16 @@ impl LiveScannerBackend {
         {
             return Err("Scan zuerst beenden und Abschluss abwarten".into());
         }
-        if self.state.project_epoch != epoch {
+        self.store.offline_log(&self.state, id, epoch)
+    }
+}
+
+impl SceneStore {
+    fn offline_log(&self, state: &AppStateSnapshot, id: SceneNodeId, epoch: u64) -> Result<Timeline, String> {
+        if state.project_epoch != epoch || state.recording_raw {
             return Err("Projekt wurde gewechselt".into());
         }
-        let node = self
-            .state
+        let node = state
             .scene
             .iter()
             .find(|n| n.id == id)
@@ -125,11 +130,10 @@ impl LiveScannerBackend {
                 "Nur unveränderte, entsperrte Scanquellen unterstützen die Zeitleiste".into(),
             );
         }
-        if !self.store.clouds.contains_key(&id) {
+        if !self.clouds.contains_key(&id) {
             return Err("Punktwolke fehlt".into());
         }
         let t = self
-            .store
             .timelines
             .get(&id)
             .ok_or("Keine Messhistorie für diesen Scan")?
@@ -139,14 +143,16 @@ impl LiveScannerBackend {
         if t.cursor == 0 || t.cursor > t.frames.len() {
             return Err("Kein gültiger Messstand".into());
         }
-        if let Some(s) = self.store.merged_sources.get(&id)
+        if let Some(s) = self.merged_sources.get(&id)
             && (s.len() != 1 || s[0].origin != id || !s[0].original)
         {
             return Err("Keine eindeutige Einzelquelle für diesen Messverlauf".into());
         }
         Ok(t)
     }
+}
 
+impl LiveScannerBackend {
     fn checked_log(&self, id: SceneNodeId, epoch: u64) -> Result<Timeline, String> {
         let t = self.replay_log(id, epoch)?;
         if geometry(&self.store.clouds[&id]) != t.geometry
@@ -206,6 +212,7 @@ impl LiveScannerBackend {
     }
 
     pub(super) fn resume_setup(&mut self, p: Pending) {
+        self.clear_tracking_aids();
         self.marker_map.reset();
         self.marker_map_preloaded = true;
         self.resuming = true;
@@ -268,22 +275,34 @@ impl LiveScannerBackend {
     pub(super) fn balance_scan(
         &mut self, id: SceneNodeId, epoch: u64, cursor: usize, cap: u8,
     ) -> Result<(), String> {
-        if self.store.clouds.get(&id).is_some_and(|c| c.selected.contains(&true)) {
+        if self.session.is_some() || self.final_surface.is_some() || self.capture_finish.is_some() || self.recorder.is_some() {
+            return Err("Scan zuerst beenden und Abschluss abwarten".into());
+        }
+        self.store.balance_cloud(&mut self.state, &mut self.events, id, epoch, cursor, cap)
+    }
+}
+
+impl SceneStore {
+    pub(crate) fn balance_cloud(
+        &mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>,
+        id: SceneNodeId, epoch: u64, cursor: usize, cap: u8,
+    ) -> Result<(), String> {
+        if self.clouds.get(&id).is_some_and(|c| c.selected.contains(&true)) {
             return Err("Auswahl aufheben – der Dichteausgleich benötigt die ganze Messzeitleiste".into());
         }
-        let t = self.replay_log(id, epoch)?;
-        if self.state.active_node != Some(id) || t.cursor != cursor
-            || matches!(self.state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+        let t = self.offline_log(state, id, epoch)?;
+        if state.active_node != Some(id) || t.cursor != cursor
+            || matches!(state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
         {
             return Err("Auswahl oder Messstand geändert – Scan erneut wählen".into());
         }
-        let index = self.state.scene.iter().position(|n| n.id == id && n.visible)
+        let index = state.scene.iter().position(|n| n.id == id && n.visible)
             .ok_or("Scan zuerst einblenden")?;
-        let current = &self.store.clouds[&id];
+        let current = &self.clouds[&id];
         if current.positions.is_empty() {
             return Err("Keine verbleibenden Punkte für den Dichteausgleich".into());
         }
-        let sources = self.store.shared_sources(id);
+        let sources = self.shared_sources(id);
         let [source] = sources.as_slice() else {
             return Err("Fusionsquelle für den Messverlauf fehlt".into());
         };
@@ -322,7 +341,7 @@ impl LiveScannerBackend {
                 }
                 original.vertices
             };
-            transfer_edits(&mut cloud, original, &source.support)?;
+            transfer_edits(&mut cloud, original, &source.support, t.voxel)?;
         }
         if pose != Pose3::identity() {
             for p in &mut cloud.positions {
@@ -335,32 +354,35 @@ impl LiveScannerBackend {
         let cloud = Arc::new(cloud);
         // Publish only the finished reconstruction. Do not attach the unfiltered
         // timeline: seeking it would silently replace the balanced volume.
-        let undo = self.store.capture_snapshot(&self.state, "Messdichte ausgleichen");
-        let mut node = self.state.scene[index].clone();
-        let result = self.store.alloc_id();
+        let undo = self.capture_snapshot(state, "Messdichte ausgleichen");
+        let mut node = state.scene[index].clone();
+        let result = self.alloc_id();
         node.id = result;
         node.name = format!("{} · Dichte {cap} · Schritt {cursor}", node.name);
-        self.state.scene[index].visible = false;
-        self.state.scene.push(node);
-        self.store.volumes.insert(result, Arc::new(Mutex::new(volume)));
+        state.scene[index].visible = false;
+        state.scene.push(node);
+        self.volumes.insert(result, Arc::new(Mutex::new(volume)));
         if pose != Pose3::identity() {
-            self.store.volume_poses.insert(result, pose);
+            self.volume_poses.insert(result, pose);
         }
-        self.store.clouds.insert(result, cloud.clone());
-        crate::ops::update_node_cloud_stats(&mut self.state, result, &cloud);
-        self.store.retain_original(&mut self.state, result, false);
-        self.state.active_node = Some(result);
-        self.state.markers = cloud.markers.clone();
-        self.state.device.detected_markers = cloud.markers.len();
-        self.state.shading_mode = scan_api::ShadingMode::Solid;
-        self.store.push_undo(undo, &mut self.state);
-        self.events.push(BackendEvent::NodeUpdated(id));
-        self.events.push(BackendEvent::NodeCreated(result));
-        push_log(&mut self.state, &mut self.events, LogLevel::Info,
+        self.clouds.insert(result, cloud.clone());
+        crate::ops::update_node_cloud_stats(state, result, &cloud);
+        self.retain_original(state, result, false);
+        state.active_node = Some(result);
+        state.markers = cloud.markers.clone();
+        state.device.detected_markers = cloud.markers.len();
+        state.shading_mode = scan_api::ShadingMode::Solid;
+        self.push_undo(undo, state);
+        events.push(BackendEvent::NodeUpdated(id));
+        events.push(BackendEvent::NodeCreated(result));
+        push_log(state, events, LogLevel::Info,
             format!("Dichtekopie: {skipped} von {total} Messbeiträgen ausgelassen, {} Oberflächenpunkte. Original erhalten.", cloud.positions.len()));
         Ok(())
     }
 
+}
+
+impl LiveScannerBackend {
     pub(super) fn seek_scan(
         &mut self,
         id: SceneNodeId,
@@ -393,6 +415,7 @@ impl LiveScannerBackend {
         self.store.timelines.insert(id, Arc::new(Mutex::new(t)));
         self.active_scan_node = Some(id);
         self.state.active_node = Some(id);
+        self.clear_tracking_aids();
         self.marker_map.reset();
         self.marker_map_preloaded = false;
         self.fusion
@@ -408,21 +431,25 @@ impl LiveScannerBackend {
 /// Transfer the deletion mask in fusion coordinates. A nearest search on the
 /// surviving points alone would bring back isolated deletions and narrow cuts.
 /// Match against the complete pre-edit surface, never against display indices.
-fn transfer_edits(
+pub(crate) fn transfer_edits(
     copy: &mut PointCloudBuffer,
     original: Vec<[f32; 3]>,
     support: &[[f32; 3]],
+    source_pitch_mm: f32,
 ) -> Result<(), String> {
     use scan_slam::tracker::SpatialPointGrid;
 
-    let pitch = f64::from(copy.point_spacing_mm);
+    // The mask lives on the source lattice. A finer replay must still reach
+    // its original owners, including deleted owners which veto the match.
+    // SpatialPointGrid checks only the adjacent buckets: scale both together.
+    let pitch = f64::from(source_pitch_mm.max(copy.point_spacing_mm));
     let points: Vec<_> = original.into_iter().map(|p| p.map(f64::from)).collect();
     let grid = SpatialPointGrid::build(&points, pitch);
     let mut kept = vec![false; points.len()];
     // Rigid alignment and its inverse round through f32. No arbitrary snapping
     // to other surfaces when the retained volume does not match the scan.
     for &p in support {
-        let (index, _) = grid.nearest_within(&points, p.map(f64::from), (0.02 * pitch).powi(2))
+        let (index, _) = grid.nearest_within(&points, p.map(f64::from), (0.02 * f64::from(source_pitch_mm)).powi(2))
             .ok_or("Bearbeitung passt nicht zur gespeicherten Scanoberfläche")?;
         kept[index] = true;
     }

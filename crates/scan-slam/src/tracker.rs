@@ -1,6 +1,10 @@
 //! Real-time tracking: IMU orientation integrator, 3D marker/3-point Horn alignment,
 //! and 6-DoF Gauss-Newton Point-to-Plane ICP.
 
+mod hybrid;
+mod quality;
+pub use hybrid::HybridReference;
+pub use quality::MarkerQuality;
 use crate::math::{
     Pose3, add, cross, dot, exp_so3, norm, normalize, quat_mul, quat_normalize, quat_to_mat3,
     scale, solve_linear, sub,
@@ -895,8 +899,7 @@ struct MarkerKeyframe {
 /// is locked (`0.90^25 ≈ 0.07`). Slow by design: a genuinely occluded marker must survive
 /// multi-second blind spots without losing reference status permanently.
 const TRUST_MISS_DECAY: f32 = 0.90;
-/// Markers whose trust decayed to/below this threshold are removed from the map
-/// (phantom/ghost pruning): ~28 consecutive fair-chance misses from full trust.
+/// Reserved for geometrically contradicted markers, never ordinary occlusion.
 const PRUNE_TRUST: f32 = 0.05;
 /// Trust restored per matched-inlier frame (`+0.15` recovers from ~0.1 to full in 6 frames).
 const TRUST_MATCH_GAIN: f32 = 0.15;
@@ -936,6 +939,8 @@ pub struct GlobalMarkerMap {
     /// restored by matched-inlier frames. Markers below [`REFERENCE_MIN_TRUST`] are excluded
     /// from global relocalization reference sets until they re-earn trust.
     trust: Vec<f32>,
+    evidence: Vec<quality::Evidence>,
+    frame_pairs: Vec<(usize, usize)>,
     /// EMA of accepted-fit RMS in mm (`None` until the first accepted fit). Baseline for the
     /// degraded-fit guard: a minority fit far worse than the recent norm must not silently
     /// replace a healthy lock.
@@ -956,23 +961,28 @@ impl GlobalMarkerMap {
         self.diameters_world.clear();
         self.obs_counts.clear();
         self.trust.clear();
+        self.evidence.clear();
+        self.frame_pairs.clear();
         self.rms_ema = None;
         self.pending.clear();
         self.bundle_keyframes.clear();
     }
 
-    /// Remove all markers whose trust decayed to/below [`PRUNE_TRUST`] — phantom/ghost
-    /// markers that repeatedly fail to match while tracking is locked. Rebuilds bundle
+    /// Remove geometrically discredited live markers. Rebuilds bundle
     /// keyframes (drops observations of removed markers, shifts surviving indices) so no
     /// stale indices remain. Returns the number of removed markers.
     pub fn prune_dead_markers(&mut self) -> usize {
         let dead: Vec<usize> = (0..self.len())
-            .filter(|&i| self.trust.get(i).copied().unwrap_or(1.0) <= PRUNE_TRUST)
+            .filter(|&i| self.obs_counts.get(i) != Some(&u32::MAX)
+                && self.trust.get(i).copied().unwrap_or(1.0) <= PRUNE_TRUST)
             .collect();
         if dead.is_empty() {
             return 0;
         }
+        self.frame_pairs.clear();
+        self.evidence.resize_with(self.len(), quality::Evidence::default);
         for &i in dead.iter().rev() {
+            self.evidence.remove(i);
             self.markers_world.remove(i);
             self.normals_world.remove(i);
             self.view_dirs_world.remove(i);
@@ -1047,7 +1057,9 @@ impl GlobalMarkerMap {
             if dot(cam_back, self.front_hemisphere_dir(j)) <= 0.05 {
                 continue;
             }
-            self.trust[j] = (self.trust[j] * TRUST_MISS_DECAY).max(0.0);
+            if self.obs_counts.get(j) != Some(&u32::MAX) {
+                self.trust[j] = (self.trust[j] * TRUST_MISS_DECAY).max(0.10);
+            }
         }
     }
 
@@ -1775,6 +1787,15 @@ impl GlobalMarkerMap {
             }
             return None;
         }
+        // A displaced disk can pull its own residual inside the local gate and
+        // spoil the RMS for every other marker. Exclude at most one pair, only
+        // if six or more other pairs independently contradict its position.
+        if tracked_locally && pairs.len() > consensus.max(6) && obs_diameters_mm.is_some()
+            && let Some((refined, excluded)) = self.isolate_displaced_disk(obs_cam, &pairs, pose, verify_tol)
+        {
+            pose = refined;
+            pairs.remove(excluded);
+        }
         // Stranded-near-observation check: a healthy pose matches (almost) every
         // observation that sits near the map. When MANY observations are near misses
         // (within the near window of some map marker) relative to the matched count,
@@ -1972,10 +1993,8 @@ impl GlobalMarkerMap {
         merge_radius_mm: f64,
         allow_global: bool,
     ) -> Option<MarkerMapMatch> {
-        // Ghost pruning: markers whose trust decayed to/below the prune threshold
-        // (phantoms that repeatedly failed to match while tracking was locked) are
-        // removed from the map before matching, so they can neither steal observations
-        // nor appear in the UI. Safe point: no transient indices exist yet this frame.
+        self.frame_pairs.clear();
+        // Only remove disproved markers before computing new indices.
         if self.trust.iter().any(|&t| t <= PRUNE_TRUST) {
             self.prune_dead_markers();
         }
@@ -2173,6 +2192,7 @@ impl GlobalMarkerMap {
         }
         if tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required {
             self.update_marker_trust(&pose, &matched_indices);
+            self.observe_geometry(obs_cam, obs_diameters_mm, &pose, &matched_indices, inlier_tol_mm);
             let kf_obs: Vec<(usize, [f64; 3])> = obs_cam
                 .iter()
                 .filter_map(|&p_cam| {
@@ -2518,6 +2538,52 @@ mod tests {
         }
         assert_eq!(map.len(), 6);
         assert!(m.rms_mm < 0.1);
+    }
+
+    #[test]
+    fn marker_index_stereo_and_multiview_contradiction() {
+        let mut points = [[0.,0.,300.],[40.,0.,310.],[0.,55.,300.],[60.,70.,320.],[90.,15.,305.],[95.,65.,280.],[25.,20.,300.]];
+        let mut map=GlobalMarkerMap::new();
+        for _ in 0..5 { map.track_or_relocalize(&points,None,1.,1.,4,8.); }
+        let frame=|map:&mut GlobalMarkerMap, points:[[f64;3];7], x:f64| {
+            let mut pose=Pose3::identity();pose.t[0]=x;
+            let obs=points.map(|p|pose.inverse().transform_point(p));
+            map.track_or_relocalize_with_diameters(&obs,Some(&[6.;7]),Some(pose),2.5,2.5,4,8.).unwrap();
+            map.observe_stereo(|i|Some(if i==1 {(1.2,0.6)}else{(0.1,1.)}));
+        };
+        for _ in 0..20 {frame(&mut map,points,0.);}
+        assert!(map.marker_quality(0).unwrap().score>map.marker_quality(1).unwrap().score);
+        points[6][0]+=2.8;
+        for _ in 0..40 {frame(&mut map,points,0.);}
+        assert_eq!(map.len(),7,"a single view is insufficient for deletion");
+        for _ in 0..5 {frame(&mut map,points,40.);}
+        assert_eq!(map.len(),6,"{:?} {:?}",map.trusts(),map.evidence.last());
+    }
+
+    #[test]
+    fn marker_index_measures_geometry_and_survives_occlusion() {
+        let points = [[0.,0.,300.],[40.,0.,310.],[0.,55.,300.],[60.,70.,320.],[90.,15.,305.],[95.,65.,280.]];
+        let mut map=GlobalMarkerMap::new();
+        for _ in 0..5 { map.track_or_relocalize(&points,None,1.,1.,4,8.); }
+        for i in 0..60 {
+            let mut observed=points;
+            observed[5][2]+=if i%2==0 {0.5} else {-0.5};
+            map.track_or_relocalize(&observed,Some(Pose3::identity()),1.,1.,4,8.).unwrap();
+        }
+        let solid=map.marker_quality(4).unwrap();
+        let jitter=map.marker_quality(5).unwrap();
+        assert!(solid.score>jitter.score && solid.position_rms_mm<jitter.position_rms_mm);
+        assert_eq!(solid.samples,60);
+        for _ in 0..120 {
+            map.track_or_relocalize(&points[..4],Some(Pose3::identity()),1.,1.,4,8.).unwrap();
+        }
+        assert_eq!(map.len(),6);
+        assert_eq!(map.marker_quality(4).unwrap().score,solid.score);
+        assert!(!map.is_reference_candidate(4));
+        assert!(map.recovery_view(8).is_reference_candidate(4));
+        assert!(!map.is_reference_candidate(4));
+        map.reset();
+        assert!(map.marker_quality(4).is_none());
     }
 
     #[test]

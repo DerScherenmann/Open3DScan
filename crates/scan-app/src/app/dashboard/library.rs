@@ -13,6 +13,13 @@ use std::{
 
 const LIMIT: usize = 24;
 
+// Match the canonical names used by discovery, including relative save paths.
+pub(super) fn document_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
 pub(super) struct Entry {
     pub path: PathBuf,
     pub modified: SystemTime,
