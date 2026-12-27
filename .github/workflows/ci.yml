@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+      - "work/**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Check, Clippy & Test (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check whitespace and script syntax
+        run: |
+          git diff --check
+          for s in tools/package_release.sh tools/udev/build-packages.sh tools/package_capture_rc.sh; do
+            [ -f "$s" ] && sh -n "$s"
+          done
+          if [ -f tools/install-desktop.py ]; then
+            python3 -m py_compile tools/install-desktop.py
+          fi
+
+      - name: Cargo check
+        run: cargo check --workspace --locked
+
+      - name: Cargo clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Cargo test
+        run: |
+          umask 0022
+          cargo test --workspace --locked
+
+  packaging-smoke:
+    name: Packaging Smoke (Linux x86_64)
+    runs-on: ubuntu-24.04
+    needs: check-and-test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ \
+            pkg-config \
+            dpkg-dev \
+            rpm \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build setup helper packages & check release build
+        run: |
+          if [ -f tools/udev/build-packages.sh ]; then
+            sh tools/udev/build-packages.sh
+            export OPEN3DSCAN_SETUP_PACKAGES="${{ github.workspace }}/target/setup-packages"
+          fi
+          cargo check --release --locked --no-default-features -p scan-app -p scan-cli
