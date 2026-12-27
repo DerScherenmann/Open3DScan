@@ -2,6 +2,9 @@ use super::*;
 use scan_api::ProjectCmd;
 #[derive(Default)]
 pub(crate) struct Recovery {
+    // Owned by this project generation, independent of node deletion and undo.
+    generated: std::collections::BTreeSet<std::path::PathBuf>,
+    source: Option<std::path::PathBuf>,
     dirty: bool,
     due: Option<std::time::Instant>,
     path: Option<std::path::PathBuf>,
@@ -10,44 +13,30 @@ pub(crate) struct Recovery {
     next_retry: Option<std::time::Instant>,
 }
 impl Recovery {
-    // Continue draining a resumed timeline even when the window is minimized.
-    pub(crate) fn tick_journal(&mut self, b: &mut LiveScannerBackend, now: std::time::Instant) {
-        if self.next_retry.is_some_and(|due| now < due) {
-            return;
+    fn join_checkpoint(&mut self) -> Result<(), String> {
+        if let Some(job) = self.job.take() {
+            job.join().map_err(|_| "SSD checkpoint failed")??;
         }
-        self.next_retry = Some(now + std::time::Duration::from_millis(100));
-        if let Some(log) = b
-            .pending_resume
-            .as_ref()
-            .map(|p| &p.log)
-            .or_else(|| b.active_scan_node.and_then(|id| b.store.timelines.get(&id)))
-            && let Ok(mut t) = log.try_lock()
-        {
-            if b.session.is_some() {
-                t.retry_journal();
-            }
-            if let Some(msg) = t.journal_error()
-                && self.warning.as_ref() != Some(&msg)
-            {
-                self.warning = Some(msg.clone());
-                push_log(
-                    &mut b.state,
-                    &mut b.events,
-                    LogLevel::Warn,
-                    format!("SSD journal: {msg}"),
-                );
-            }
+        Ok(())
+    }
+
+    fn retire(&mut self, include_source: bool) -> Result<(), String> {
+        if let Some(path) = self.path.take() {
+            self.generated.insert(path);
         }
+        while let Some(path) = self.generated.first() {
+            crate::ops::retire_recovery(path)?;
+            self.generated.pop_first();
+        }
+        if include_source && let Some(path) = &self.source {
+            crate::ops::retire_recovery(path)?;
+            self.source = None;
+        }
+        Ok(())
     }
     pub(crate) fn note(&mut self, c: &UiCommand) {
         use scan_api::{EditCmd, MeshCmd, SceneCmd};
         match c {
-            UiCommand::Project(ProjectCmd::NewProject | ProjectCmd::OpenProject(_)) => {
-                self.dirty = false;
-                self.path = None;
-                self.warning = None;
-                return;
-            }
             UiCommand::Project(
                 ProjectCmd::CloneOriginal { .. } | ProjectCmd::ExtractSelection { .. },
             )
@@ -58,9 +47,7 @@ impl Recovery {
                 | SceneCmd::DeleteNode(_)
                 | SceneCmd::RenameNode(..),
             )
-            | UiCommand::Capture(
-                CaptureCmd::StopScan | CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. },
-            )
+            | UiCommand::Capture(CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. })
             | UiCommand::Metrology(_) => {}
             UiCommand::WithCloudSource { command, .. } => return self.note(command),
             UiCommand::Mesh(m)
@@ -81,32 +68,138 @@ impl Recovery {
                 ) => {}
             _ => return,
         }
+        self.mark_dirty();
+    }
+
+    pub(super) fn mark_dirty(&mut self) {
         self.dirty = true;
         self.due = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
     }
-    pub(crate) fn poll(&mut self, b: &mut LiveScannerBackend, state: &AppStateSnapshot) {
+}
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
+}
+impl LiveScannerBackend {
+    pub(super) fn project_command(&mut self, cmd: ProjectCmd) -> Result<(), String> {
+        let epoch = self.state.project_epoch;
+        let save = matches!(cmd, ProjectCmd::SaveProject(_));
+        let discard = matches!(cmd, ProjectCmd::DiscardProject { .. });
+        if let ProjectCmd::DiscardProject { epoch: expected } = &cmd
+            && *expected != epoch
+        {
+            return Err("Project changed before discard".into());
+        }
+        if (save || discard)
+            && (self.recorder.is_some()
+                || self.state.recording_raw
+                || self.state.active_job.is_some()
+                || !matches!(
+                    self.state.device.session_state,
+                    ScanSessionState::Ready | ScanSessionState::Disconnected
+                ))
+        {
+            return Err("Finish capture and processing before saving or discarding".into());
+        }
+        // An alias can refer to the manifest being replaced. Wait before reading
+        // any recovery file, independently of whether we own its cleanup.
+        let opening_recovery = matches!(&cmd, ProjectCmd::OpenProject(path)
+            if path.extension().is_some_and(|ext| ext == "o3dt" || ext == "o3dp"));
+        if save || discard || opening_recovery {
+            self.recovery.join_checkpoint()?;
+        }
+        let source = match &cmd {
+            ProjectCmd::OpenProject(path)
+                if opening_recovery
+                    && scan_slam::ssd::workspace()
+                        .is_some_and(|root| path.parent() == Some(&root)) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        if let ProjectCmd::OpenProject(path) = &cmd
+            && path.extension().is_some_and(|ext| ext == "o3dt")
+        {
+            self.restore_journal(path)?;
+        } else {
+            let cmd = if discard { ProjectCmd::NewProject } else { cmd };
+            handle_project_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
+        }
+        if save || discard {
+            // Commit succeeded. An unlink failure is a cleanup warning, not a
+            // failed save or a reason to keep showing the discarded scene.
+            self.recovery.dirty = false;
+            self.recovery.due = None;
+            if let Err(e) = self.recovery.retire(save) {
+                self.report_error(format!("SSD recovery cleanup: {e}"));
+            }
+        }
+        if self.state.project_epoch != epoch {
+            // Implicit replacement preserves the previous project's files.
+            if let Err(e) = self.recovery.join_checkpoint() {
+                self.report_error(e);
+            }
+            self.recovery = Recovery::default();
+            self.recovery.source = source;
+        }
+        Ok(())
+    }
+    // Continue draining a resumed timeline even when the window is minimized.
+    pub(crate) fn tick_journal(&mut self, now: std::time::Instant) {
+        if self.recovery.next_retry.is_some_and(|due| now < due) {
+            return;
+        }
+        self.recovery.next_retry = Some(now + std::time::Duration::from_millis(100));
+        if let Some(log) = self.pending_resume.as_ref().map(|p| &p.log).or_else(|| {
+            self.active_scan_node
+                .and_then(|id| self.store.timelines.get(&id))
+        }) && let Ok(mut t) = log.try_lock()
+        {
+            if self.session.is_some() {
+                t.retry_journal();
+            }
+            if let Some(msg) = t.journal_error()
+                && self.recovery.warning.as_ref() != Some(&msg)
+            {
+                self.recovery.warning = Some(msg.clone());
+                push_log(
+                    &mut self.state,
+                    &mut self.events,
+                    LogLevel::Warn,
+                    format!("SSD journal: {msg}"),
+                );
+            }
+        }
+    }
+    pub(crate) fn poll_recovery(&mut self, state: &AppStateSnapshot) {
         let Some(root) = scan_slam::ssd::workspace() else {
             return;
         };
-        if std::mem::take(&mut b.checkpoint_after_stop) {
-            self.note(&UiCommand::Capture(CaptureCmd::StopScan));
-        }
-        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
-            let job = self.job.take().unwrap();
+        if self
+            .recovery
+            .job
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
+            let job = self.recovery.job.take().unwrap();
             match job.join() {
                 Ok(Ok(())) => {
-                    if let Some(path) = &self.path {
-                        b.report_info(format!("SSD checkpoint: {}", path.display()));
+                    if let Some(path) = &self.recovery.path {
+                        self.report_info(format!("SSD checkpoint: {}", path.display()));
                     }
                 }
-                Ok(Err(e)) => b.report_error(e),
-                Err(_) => b.report_error("SSD checkpoint failed".into()),
+                Ok(Err(e)) => self.report_error(e),
+                Err(_) => self.report_error("SSD checkpoint failed".into()),
             }
         }
-        if b.session.is_some()
+        if self.session.is_some()
             || state.recording_raw
-            || b.final_surface.is_some()
-            || b.capture_finish.is_some()
+            || self.final_surface.is_some()
+            || self.capture_finish.is_some()
             || state.active_job.is_some()
             || !matches!(
                 state.device.session_state,
@@ -115,10 +208,13 @@ impl Recovery {
         {
             return;
         }
-        b.store.poll_undo_disk();
-        if !self.dirty
-            || self.job.is_some()
-            || self.due.is_some_and(|d| std::time::Instant::now() < d)
+        self.store.poll_undo_disk();
+        if !self.recovery.dirty
+            || self.recovery.job.is_some()
+            || self
+                .recovery
+                .due
+                .is_some_and(|d| std::time::Instant::now() < d)
             || state.scene.is_empty()
         {
             return;
@@ -131,12 +227,13 @@ impl Recovery {
         if scan_api::memory::MemoryReading::read()
             .is_some_and(|m| m.available_mib < 1024 + points.saturating_mul(128) / (1 << 20))
         {
-            self.due = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-            b.report_info("SSD checkpoint deferred: low memory".into());
+            self.recovery.due =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            self.report_info("SSD checkpoint deferred: low memory".into());
             return;
         }
-        self.dirty = false;
-        let path = self.path.get_or_insert_with(|| {
+        self.recovery.dirty = false;
+        let path = self.recovery.path.get_or_insert_with(|| {
             root.join(format!(
                 "project-{}-{}-{}.o3dp",
                 std::process::id(),
@@ -147,34 +244,30 @@ impl Recovery {
                     .as_nanos()
             ))
         });
-        match b.store.checkpoint_job(state, path) {
-            Ok(job) => self.job = Some(job),
-            Err(e) => b.report_error(e),
+        match self.store.checkpoint_job(state, path) {
+            Ok(job) => self.recovery.job = Some(job),
+            Err(e) => self.report_error(e),
         }
     }
-}
-impl Drop for Recovery {
-    fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            let _ = job.join();
-        }
-    }
-}
-impl LiveScannerBackend {
+
     // Called after the final fusion reply, never on a frame or pause.
     pub(super) fn sync_scan_journal(&mut self, id: SceneNodeId) {
         if scan_slam::ssd::workspace().is_none() {
             return;
         }
         if let Some(log) = self.store.timelines.get(&id) {
-            let result = log
-                .lock()
-                .map_err(|_| "Timeline locked".to_string())
-                .and_then(|mut t| t.checkpoint());
-            match result {
-                Ok(Some(path)) => self.report_info(format!("SSD journal: {}", path.display())),
-                Err(e) => self.report_error(format!("SSD journal: {e}")),
-                Ok(None) => (),
+            let (path, result) = match log.lock() {
+                Ok(mut t) => t.finish_journal(),
+                Err(_) => (None, Err("Timeline locked".to_owned())),
+            };
+            if let Some(path) = path {
+                if result.is_ok() {
+                    self.report_info(format!("SSD journal: {}", path.display()));
+                }
+                self.recovery.generated.insert(path);
+            }
+            if let Err(e) = result {
+                self.report_error(format!("SSD journal: {e}"));
             }
         }
         if let Some(v) = self.store.volumes.get(&id)
@@ -266,14 +359,9 @@ fn schedule_mutations_not_selection() {
     assert!(!r.dirty);
     r.note(&UiCommand::Scene(scan_api::SceneCmd::Undo));
     assert!(r.dirty);
-    r.note(&UiCommand::Project(ProjectCmd::NewProject));
-    assert!(!r.dirty);
 }
-#[test]
-fn journal_open_is_atomic_and_restores_timeline() {
-    let dir = std::env::temp_dir().join(format!("journal-open-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let _guard = scan_slam::ssd::test_workspace(&dir, 16 << 20);
+#[cfg(test)]
+fn journal_fixture() -> std::path::PathBuf {
     let mut t = crate::timeline::Timeline::new(0.5, 2., [0; 32], scan_api::NoiseFilter::Adaptive);
     let points: Vec<_> = (0..32)
         .flat_map(|x| (0..24).map(move |y| [x as f64 * 0.5, y as f64 * 0.5, 0.]))
@@ -289,10 +377,64 @@ fn journal_open_is_atomic_and_restores_timeline() {
             None,
         );
     }
-    let path = t.checkpoint().unwrap().unwrap();
     assert!(t.rebuild_bounded(t.cursor, 0).is_err());
+    t.checkpoint().unwrap().unwrap()
+}
+#[test]
+fn open_waits_for_pending_checkpoint_replacement() {
+    let dir = std::env::temp_dir().join(format!("pending-open-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _guard = scan_slam::ssd::test_workspace(&dir, 16 << 20);
     let mut b = LiveScannerBackend::offline();
-    b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(path)))
+    let source = journal_fixture();
+    b.project_command(ProjectCmd::OpenProject(source.clone()))
+        .unwrap();
+    let path = dir.join("project-12-0-123.o3dp");
+    b.state.scene[0].name = "old".into();
+    b.store
+        .checkpoint_job(&b.snapshot(), &path)
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    b.state.scene[0].name = "new".into();
+    let state = b.snapshot();
+    let store = std::mem::take(&mut b.store);
+    b.recovery.path = Some(path.clone());
+    let target = path.clone();
+    b.recovery.job = Some(std::thread::spawn(scan_slam::ssd::scoped_job(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        store.checkpoint_job(&state, &target)?.join().unwrap()
+    })));
+    b.project_command(ProjectCmd::OpenProject(path.clone()))
+        .unwrap();
+    assert_eq!(b.state.scene[0].name, "new");
+    assert!(path.exists() && source.exists());
+
+    let epoch = b.state.project_epoch;
+    b.recovery.job = Some(std::thread::spawn(|| Err("checkpoint failed".into())));
+    let alias = dir
+        .join("..")
+        .join(dir.file_name().unwrap())
+        .join(source.file_name().unwrap());
+    let err = b
+        .project_command(ProjectCmd::OpenProject(alias))
+        .unwrap_err();
+    assert_eq!(err, "checkpoint failed");
+    assert_eq!(b.state.project_epoch, epoch);
+    assert_eq!(b.recovery.source.as_ref(), Some(&path));
+    assert!(path.exists() && source.exists());
+    drop(b);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn journal_open_is_atomic_and_restores_timeline() {
+    let dir = std::env::temp_dir().join(format!("journal-open-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _guard = scan_slam::ssd::test_workspace(&dir, 16 << 20);
+    let path = journal_fixture();
+    let mut b = LiveScannerBackend::offline();
+    b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(path.clone())))
         .unwrap();
     let id = b.state.active_node.unwrap();
     assert_eq!(b.snapshot().timelines[0].frames, 6);
@@ -307,16 +449,66 @@ fn journal_open_is_atomic_and_restores_timeline() {
     );
     assert_eq!(b.state.project_epoch, epoch);
     assert_eq!(b.state.active_node, Some(id));
-    let mut recovery = Recovery::default();
-    recovery.note(&UiCommand::Scene(scan_api::SceneCmd::Undo));
-    recovery.due = None;
+    let saved = dir.with_extension("raptor-proj");
+    assert!(
+        b.send(UiCommand::Project(ProjectCmd::SaveProject(
+            dir.join("protected")
+        )))
+        .is_err()
+    );
+    b.send(UiCommand::Project(ProjectCmd::SaveCompactCopy {
+        path: saved.clone(),
+        epoch,
+    }))
+    .unwrap();
+    assert!(path.exists());
+    let generated = b.store.timelines[&id]
+        .lock()
+        .unwrap()
+        .checkpoint()
+        .unwrap()
+        .unwrap();
+    b.sync_scan_journal(id);
+    let pending = dir.join("project-12-0-123.o3dp");
+    b.recovery.path = Some(pending.clone());
+    b.recovery.job = Some(b.store.checkpoint_job(&b.snapshot(), &pending).unwrap());
+    b.recovery.mark_dirty();
+    b.send(UiCommand::Project(ProjectCmd::SaveProject(saved.clone())))
+        .unwrap();
+    assert!(
+        !path.exists(),
+        "full save must retire the recovered journal"
+    );
+    assert!(!generated.exists());
+    assert!(!pending.exists());
+    assert!(b.recovery.job.is_none());
+    b.active_scan_node = Some(id);
+    b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+    assert!(!b.recovery.dirty);
+    assert!(b.final_surface.is_none());
+    let next = b.store.timelines[&id]
+        .lock()
+        .unwrap()
+        .checkpoint()
+        .unwrap()
+        .unwrap();
+    b.sync_scan_journal(id);
+    assert!(
+        next.exists(),
+        "a later stop must not reuse an unlinked writer"
+    );
+    b.send(UiCommand::Project(ProjectCmd::SaveProject(saved.clone())))
+        .unwrap();
+    assert!(!next.exists());
+    b.recovery.note(&UiCommand::Scene(scan_api::SceneCmd::Undo));
+    b.recovery.due = None;
     let mut snap = b.snapshot();
     snap.device.session_state = ScanSessionState::Paused;
-    recovery.poll(&mut b, &snap);
-    assert!(recovery.job.is_none());
+    b.poll_recovery(&snap);
+    assert!(b.recovery.job.is_none());
     snap.device.session_state = ScanSessionState::Disconnected;
-    recovery.poll(&mut b, &snap);
-    if recovery.job.is_none() {
+    b.poll_recovery(&snap);
+    if b.recovery.job.is_none() {
         assert!(
             scan_api::memory::MemoryReading::read()
                 .unwrap()
@@ -324,14 +516,104 @@ fn journal_open_is_atomic_and_restores_timeline() {
                 < 1025
         );
     } else {
-        recovery.job.take().unwrap().join().unwrap().unwrap();
-        let project = recovery.path.take().unwrap();
-        b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(project)))
+        b.recovery.job.take().unwrap().join().unwrap().unwrap();
+        let project = b.recovery.path.take().unwrap();
+        b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(project.clone())))
             .unwrap();
         assert_eq!(b.snapshot().timelines[0].frames, 6);
         assert!(b.state.project_path.is_none());
+        b.send(UiCommand::Project(ProjectCmd::SaveProject(saved.clone())))
+            .unwrap();
+        assert!(!project.exists());
     }
-    drop(t);
+    let outside = dir.with_extension("o3dt");
+    std::fs::rename(journal_fixture(), &outside).unwrap();
+    b.send(UiCommand::Project(ProjectCmd::OpenProject(outside.clone())))
+        .unwrap();
+    b.send(UiCommand::Project(ProjectCmd::SaveProject(saved.clone())))
+        .unwrap();
+    assert!(outside.exists());
+    std::fs::remove_file(outside).unwrap();
+    std::fs::remove_file(saved).unwrap();
+    drop(b);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stop_tracks_a_quota_limited_prefix_even_when_checkpoint_fails() {
+    let dir = std::env::temp_dir().join(format!("partial-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _guard = scan_slam::ssd::test_workspace(&dir, 256);
+    let mut b = LiveScannerBackend::offline();
+    let id = b.store.alloc_id();
+    let mut t = crate::timeline::Timeline::new(0.5, 2., [0; 32], scan_api::NoiseFilter::Classic);
+    t.push(1, false, vec![[0.; 3]], vec![[1.; 3]], None, vec![], None);
+    b.store
+        .timelines
+        .insert(id, Arc::new(std::sync::Mutex::new(t)));
+    b.sync_scan_journal(id);
+    let path = b
+        .recovery
+        .generated
+        .first()
+        .expect("missing durable prefix");
+    assert_eq!(
+        crate::timeline::Timeline::recover(path)
+            .unwrap()
+            .frames
+            .len(),
+        1
+    );
+    drop(b);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "exit preserves unsaved files"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn discard_only_retires_generated_branches_of_the_confirmed_project() {
+    let dir = std::env::temp_dir().join(format!("discard-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _guard = scan_slam::ssd::test_workspace(&dir, 16 << 20);
+    let source = journal_fixture();
+    let mut b = LiveScannerBackend::offline();
+    let mut branches = Vec::new();
+    for _ in 0..2 {
+        b.send(UiCommand::Project(ProjectCmd::OpenProject(source.clone())))
+            .unwrap();
+        let id = b.state.active_node.unwrap();
+        for _ in 0..2 {
+            let mut branch = b.store.timelines[&id].lock().unwrap().clone();
+            branches.push(branch.checkpoint().unwrap().unwrap());
+            b.store
+                .timelines
+                .insert(id, Arc::new(std::sync::Mutex::new(branch)));
+            b.sync_scan_journal(id);
+        }
+        b.send(UiCommand::Scene(SceneCmd::DeleteNode(id))).unwrap();
+    }
+    let epoch = b.state.project_epoch;
+    let discard = |epoch| UiCommand::Project(ProjectCmd::DiscardProject { epoch });
+    assert!(b.send(discard(epoch - 1)).is_err());
+    b.state.recording_raw = true;
+    assert!(b.send(discard(epoch)).is_err());
+    b.state.recording_raw = false;
+    b.recovery.job = Some(std::thread::spawn(|| Err("checkpoint failed".into())));
+    assert!(
+        b.send(discard(epoch))
+            .unwrap_err()
+            .contains("checkpoint failed")
+    );
+    assert_eq!(b.state.project_epoch, epoch);
+    assert!(branches.iter().all(|p| p.exists()));
+    b.send(discard(epoch)).unwrap();
+    assert!(b.state.project_epoch > epoch);
+    assert!(source.exists());
+    assert!(branches[..2].iter().all(|p| p.exists()));
+    assert!(branches[2..].iter().all(|p| !p.exists()));
     drop(b);
     std::fs::remove_dir_all(dir).unwrap();
 }

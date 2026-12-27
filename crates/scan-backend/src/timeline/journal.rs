@@ -23,6 +23,7 @@ const QUOTA_WARNING: &str = "Timeline journal: SSD quota exhausted";
 #[derive(Default)]
 pub(super) struct Journal {
     writer: Option<mpsc::SyncSender<Record>>,
+    thread: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     queued: usize,
     quota_blocked: bool,
     error: Arc<OnceLock<String>>,
@@ -75,6 +76,21 @@ impl Timeline {
         }
     }
 
+    /// Stop is a barrier: even an unsuccessful flush (e.g. quota) can
+    /// leave a recoverable prefix. Close its writer before any retirement;
+    /// the next branch must never append to an unlinked file.
+    pub(crate) fn finish_journal(&mut self) -> (Option<PathBuf>, Result<(), String>) {
+        let result = self.checkpoint().map(|_| ());
+        let journal = std::mem::take(&mut self.journal);
+        drop(journal.writer);
+        let path = match journal.thread.map(|thread| thread.join()) {
+            Some(Ok(path)) => path,
+            Some(Err(_)) => return (None, Err("Timeline journal writer panicked".into())),
+            None => None,
+        };
+        (path, result)
+    }
+
     pub fn checkpoint(&mut self) -> Result<Option<PathBuf>, String> {
         self.enqueue(true)
     }
@@ -95,14 +111,17 @@ impl Timeline {
             };
             let (tx, rx) = mpsc::sync_channel(QUEUE);
             let error = j.error.clone();
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("timeline-journal".into())
                 .spawn(move || {
-                    if let Err(e) = write_stream(&dir, &rx) {
+                    let mut created = None;
+                    if let Err(e) = write_stream(&dir, &rx, &mut created) {
                         let _ = error.set(format!("Timeline journal: {e}"));
                     }
+                    created
                 })
                 .map_err(|e| fail(&e.to_string()))?;
+            j.thread = Some(thread);
             j.writer = Some(tx);
         }
         let tx = j.writer.as_ref().unwrap();
@@ -173,7 +192,11 @@ impl Timeline {
     }
 }
 
-fn write_stream(dir: &Path, rx: &mpsc::Receiver<Record>) -> io::Result<()> {
+fn write_stream(
+    dir: &Path,
+    rx: &mpsc::Receiver<Record>,
+    created: &mut Option<PathBuf>,
+) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -188,6 +211,7 @@ fn write_stream(dir: &Path, rx: &mpsc::Receiver<Record>) -> io::Result<()> {
         return Ok(());
     };
     let mut file = File::create_new(&path)?;
+    *created = Some(path.clone());
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     let mut last = Instant::now();

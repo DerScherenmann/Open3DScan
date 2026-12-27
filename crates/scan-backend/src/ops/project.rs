@@ -4,6 +4,9 @@
 #[path = "project_archive_tests.rs"]
 mod archive_tests;
 mod delta;
+mod cleanup;
+pub use cleanup::clean_unused_recovery;
+pub(crate) use cleanup::retire_recovery;
 mod checkpoint;
 
 use std::fs::File;
@@ -541,6 +544,43 @@ fn atomic_node_export(
     result
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn full_save_propagates_directory_sync_failure_after_rename() {
+    let dir = std::env::temp_dir().join(format!("project-sync-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let tmp = dir.join("staging");
+    let path = dir.join("saved.raptor-proj");
+    std::fs::write(&tmp, b"saved").unwrap();
+    let err = publish_project(&tmp, &path, |parent| {
+        assert_eq!(parent, dir);
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+        Err(std::io::Error::other("sync failed"))
+    }).unwrap_err();
+    assert!(err.contains("sync failed"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn publish_project(
+    tmp: &std::path::Path,
+    path: &std::path::Path,
+    _sync: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    std::fs::rename(tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        format!("Save failed: {e}")
+    })?;
+    // Do not acknowledge the save (and retire recovery) until the directory
+    // entry itself is durable, including saves relative to the working dir.
+    #[cfg(target_os = "linux")]
+    {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        _sync(parent).map_err(|e| format!("Save directory sync failed: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn handle_project_cmd(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
@@ -569,6 +609,7 @@ fn project_command(
         ProjectCmd::ExtractSelection { node, epoch, revision } => {
             store.extract_selection(state, events, node, epoch, revision)?;
         }
+        ProjectCmd::DiscardProject { .. } => return Err("Discard requires worker epoch validation".into()),
         ProjectCmd::NewProject => {
             super::fusion::cancel(store,state);
             let epoch = state
@@ -844,10 +885,7 @@ fn project_command(
                 push_log(state, events, LogLevel::Info, format!("Saved compact copy to {}", path.display()));
                 return Ok(());
             }
-            std::fs::rename(&tmp_path, &path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("Save failed: {e}")
-            })?;
+            publish_project(&tmp_path, &path, |dir| File::open(dir)?.sync_all())?;
             state.project_path = Some(path.clone());
             push_log(
                 state,

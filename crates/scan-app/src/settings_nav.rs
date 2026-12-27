@@ -81,7 +81,7 @@ impl Page {
             Self::Scanner => {
                 "scanner scanners geräte devices tastenbelegung buttons profil profile belichtung exposure gain verstärkung tracking scanmodus usb raptor"
             }
-            Self::Storage => "ssd-auslagerung & wiederherstellung ssd offload & recovery pagefile backup sicherung speicherplatz limit gib",
+            Self::Storage => "ssd-auslagerung & wiederherstellung ssd offload & recovery pagefile backup sicherung speicherplatz limit gib bereinigen clean up cleanup temporär temporary budget",
             Self::Performance => {
                 "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps aufnahme capture klassisch classic laser+ high-end"
             }
@@ -117,7 +117,7 @@ mod tests {
     }
     #[test]
     fn ssd_storage_is_searchable_in_both_languages() {
-        for query in ["Auslagerung", "Pagefile", "SSD", "Wiederherstellung", "Recovery"] {
+        for query in ["Auslagerung", "Pagefile", "SSD", "Wiederherstellung", "Recovery", "Bereinigen", "Clean up"] {
             assert!(Page::ALL.iter().any(|page| page.matches(query)), "{query}");
         }
     }

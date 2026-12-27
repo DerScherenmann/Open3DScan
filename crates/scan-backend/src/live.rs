@@ -170,7 +170,7 @@ pub struct LiveScannerBackend {
     state: AppStateSnapshot,
     events: Vec<BackendEvent>,
     store: SceneStore,
-    pub(crate) checkpoint_after_stop: bool,
+    pub(crate) recovery: recovery::Recovery,
     registry: ScannerRegistry,
     discovered: Vec<DiscoveredScanner>,
     device: Option<DiscoveredScanner>,
@@ -357,7 +357,7 @@ impl LiveScannerBackend {
             state: AppStateSnapshot::default(),
             events: Vec::new(),
             store: SceneStore::new(),
-            checkpoint_after_stop: false,
+            recovery: recovery::Recovery::default(),
             registry: ScannerRegistry::with_builtin_drivers(),
             discovered: Vec::new(),
             device: None,
@@ -2273,10 +2273,14 @@ impl LiveScannerBackend {
                 CaptureCmd::PauseScan => self.pause_to_armed()?,
                 CaptureCmd::ToggleScan => self.toggle_physical_start_pause(),
                 CaptureCmd::StopScan if self.session.is_none() && self.recorder.is_none()
+                    && !self.emitter_shutdown_unconfirmed
                     && self.active_scan_node.is_some_and(|id|self.store.timelines.contains_key(&id))
                     && matches!(self.state.device.session_state,ScanSessionState::Ready|ScanSessionState::Disconnected) => { self.idle_hid = None; }
                 CaptureCmd::StopScan => {
                     self.idle_hid = None;
+                    if self.session.is_some() || self.recorder.is_some() {
+                        self.recovery.mark_dirty();
+                    }
                     let mut result = Ok(());
                     let mut shutdown_unconfirmed = self.emitter_shutdown_unconfirmed;
                     if let Some(mut sess) = self.session.take() {
@@ -2506,13 +2510,7 @@ impl LiveScannerBackend {
                     return Err("Aufnahme oder Oberfläche wird noch abgeschlossen".into());
                 }
                 let epoch=self.state.project_epoch;
-                if let scan_api::ProjectCmd::OpenProject(path) = &cmd
-                    && path.extension().is_some_and(|ext| ext == "o3dt")
-                {
-                    self.restore_journal(path)?;
-                } else {
-                    handle_project_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
-                }
+                self.project_command(cmd)?;
                 if self.state.project_epoch!=epoch {
                     self.active_scan_node=None;
                     self.clear_tracking_aids();
@@ -2710,7 +2708,7 @@ impl LiveScannerBackend {
                         });
                     self.apply_surface(mesh);
                     if self.session.is_none() {
-                        self.checkpoint_after_stop = true;
+                        self.recovery.mark_dirty();
                         self.sync_scan_journal(id);
                     }
                 }
@@ -5632,6 +5630,33 @@ mod capture_rc_tests {
         b.tick(0.01);
         assert!(b.final_surface.is_some());
         assert!(pause.send(FinalSurface::default()).is_err());
+    }
+
+    #[test]
+    fn stop_extracts_fatal_fixed_volume_without_timeline() {
+        use crate::fusion_worker::capture_stop_tests::adaptive_test_job;
+        let mut b = LiveScannerBackend::offline();
+        let id = b.store.alloc_id();
+        b.active_scan_node = Some(id);
+        b.store.clouds.insert(id, Arc::new(PointCloudBuffer::default()));
+        b.state.device.live_resolution = ResolutionMode::Fixed { voxel_mm: 0.1 };
+        b.state.device.noise_filter = scan_api::NoiseFilter::Off;
+        b.reset_live_fusion(0.1).unwrap();
+        for frame in 0..2 {
+            assert!(b.fusion.try_integrate(adaptive_test_job(frame)));
+        }
+        b.state.device.session_state = ScanSessionState::Scanning;
+        b.session = Some(Box::new(FakeSession { sink: Default::default(), disconnected: true }));
+        b.tick(0.01);
+        assert!(b.session.is_none() && b.final_surface.is_none());
+        assert!(!b.store.timelines.contains_key(&id));
+
+        b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+        assert_eq!(b.final_surface.as_ref().map(|(node, _)| *node), Some(id));
+        b.fusion.flush_final();
+        assert!(b.fusion.share_volume().is_some()); // Wait behind the fixed-grid extraction.
+        b.poll_final_surface();
+        assert!(!b.store.clouds[&id].positions.is_empty());
     }
 
     #[test]

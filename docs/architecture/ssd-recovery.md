@@ -4,11 +4,20 @@ The Linux desktop worker initializes storage once. The default private directory
 
 ## Recovery
 
-Choose **Open Project → Recovery**, select a file and confirm. Newest files appear first. Recovered documents have no regular save target: use Save As to create a `.raptor-proj`. Never use the recovery directory for normal saves. These records contain private scan data. Keep the directory intact until recovery and a verified normal save; do not move or delete files during a session. No automatic deletion of older recovery records.
+Choose **Open Project → Recovery**, select a file and confirm. Newest files appear first. Recovered documents have no regular save target: use Save As to create a `.raptor-proj`. Never use the recovery directory for normal saves. These records contain private scan data. Do not move or delete files during a session or share the directory between running instances.
 
 * `.o3dt` records an integrated fixed-grid laser marker timeline, not raw camera streams. It preserves parents, so continuing from an earlier step does not apply the discarded tail. A stop checkpoint follows final fusion; crashes can lose data newer than the last durable record. Opening rebuilds a single scan; it does not restore unrelated scene edits or automatically activate the scanner. Standard continuation checks still apply.
 * `.o3dp` is a local incremental project checkpoint, not a portable export. The worker coalesces changes and starts one background job after eight seconds of inactivity, only outside capture and after finalization. A checkpoint reuses unchanged blocks, but the normal project encoder still prepares a full logical snapshot and needs CPU and temporary RAM. Low available RAM can defer saving. The timeline and project are distinct restore points, not an automatic merge. External capture references still require their source files.
 * Cold fixed TSDF blocks and older undo/redo buffers use disposable storage. This is not persistent undo history. Active data, frame arrays, metadata and working buffers can still require RAM; neither scanner integration nor the safety checks assume unlimited virtual memory.
+
+## When space is reclaimed
+
+Temporary geometry and undo storage is released with the last reference, which can outlive a project switch while background work finishes. Durable recovery files follow a different rule:
+
+* A successful full project save supersedes the current project's managed recovery records, including the managed recovery source if the project was restored. A compact copy, export or failed save is not a full save.
+* Explicitly confirming discard when starting a new project retires that project's own working backups. It does not erase the original recovery source of a restored document. A crash, closing a window or opening another project is not consent to discard unsaved data.
+* **Settings → SSD storage** shows logical bytes charged, remaining budget, temporary reservations (including pending writes) and retained storage. The budget is not the free space reported by the OS. Existing files in the private directory count toward retained storage.
+* Manual cleanup targets superseded project blocks, not recoverable checkpoints or journals. It can legitimately free zero bytes. Neither cleanup path targets ordinary saved projects, RAW captures or portable exports. Keep recovery enabled for cleanup; disabled mode leaves existing records readable.
 
 ## Offline verification
 

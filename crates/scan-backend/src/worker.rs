@@ -117,7 +117,6 @@ impl WorkerBackend {
             if let Err(e) = scan_slam::ssd::initialize_with_limit(_limit_mib) {
                 backend.report_error(format!("SSD recovery disabled: {e}"));
             }
-            let mut recovery = crate::live::recovery::Recovery::default();
             backend.capture_stop = stop_worker.clone();
             backend.async_capture_finish = true;
             backend.set_preview_camera_handle(worker_preview_cam);
@@ -145,7 +144,6 @@ impl WorkerBackend {
                 }
                 if stop_worker.take_pending() {
                     let stop = UiCommand::Capture(CaptureCmd::StopScan);
-                    recovery.note(&stop);
                     if let Err(error) = backend.send(stop) {
                         backend.report_error(error);
                     }
@@ -164,12 +162,12 @@ impl WorkerBackend {
                     let result = backend.send(c.clone());
                     trim.note(c);
                     if result.is_ok() {
-                        recovery.note(c);
+                        backend.recovery.note(c);
                     }
                     if result.is_ok()
                         && matches!(
                             c,
-                            UiCommand::Project(ProjectCmd::NewProject | ProjectCmd::OpenProject(_))
+                            UiCommand::Project(ProjectCmd::NewProject | ProjectCmd::DiscardProject { .. } | ProjectCmd::OpenProject(_))
                         )
                     {
                         // Project-local IDs/revisions may be reused, including when
@@ -195,12 +193,12 @@ impl WorkerBackend {
                 }
                 let now = Instant::now();
                 backend.tick((now - last).as_secs_f32());
-                recovery.tick_journal(&mut backend, now);
+                backend.tick_journal(now);
                 last = now;
                 if matches!(request, Some(Request::Snapshot)) {
                     let start = Instant::now();
                     let state = backend.snapshot();
-                    recovery.poll(&mut backend, &state);
+                    backend.poll_recovery(&state);
                     if trim.take_due(&state) {
                         trim::release();
                     }

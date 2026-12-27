@@ -35,6 +35,7 @@ fn can_save_project(snapshot: &scan_api::AppStateSnapshot) -> bool {
 
 pub struct ExportPanel {
     pub(crate) request_dashboard: bool,
+    discard_epoch: Option<u64>,
     project_path: String,
     export_path: String,
     format: ExportFormat,
@@ -49,6 +50,7 @@ impl Default for ExportPanel {
         let dir = dialog.last_dir().to_path_buf();
         Self {
             request_dashboard: false,
+            discard_epoch: None,
             project_path: dir.join("scan_session.raptor-proj").display().to_string(),
             export_path: String::new(),
             error: None,
@@ -136,7 +138,7 @@ fn blocked(s: &AppStateSnapshot) -> Option<Message> {
 
 impl ExportPanel {
     pub(crate) fn dialog_open(&self) -> bool {
-        self.dialog.is_open()
+        self.dialog.is_open() || self.discard_epoch.is_some()
     }
 
     pub(crate) fn parameters(&self, tool: Tool) -> Value {
@@ -177,6 +179,38 @@ impl ExportPanel {
         snap: &AppStateSnapshot,
         commands: &mut Vec<UiCommand>,
     ) {
+        if let Some(epoch) = self.discard_epoch {
+            if snap.project_epoch != epoch || blocked(snap).is_some() {
+                self.discard_epoch = None;
+                return;
+            }
+            let de = self.de;
+            let mut cancel = false;
+            let mut confirm = false;
+            let modal = egui::Modal::new(egui::Id::unique(("discard-project", epoch))).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(220., 420.));
+                ui.heading(tr(de, ("Aktuelles Projekt verwerfen?", "Discard current project?")));
+                ui.label(tr(de, (
+                    "Ein neues Projekt wird geöffnet. Ungespeicherte Änderungen gehen verloren und die automatischen Sicherungen des aktuellen Projekts werden gelöscht.",
+                    "A new project will open. Unsaved changes will be lost and automatic backups for the current project will be deleted.",
+                )));
+                ui.label(tr(de, (
+                    "Gespeicherte Projekte und RAW-Aufnahmen bleiben erhalten. Ein Projektwechsel ohne Verwerfen behält vorhandene Absturzsicherungen für ungespeicherte Änderungen.",
+                    "Saved projects and RAW recordings are kept. Switching without discarding keeps existing crash recovery files for unsaved changes.",
+                )));
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    cancel = ui.button(tr(de, ("Abbrechen", "Cancel"))).clicked();
+                    confirm = ui.button(tr(de, ("Projekt verwerfen", "Discard project"))).clicked();
+                });
+            });
+            if cancel || modal.should_close() {
+                self.discard_epoch = None;
+            } else if confirm {
+                self.discard_epoch = None;
+                commands.push(UiCommand::Project(ProjectCmd::DiscardProject { epoch }));
+            }
+        }
         if let Some(result) = self.dialog.poll(ctx) {
             self.apply_dialog_result(snap, result, commands);
         }
@@ -408,8 +442,7 @@ impl ExportPanel {
             }
             if ui.button(tr(de, ("Neu", "New"))).clicked() {
                 self.error = None;
-                ctx.commands
-                    .push(UiCommand::Project(ProjectCmd::NewProject));
+                self.discard_epoch = Some(epoch);
             }
         });
     }
@@ -503,6 +536,47 @@ impl ExportPanel {
 mod portable_ui_tests {
     use super::super::file_dialog::DialogResult;
     use super::*;
+    #[test]
+    fn new_project_requires_confirmation_for_the_same_epoch() {
+        let mut panel = ExportPanel::default();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        let mut snap = AppStateSnapshot::default();
+        snap.project_epoch = 7;
+        let mut click = |label: &str, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>| {
+            let mut frame = |events| {
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    panel.poll_dialog(ui.ctx(), snap, commands);
+                    panel.operation_ui(ui, &mut PanelCtx {
+                        snap, commands, fit_node: &mut None, selected_points: 0,
+                        interaction: &mut Default::default(),
+                    }, Tool::ExportProject, true);
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+            for _ in 0..3 { frame(vec![]); }
+            let pos = frame(vec![]).iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+        };
+        click("Neu", &snap, &mut commands);
+        assert!(commands.is_empty(), "New must not immediately replace the project");
+        click("Abbrechen", &snap, &mut commands);
+        click("Neu", &snap, &mut commands);
+        snap.project_epoch += 1;
+        click("Neu", &snap, &mut commands);
+        assert!(commands.is_empty());
+        click("Projekt verwerfen", &snap, &mut commands);
+        assert!(matches!(commands.as_slice(), [UiCommand::Project(ProjectCmd::DiscardProject { epoch: 8 })]));
+    }
+
     #[test]
     fn german_operations_render_only_their_own_controls_without_dispatch() {
         let mut panel = ExportPanel::default();

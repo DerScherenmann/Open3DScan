@@ -1,4 +1,5 @@
 mod about;
+mod storage;
 
 use crate::{
     panels::WorkflowStage,
@@ -22,6 +23,7 @@ pub struct Settings {
     query: String,
     hardware: crate::performance_profile::Hardware,
     quick_test: crate::quick_test::QuickTest,
+    cleanup: storage::Cleanup,
     devices: Vec<DeviceInfo>,
     render: Option<wgpu::AdapterInfo>,
     error: Option<String>,
@@ -78,6 +80,7 @@ impl Settings {
             page: Page::Performance,
             query: String::new(),
             quick_test: Default::default(),
+            cleanup: Default::default(),
             devices: vec![],
             render,
             hardware,
@@ -163,13 +166,22 @@ impl Settings {
         snap: &scan_api::AppStateSnapshot,
         commands: &mut Vec<scan_api::UiCommand>,
     ) {
+        self.cleanup.poll();
         self.setup.poll(ctx, snap, commands);
         if !self.open {
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("studio.preferences"))
-            .show(ctx, |ui| self.contents(ctx, ui, snap, commands));
-        if modal.inner || modal.should_close() {
+            .show(ctx, |ui| {
+                if self.cleanup.running() {
+                    ui.disable();
+                }
+                self.contents(ctx, ui, snap, commands)
+            });
+        // Keep the settings modal above transport and job controls until the worker exits.
+        if self.cleanup.running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if modal.inner || modal.should_close() {
             self.open = false;
         }
         if !self.open || self.page != Page::Calibration {
@@ -266,7 +278,10 @@ impl Settings {
                         self.scanners.show(ui,snap,commands,de);
                     },
                     Page::Hardware=>self.setup.show(ui,snap,commands,de),
-                    Page::Storage=>ssd_options(ui, &mut self.draft),
+                    Page::Storage => {
+                        self.cleanup.show(ui, snap, de, scan_slam::ssd::usage());
+                        ssd_options(ui, &mut self.draft);
+                    }
                     Page::Performance=>{
                         ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
                         capture_options(ui, &mut self.draft.capture, de);
@@ -498,6 +513,37 @@ fn adapter(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    #[test]
+    fn ssd_cleanup_is_visible_in_both_languages_without_changing_preferences() {
+        for (language, label) in [
+            (Language::Deutsch, "Nicht mehr benötigte Daten bereinigen"),
+            (Language::English, "Clean up unused data"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut settings = Settings::new(&ctx, None);
+            settings.open = true;
+            settings.page = Page::Storage;
+            settings.draft.language = language;
+            settings.draft.ssd_gib = 37;
+            for width in [960., 640.] {
+                for i in 0..4 {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 620.))),
+                        ..Default::default()
+                    }, |ui| settings.show(ui.ctx(), &Default::default(), &mut vec![]));
+                    out.textures_delta.clear();
+                    if i == 3 {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::epaint::Shape::Text(t) if t.galley.text() == label
+                                && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                        )), "{label} missing or clipped at {width}");
+                    }
+                }
+                assert_eq!(settings.draft.ssd_gib, 37);
+            }
+        }
+    }
+
     #[test]
     fn preferences_fit_viewport() {
         for (w, h) in [(1280., 800.), (640., 413.)] {

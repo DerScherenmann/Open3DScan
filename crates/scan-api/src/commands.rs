@@ -395,6 +395,8 @@ pub enum MetrologyCmd {
 #[derive(Debug, Clone)]
 pub enum ProjectCmd {
     NewProject,
+    /// Explicitly confirmed discard. Never apply to a different project generation.
+    DiscardProject { epoch: u64 },
     OpenProject(PathBuf),
     SaveProject(PathBuf),
     /// Activate a new working node from the read-only source child of `node`.

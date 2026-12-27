@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -13,18 +13,88 @@ struct Pool {
     used: AtomicU64,
     persisted: AtomicU64,
     ceiling: AtomicU64,
+    reclaim: Mutex<()>,
 }
 impl Pool {
     fn refresh(&self, mib: Option<u64>, read_free: impl FnOnce() -> u64) {
+        // Skip this tick rather than sample released blocks while their old
+        // persisted charge is still visible. Capture never takes this lock.
+        let Ok(_guard) = self.reclaim.try_lock() else {
+            return;
+        };
         // Snapshot before statvfs: a concurrent write may reduce headroom,
         // but must never be credited against an earlier free-space sample.
         let persisted = self.persisted.load(Ordering::Acquire);
+        let free = read_free();
+        let credited = persisted.min(self.persisted.load(Ordering::Acquire));
         self.ceiling
-            .store(ceiling(mib, persisted, read_free()), Ordering::Relaxed);
+            .store(ceiling(mib, credited, free), Ordering::Relaxed);
     }
 }
 static GLOBAL: OnceLock<Arc<Pool>> = OnceLock::new();
-static READ_ONLY: OnceLock<PathBuf> = OnceLock::new();
+static READ_ONLY: OnceLock<(PathBuf, u64)> = OnceLock::new();
+
+/// Logical bytes charged to this workspace, not physical filesystem allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub used: u64,
+    pub available: u64,
+    pub temporary: u64,
+    pub recovery: u64,
+    pub writable: bool,
+}
+
+/// Lock-free settings snapshot; in-flight writes count as temporary reservations.
+pub fn usage() -> Option<Usage> {
+    if let Some(p) = pool() {
+        let used = p.used.load(Ordering::Acquire);
+        let recovery = p.persisted.load(Ordering::Acquire).min(used);
+        Some(Usage {
+            used,
+            available: p.ceiling.load(Ordering::Relaxed).saturating_sub(used),
+            temporary: used - recovery,
+            recovery,
+            writable: true,
+        })
+    } else {
+        let used = READ_ONLY.get()?.1;
+        Some(Usage {
+            used,
+            available: 0,
+            temporary: 0,
+            recovery: used,
+            writable: false,
+        })
+    }
+}
+
+/// Exclude free-space refresh from unlink through successful quota release.
+pub fn reclaim_persisted(
+    bytes: u64,
+    unlink: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let Some(p) = pool() else { return unlink() };
+    let _guard = p
+        .reclaim
+        .lock()
+        .map_err(|_| std::io::Error::other("SSD reclaim lock poisoned"))?;
+    unlink()?;
+    release_persisted(bytes);
+    Ok(())
+}
+
+// Never consume an anonymous cache reservation, even on an accounting mismatch.
+fn release_persisted(bytes: u64) {
+    let Some(p) = pool() else { return };
+    if p.persisted
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            n.checked_sub(bytes)
+        })
+        .is_ok()
+    {
+        p.used.fetch_sub(bytes, Ordering::Release);
+    }
+}
 thread_local! {static LOCAL:RefCell<Option<Arc<Pool>>>=const{RefCell::new(None)};}
 fn pool() -> Option<Arc<Pool>> {
     LOCAL
@@ -48,7 +118,7 @@ pub fn workspace() -> Option<PathBuf> {
     Some(pool()?.path.clone())
 }
 pub fn recovery_directory() -> Option<PathBuf> {
-    workspace().or_else(|| READ_ONLY.get().cloned())
+    workspace().or_else(|| READ_ONLY.get().map(|(dir, _)| dir.clone()))
 }
 pub fn reserve(bytes: u64) -> Option<Reservation> {
     let p = pool()?;
@@ -84,6 +154,7 @@ pub fn test_workspace(path: &Path, limit: u64) -> TestGuard {
                 used: AtomicU64::new(0),
                 persisted: AtomicU64::new(0),
                 ceiling: AtomicU64::new(limit),
+                reclaim: Mutex::new(()),
             })))
         }),
         Default::default(),
@@ -146,16 +217,16 @@ pub fn initialize_with_limit(configured: Option<u64>) -> std::io::Result<()> {
     if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::other("SSD directory must be private (0700)"));
     }
-    if mib == Some(0) {
-        let _ = READ_ONLY.set(path);
-        return Ok(());
-    }
     let mut used = 0u64;
     for item in fs::read_dir(&path)? {
         let entry = item?;
         if entry.file_type()?.is_file() {
             used = used.saturating_add(entry.metadata()?.len());
         }
+    }
+    if mib == Some(0) {
+        let _ = READ_ONLY.set((path, used));
+        return Ok(());
     }
     let limit = ceiling(mib, used, free_bytes(&path)?);
     // Keep recovery files discoverable even when there is no room for more writes.
@@ -164,6 +235,7 @@ pub fn initialize_with_limit(configured: Option<u64>) -> std::io::Result<()> {
         used: AtomicU64::new(used),
         persisted: AtomicU64::new(used),
         ceiling: AtomicU64::new(limit),
+        reclaim: Mutex::new(()),
     });
     // Never call statvfs from a capture thread. Keep the configured cap even
     // when other applications free space while Studio is running.
@@ -210,6 +282,11 @@ fn ssd_read_only_mode() {
         assert!(recovery_directory().is_some());
         assert!(workspace().is_none());
         assert!(reserve(1).is_none());
+        let u = usage().unwrap();
+        assert_eq!(
+            (u.used, u.recovery, u.available, u.writable),
+            (3, 3, 0, false)
+        );
         return;
     }
     use std::os::unix::fs::DirBuilderExt;
@@ -218,6 +295,7 @@ fn ssd_read_only_mode() {
         .mode(0o700)
         .create(&path)
         .unwrap();
+    std::fs::write(path.join("existing.o3dt"), b"abc").unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "ssd::ssd_read_only_mode"])
         .env("O3D_READONLY_CHILD", "1")
@@ -225,6 +303,7 @@ fn ssd_read_only_mode() {
         .env("OPEN3DSCAN_SSD_MIB", "0")
         .status()
         .unwrap();
+    std::fs::remove_file(path.join("existing.o3dt")).unwrap();
     std::fs::remove_dir(path).unwrap();
     assert!(status.success());
 }
@@ -243,6 +322,60 @@ fn repeated_refresh_does_not_regrant_unwritten_reservations() {
     pool.refresh(None, || (8 << 30) + 40);
     assert!(reserve(40).is_some());
     assert!(reserve(41).is_none());
+}
+#[test]
+fn cleanup_during_free_space_refresh_cannot_grant_space_twice() {
+    let _guard = test_workspace(Path::new("."), 100);
+    reserve(80).unwrap().persist();
+    let p = pool().unwrap();
+    p.refresh(None, || {
+        std::thread::spawn(scoped_job(|| release_persisted(80)))
+            .join()
+            .unwrap();
+        (8 << 30) + 100
+    });
+    assert_eq!(usage().unwrap().available, 100);
+    assert!(reserve(101).is_none());
+}
+#[test]
+fn refresh_between_unlink_and_release_cannot_double_credit() {
+    let path = std::env::temp_dir().join(format!("ssd-unlink-{}", std::process::id()));
+    let _guard = test_workspace(std::env::temp_dir().as_path(), 100);
+    std::fs::File::create_new(&path)
+        .unwrap()
+        .set_len(80)
+        .unwrap();
+    reserve(80).unwrap().persist();
+    let p = pool().unwrap();
+    reclaim_persisted(80, || {
+        std::fs::remove_file(&path)?;
+        p.refresh(None, || (8 << 30) + 100);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(usage().unwrap().available, 100);
+    assert!(reserve(101).is_none());
+    reserve(80).unwrap().persist();
+    assert!(reclaim_persisted(80, || std::fs::remove_file(&path)).is_err());
+    assert_eq!(usage().unwrap().available, 20);
+}
+#[test]
+fn cleanup_reclaims_only_durable_quota() {
+    let _guard = test_workspace(Path::new("."), 100);
+    let temp = reserve(30).unwrap();
+    reserve(65).unwrap().persist();
+    release_persisted(40);
+    let u = usage().unwrap();
+    assert_eq!(
+        (u.used, u.temporary, u.recovery, u.available),
+        (55, 30, 25, 45)
+    );
+    assert!(u.writable);
+    assert!(reserve(46).is_none());
+    assert!(reserve(45).is_some());
+    release_persisted(25);
+    drop(temp);
+    assert!(reserve(100).is_some());
 }
 #[test]
 fn ssd_quota() {

@@ -511,6 +511,18 @@ impl ScannerBackend for MockScannerBackend {
                 handle_metrology_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
             }
             UiCommand::Project(cmd) => {
+                // Mock sessions have no recovery worker; mirror its discard guards.
+                let cmd = if let scan_api::ProjectCmd::DiscardProject { epoch } = cmd {
+                    if epoch != self.state.project_epoch || self.state.recording_raw
+                        || self.state.active_job.is_some()
+                        || !matches!(self.state.device.session_state, ScanSessionState::Ready | ScanSessionState::Disconnected)
+                    {
+                        return Err("Project changed or busy".into());
+                    }
+                    scan_api::ProjectCmd::NewProject
+                } else {
+                    cmd
+                };
                 handle_project_cmd(&mut self.store, &mut self.state, &mut self.events, cmd)?;
             }
         }
@@ -648,6 +660,21 @@ fn make_mock_laser_lines(phase: f32) -> Vec<LaserLineSegment> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discard_requires_current_idle_project() {
+        let mut b = MockScannerBackend::new();
+        let epoch = b.state.project_epoch;
+        let discard = UiCommand::Project(scan_api::ProjectCmd::DiscardProject { epoch });
+        b.state.device.session_state = ScanSessionState::Paused;
+        assert!(b.send(discard.clone()).is_err());
+        assert_eq!(b.state.project_epoch, epoch);
+        b.state.device.session_state = ScanSessionState::Ready;
+        b.send(discard.clone()).unwrap();
+        assert!(b.state.scene.is_empty());
+        assert_ne!(b.state.project_epoch, epoch);
+        assert!(b.send(discard).is_err());
+    }
+
     use super::*;
     use scan_api::{MeshCmd, MeshParams};
 

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const BLOCK: usize = 1 << 20;
+pub(super) const BLOCK: usize = 1 << 20;
 // Bound metadata even for a sparse or malicious input (256 GiB logical).
 const MAX_BLOCKS: usize = 1 << 18;
 const MAGIC: &[u8; 8] = b"O3DDEL01";
@@ -21,7 +21,7 @@ fn invalid() -> io::Error {
 fn reserve(n: u64) -> io::Result<ssd::Reservation> {
     ssd::reserve(n).ok_or_else(|| io::Error::other("SSD recovery quota exhausted"))
 }
-fn block_path(path: &Path, hash: &[u8]) -> PathBuf {
+pub(super) fn block_path(path: &Path, hash: &[u8]) -> PathBuf {
     use std::fmt::Write as _;
     let mut name = String::with_capacity(2 * HASH);
     for b in hash {
@@ -30,7 +30,7 @@ fn block_path(path: &Path, hash: &[u8]) -> PathBuf {
     path.with_added_extension(name)
 }
 
-fn directory(path: &Path) -> io::Result<&Path> {
+pub(super) fn directory(path: &Path) -> io::Result<&Path> {
     let parent = path.parent().ok_or_else(invalid)?;
     let mut current = PathBuf::new();
     for component in parent.components() {
@@ -42,7 +42,7 @@ fn directory(path: &Path) -> io::Result<&Path> {
     Ok(parent)
 }
 
-fn existing(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn existing(path: &Path) -> io::Result<Option<File>> {
     match path.symlink_metadata() {
         Ok(m) if m.is_file() => {}
         Ok(_) => return Err(invalid()),
@@ -162,6 +162,7 @@ fn commit(
     sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     let dir = File::open(directory(path)?)?;
+    dir.lock_shared()?;
     let previous = existing(path)?;
     let old = previous
         .as_ref()
@@ -216,7 +217,9 @@ fn commit(
         }
         // An unconfirmed rollback can leave both manifests and their blocks live.
         temporary.persist();
-    } else if previous.is_some() && fs::remove_file(&backup).is_err() {
+    } else if previous.is_some()
+        && ssd::reclaim_persisted(old.saturating_sub(length), || fs::remove_file(&backup)).is_err()
+    {
         temporary.persist();
     }
     growth.persist();
@@ -227,6 +230,9 @@ fn commit(
 }
 
 struct Decoder {
+    // Snapshot blocks are opened lazily. Writers may publish newer manifests,
+    // but cleanup needs the exclusive directory lock until this reader drops.
+    _dir: File,
     path: PathBuf,
     manifest: Vec<u8>,
     remaining: u64,
@@ -264,7 +270,12 @@ impl Read for Decoder {
 }
 
 pub(super) fn open(path: &Path) -> io::Result<impl Read> {
-    directory(path)?;
+    let dir = File::open(directory(path)?)?;
+    dir.lock_shared()?;
+    decode(path, dir)
+}
+
+fn decode(path: &Path, dir: File) -> io::Result<Decoder> {
     let mut file = existing(path)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let mut header = [0; HEADER];
     file.read_exact(&mut header)?;
@@ -284,6 +295,7 @@ pub(super) fn open(path: &Path) -> io::Result<impl Read> {
         return Err(invalid());
     }
     Ok(Decoder {
+        _dir: dir,
         path: path.to_owned(),
         manifest,
         remaining,
@@ -291,6 +303,20 @@ pub(super) fn open(path: &Path) -> io::Result<impl Read> {
         buf: Vec::new(),
         pos: 0,
     })
+}
+
+/// Caller holds the directory exclusively. Validate the entire chain before
+/// authorizing any cleanup, including length and checksum of each live block.
+pub(super) fn live_blocks(
+    path: &Path,
+    dir: &File,
+) -> io::Result<std::collections::HashSet<PathBuf>> {
+    let mut reader = decode(path, dir.try_clone()?)?;
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok(reader.manifest[HEADER..reader.offset]
+        .chunks_exact(HASH)
+        .map(|hash| block_path(path, hash))
+        .collect())
 }
 
 #[cfg(test)]
@@ -312,6 +338,101 @@ mod tests {
         let mut bytes = Vec::new();
         open(p)?.read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+    #[test]
+    fn shrinking_manifest_returns_quota() {
+        workspace(4096, |p| {
+            save(p, |w| w.write_all(b"abc")).unwrap();
+            save(p, |_| Ok(())).unwrap();
+            assert!(ssd::reserve(4096 - 3 - fs::metadata(p).unwrap().len()).is_some());
+        });
+    }
+    #[test]
+    fn collection_preserves_snapshots_and_crash_files() {
+        workspace(4096, |p| {
+            let path = p.with_file_name("project-12-0-123.o3dp");
+            save(&path, |w| w.write_all(b"old")).unwrap();
+            let reader = open(&path).unwrap();
+            save(&path, |w| w.write_all(b"new")).unwrap();
+            let clean = crate::ops::clean_unused_recovery;
+            assert!(clean().is_err());
+            assert_eq!(io::read_to_string(reader).unwrap(), "old");
+            for ext in ["rollback", "pending"] {
+                let other = path.with_added_extension(ext);
+                fs::write(&other, b"torn").unwrap();
+                assert_eq!(clean().unwrap(), 0);
+                fs::remove_file(other).unwrap();
+            }
+            let fake = path.with_added_extension("f".repeat(64));
+            fs::write(&fake, b"not a block").unwrap();
+            assert_eq!(clean().unwrap(), 3);
+            assert!(fake.exists());
+            assert_eq!(clean().unwrap(), 0);
+            assert_eq!(restore(&path).unwrap(), b"new");
+            assert!(ssd::reserve(4096 - 3 - path.metadata().unwrap().len()).is_some());
+        });
+    }
+    #[test]
+    fn retirement_requires_managed_valid_project() {
+        workspace(8192, |p| {
+            let retire = crate::ops::retire_recovery;
+            let path = p.with_file_name("project-12-0-123.o3dp");
+            save(&path, |w| w.write_all(b"old")).unwrap();
+            save(&path, |w| {
+                assert!(crate::ops::clean_unused_recovery().is_err());
+                w.write_all(b"now")
+            })
+            .unwrap();
+            let outside = p.with_file_name("nested");
+            fs::create_dir(&outside).unwrap();
+            for name in [
+                "nested/project-12-0-123.o3dp",
+                "project-12-0-123.raptor-raw",
+                "project-01-0-1.o3dp",
+                "project-1-2.o3dp",
+                "save.raptor-proj",
+                "my.o3dp",
+            ] {
+                let other = p.parent().unwrap().join(name);
+                save(&other, |w| w.write_all(b"safe")).unwrap();
+                assert!(retire(&other).is_err());
+                assert_eq!(restore(&other).unwrap(), b"safe");
+            }
+            let block = block_path(&path, &Sha256::digest(b"now"));
+            fs::write(&block, b"bad").unwrap();
+            assert!(retire(&path).is_err());
+            assert_eq!(crate::ops::clean_unused_recovery().unwrap(), 0);
+            fs::write(&block, b"now").unwrap();
+            #[cfg(unix)]
+            {
+                let link = p.with_file_name("project-12-0-124.o3dp");
+                std::os::unix::fs::symlink(&path, &link).unwrap();
+                assert!(retire(&link).is_err());
+                assert!(link.is_symlink());
+            }
+            let size = path.metadata().unwrap().len() + 6;
+            assert_eq!(retire(&path).unwrap(), size);
+            assert!(!path.exists() && !block.exists());
+        });
+    }
+
+    #[test]
+    fn retirement_checks_complete_journal() {
+        workspace(8192, |_| {
+            let mut t =
+                crate::timeline::Timeline::new(0.5, 2., [0; 32], scan_api::NoiseFilter::Classic);
+            t.push(1, false, vec![[0.; 3]], vec![[1.; 3]], None, vec![], None);
+            let path = t.checkpoint().unwrap().unwrap();
+            drop(t);
+            let data = fs::read(&path).unwrap();
+            let retire = crate::ops::retire_recovery;
+            assert_eq!(crate::ops::clean_unused_recovery().unwrap(), 0);
+            fs::write(&path, &data[..data.len() - 1]).unwrap();
+            assert!(retire(&path).is_err());
+            fs::write(&path, &data).unwrap();
+            assert_eq!(retire(&path).unwrap(), data.len() as u64);
+            assert!(ssd::reserve(8192).is_some());
+        });
     }
     #[test]
     fn failed_commit_sync_restores_previous() {

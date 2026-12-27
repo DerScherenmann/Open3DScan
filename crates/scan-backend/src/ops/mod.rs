@@ -39,7 +39,8 @@ use scan_slam::Pose3;
 
 pub use mesh::handle_mesh_cmd;
 pub use metrology::handle_metrology_cmd;
-pub use project::handle_project_cmd;
+pub use project::{clean_unused_recovery, handle_project_cmd};
+pub(crate) use project::retire_recovery;
 
 const MAX_UNDO_STEPS: usize = 32;
 

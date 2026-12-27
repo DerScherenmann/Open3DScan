@@ -604,15 +604,16 @@ impl eframe::App for RaptorStudioApp {
         if capture_active(&snap) {
             self.set_stage(WorkflowStage::Scan, &snap, &mut commands);
         }
+        let export_dialog = self.export_panel.dialog_open();
         self.export_panel.poll_dialog(ui.ctx(), &snap, &mut commands);
         self.sync_operation(&snap, &mut commands);
-        let allow_settings = !self.preset_modal() && !capture_active(&snap)
+        let allow_settings = !export_dialog && !self.preset_modal() && !capture_active(&snap)
             && self.project_dialog.is_none();
         if !allow_settings { self.settings.open = false; }
         if allow_settings && !self.settings.open && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
             self.settings.begin();
         }
-        if !self.settings.open && !self.preset_modal() && self.project_dialog.is_none() {
+        if !export_dialog && !self.settings.open && !self.preset_modal() && self.project_dialog.is_none() {
             self.handle_shortcuts(ui.ctx(), &snap, selected_points, &mut commands, &mut fit_node);
         }
 
