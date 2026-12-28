@@ -77,7 +77,7 @@ pub(super) fn handle(
         if draft.fingerprint != fingerprint || !Arc::ptr_eq(&input, &draft.input) {
             return Err(stale.into());
         }
-        store
+        let next = store
             .next_id
             .checked_add(draft.fields.len() as u64)
             .ok_or("Keine freie Objekt-ID")?;
@@ -85,6 +85,7 @@ pub(super) fn handle(
         cloud.colors_rgba.clone_from(&input.colors_rgba);
         cloud.revision = 1;
         let before = store.capture_snapshot(state, "Fusionskopie");
+        store.inherit_marker_roles(source, SceneNodeId(next - 1), &cloud.markers, false, None)?;
         let mut result = store.smoothing_draft.take().unwrap().fields;
         // Merge deduplicates by origin, pose and provenance. A filtered field is
         // a new source, even when two variants came from the same merged scans.

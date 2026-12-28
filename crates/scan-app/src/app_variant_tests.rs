@@ -746,6 +746,42 @@ fn scanner_controls_do_not_leak_into_other_workspaces() {
 }
 
 #[test]
+fn export_suppresses_marker_overlays_without_changing_preference() {
+    let mut snap = fixture();
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_node = Some(snap.scene[0].id);
+    snap.markers.push(DetectedMarker {
+        position_mm: [0.; 3], image_uv: [0.; 2], normal: [0.,0.,1.],
+        curvature: [0.;3], distance_mm: 200., diameter_mm: 6., visible: true,
+    });
+    let mut app = mesh_test_app(&snap);
+    let ctx = egui::Context::default();
+    for stage in [WorkflowStage::Edit, WorkflowStage::Export, WorkflowStage::Edit] {
+        app.set_stage(stage, &snap, &mut vec![]);
+        app.interaction.single_pick_mode = SinglePickMode::SelectMarkers;
+        app.interaction.selected_markers = vec![0];
+        let labels = app_frame(&mut app, &ctx);
+        assert_eq!(labels.lines().any(|label| label == "M1"), stage != WorkflowStage::Export, "{stage:?}");
+        assert!(app.viewport.show_markers);
+    }
+}
+
+#[test]
+fn scan_marker_commands_are_scan_only() {
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetMarkerMode(scan_api::MarkerMode::Local))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetMarkerRole {
+        node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
+        role: scan_api::MarkerRole::Object,
+    })));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::LoadGlobalMarkers("map".into()))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SaveGlobalMarkers("map".into()))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
+        node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
+    })));
+}
+
+#[test]
 fn physical_start_is_disarmed_until_returning_to_scan() {
     let snap = fixture();
     let control = Arc::new(Mutex::new(Control::default()));

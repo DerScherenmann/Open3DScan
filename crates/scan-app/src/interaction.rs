@@ -153,6 +153,7 @@ pub struct ViewportInteraction {
     pub floor_pick_points: Vec<PickedPoint>,
     pub floor_flip_normal: bool,
     pub selected_markers: Vec<usize>,
+    pub(crate) scan_markers: scan_markers::Selection,
     pub coord_pick_points: Vec<PickedPoint>,
     pub coord_flip_up: bool,
     /// Parameters sent with the next metrology cylinder seed click.
@@ -163,6 +164,8 @@ pub struct ViewportInteraction {
     pub force_grid: bool,
     pub split_align: SplitAlignState,
 }
+
+pub(crate) mod scan_markers;
 
 impl ViewportInteraction {
     pub fn cancel_single_pick(&mut self) {

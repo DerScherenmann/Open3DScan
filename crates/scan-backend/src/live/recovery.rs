@@ -47,7 +47,7 @@ impl Recovery {
                 | SceneCmd::DeleteNode(_)
                 | SceneCmd::RenameNode(..),
             )
-            | UiCommand::Capture(CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. })
+            | UiCommand::Capture(CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. } | CaptureCmd::DeleteScanMarkers { .. } | CaptureCmd::SetMarkerRole { .. })
             | UiCommand::Metrology(_) => {}
             UiCommand::WithCloudSource { command, .. } => return self.note(command),
             UiCommand::Mesh(m)
@@ -322,6 +322,12 @@ impl LiveScannerBackend {
             ProjectCmd::NewProject,
         )?;
         let id = self.store.alloc_id();
+        // A standalone frame journal contains footprints, not registration roles.
+        // An empty Hybrid record treats every unknown position (also after seek)
+        // as a frozen tracking reference, never as an object correspondence.
+        if t.frames.iter().any(|frame| !frame.markers.is_empty()) {
+            self.store.record_marker_roles(id, MarkerMode::Hybrid, &[], &[])?;
+        }
         self.state.scene.push(SceneNode {
             id,
             name: "Recovered scan".into(),
@@ -373,7 +379,11 @@ fn journal_fixture() -> std::path::PathBuf {
             points.clone(),
             vec![[0., 0., 1.]; points.len()],
             None,
-            vec![],
+            vec![scan_slam::MarkerHole {
+                center_mm: [40., 30., 0.],
+                normal: [0., 0., 1.],
+                inner_diameter_mm: 6.,
+            }],
             None,
         );
     }
@@ -440,6 +450,7 @@ fn journal_open_is_atomic_and_restores_timeline() {
     assert_eq!(b.snapshot().timelines[0].frames, 6);
     assert!(b.state.project_path.is_none());
     assert!(!b.store.clouds[&id].positions.is_empty());
+    assert_eq!(b.snapshot().marker_roles, [MarkerRole::Reference]);
     let broken = dir.join("broken.o3dt");
     std::fs::write(&broken, b"truncated").unwrap();
     let epoch = b.state.project_epoch;

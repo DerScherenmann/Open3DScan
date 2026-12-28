@@ -10,7 +10,7 @@ mod region;
 pub(super) type Originals = HashMap<SceneNodeId, Arc<Original>>;
 
 pub(super) struct Original {
-    cloud: Arc<PointCloudBuffer>,
+    pub(super) cloud: Arc<PointCloudBuffer>,
     bounds: [[f32; 3]; 2],
     transform: [[f32; 4]; 4],
     from_scan: bool,
@@ -155,6 +155,8 @@ impl SceneStore {
         }
         let fusion = super::fusion::branch(self, state.scene[index].id)?;
         let before = self.capture_snapshot(state, label);
+        self.inherit_marker_roles(state.scene[index].id, SceneNodeId(self.next_id),
+            &source.cloud.markers, true, fusion.as_ref().map(|r| r.len()))?;
         let new_id = self.alloc_id();
         let mut node = state.scene[index].clone();
         let id = node.id;

@@ -155,7 +155,11 @@ impl SceneStore {
 impl LiveScannerBackend {
     fn checked_log(&self, id: SceneNodeId, epoch: u64) -> Result<Timeline, String> {
         let t = self.replay_log(id, epoch)?;
-        if geometry(&self.store.clouds[&id]) != t.geometry
+        // A geometry-only capture must not recover unclassified tracking
+        // markers from the timeline after a failed role commit.
+        let cloud = &self.store.clouds[&id];
+        if (cloud.markers.is_empty() && !t.frames[t.cursor - 1].markers.is_empty())
+            || geometry(cloud) != t.geometry
             || self.store.volume_poses.contains_key(&id)
             || self.store.merged_sources.get(&id).is_some_and(|s| s[0].pose != Pose3::identity())
         {
@@ -222,12 +226,18 @@ impl LiveScannerBackend {
         self.scan_start_rot = Some(Pose3::identity().r);
         let cloud = &self.store.clouds[&p.id];
         self.marker_curvatures_cad.clear();
-        for m in &cloud.markers {
-            let opt = |v: [f32; 3]| [v[0] as f64, -(v[1] as f64), -(v[2] as f64)];
-            self.marker_map
-                .insert_frozen(opt(m.position_mm), opt(m.normal), m.diameter_mm.into());
+        (self.state.scan_marker_mode, self.state.marker_roles) = self.store.marker_roles(p.id, &cloud.markers);
+        self.marker_map.set_growth_enabled(self.state.scan_marker_mode != MarkerMode::Reference);
+        for (i, m) in cloud.markers.iter().enumerate() {
+            use super::scan_markers::optical;
+            self.marker_map.insert_frozen(optical(m.position_mm), optical(m.normal), m.diameter_mm.into());
+            self.marker_map.set_reference(i, self.state.marker_roles[i] == MarkerRole::Reference);
             self.marker_curvatures_cad.push(m.curvature);
         }
+        let binding = p.log.lock().unwrap().binding;
+        let excluded: Vec<_> = self.store.exclusions(p.id, &binding).into_iter()
+            .map(|[x, y, z]| [x, -y, -z]).collect();
+        self.marker_map.exclude_positions(&excluded);
         self.state.markers = cloud.markers.clone();
         self.state.device.total_points = cloud.positions.len();
         self.active_scan_node = Some(p.id);
@@ -359,6 +369,7 @@ impl SceneStore {
         let result = self.alloc_id();
         node.id = result;
         node.name = format!("{} · Dichte {cap} · Schritt {cursor}", node.name);
+        self.inherit_marker_roles(id, result, &cloud.markers, false, None)?;
         state.scene[index].visible = false;
         state.scene.push(node);
         self.volumes.insert(result, Arc::new(Mutex::new(volume)));
@@ -407,7 +418,13 @@ impl LiveScannerBackend {
             return Err("Noch keine Oberfläche an dieser Stelle – späteren Punkt wählen".into());
         }
         let undo = self.store.capture_snapshot(&self.state, "Zeitleiste");
+        let excluded = self.store.exclusions(id, &t.binding);
+        // Bundle adjustment can move a reference slightly between frames.
+        // Stay well below the 8 mm tracker merge radius.
         self.state.markers = markers_from(markers);
+        self.state.markers.retain(|m| !excluded.iter().any(|p| {
+            (0..3).map(|i| (f64::from(m.position_mm[i]) - p[i]).powi(2)).sum::<f64>() <= 4.
+        }));
         self.state.device.detected_markers = self.state.markers.len();
         self.store.merged_sources.remove(&id);
         self.store.volumes.insert(id, Arc::new(Mutex::new(v)));
@@ -422,6 +439,7 @@ impl LiveScannerBackend {
             .reset(self.store.timelines[&id].lock().unwrap().voxel);
         self.store.push_undo(undo, &mut self.state);
         self.apply_surface(mesh);
+        self.store.sync_marker_roles(&mut self.state);
         self.active_scan_node = None;
         self.state.voxel_preview = None;
         Ok(())
