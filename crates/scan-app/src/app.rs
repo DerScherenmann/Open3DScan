@@ -819,6 +819,7 @@ impl eframe::App for RaptorStudioApp {
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::symmetric(10, 10));
+        let focused_before_sidebar = self.wizard.open || self.benchmark_panel.open;
         egui::Panel::left("studio_left_sidebar")
             .frame(sidebar_frame)
             .resizable(true)
@@ -861,6 +862,11 @@ impl eframe::App for RaptorStudioApp {
                     self.inspector_ui(ui, &snap, &mut commands, &mut fit_node, selected_points);
                 }
             });
+        if focused_before_sidebar && !self.wizard.open && !self.benchmark_panel.open {
+            self.calibration_release_pending =
+                self.stage == WorkflowStage::Scan && !self.set_idle_suspended(false);
+            self.scan_panel.calibrations.invalidate();
+        }
 
         if self.scene_tree.take_export_request(&snap) {
             self.execute_tool(ribbon::catalog::Tool::ExportObject, &snap, &mut commands, &mut fit_node);
