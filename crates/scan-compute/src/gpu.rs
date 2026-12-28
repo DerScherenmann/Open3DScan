@@ -101,6 +101,44 @@ pub fn devices() -> Vec<DeviceInfo> {
     }
 }
 
+/// Synchronously open a Vulkan adapter (or `None` for CPU) together with its [`DeviceInfo`].
+/// Intended for offline CLI benchmarks without touching the process-wide live compute choice.
+pub fn open_device(choice: &DeviceChoice) -> Result<Option<(crate::ComputeContext, DeviceInfo)>, String> {
+    if *choice == DeviceChoice::Cpu {
+        return Ok(None);
+    }
+    struct Caller(std::thread::Thread);
+    impl Wake for Caller {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Caller(std::thread::current())));
+    let mut future = std::pin::pin!(async {
+        let (adapter, info) = hardware()
+            .await
+            .into_iter()
+            .find(|(_, info)| *choice == DeviceChoice::Auto || info.choice == *choice)
+            .ok_or_else(|| match choice {
+                DeviceChoice::Adapter { vendor, device } => {
+                    format!("Vulkan adapter {vendor:04x}:{device:04x} unavailable")
+                }
+                _ => "No Vulkan hardware adapter available".to_owned(),
+            })?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .map_err(|e| format!("{}: {e}", info.name))?;
+        Ok(Some((crate::ComputeContext::from_device(device, queue), info)))
+    });
+    loop {
+        match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(res) => return res,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 async fn open(choice: &DeviceChoice) -> Result<Option<crate::ComputeContext>, String> {
     if *choice == DeviceChoice::Cpu {
         return Ok(None);

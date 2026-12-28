@@ -13,12 +13,13 @@ use egui::{
     TextureOptions, Vec2,
 };
 use scan_api::{CaptureCmd, ScanSessionState, UiCommand};
+use scan_backend::benchmark_worker::look_at_pose;
 use scan_backend::calibration_worker::{
     CalibrationWorker, CalibrationWorkerCmd, CalibrationWizardSnapshot, GUIDED_POSES,
 };
 use scan_cal::board::CalibrationBoard;
 use scan_cal::cal_store::default_cbr1_qr_path;
-
+use scan_slam::Pose3;
 
 use crate::theme::{
     ACCENT_CYAN, BORDER_CRISP, STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY,
@@ -26,6 +27,10 @@ use crate::theme::{
 };
 use crate::ui_kit::{
     card, primary_button, secondary_button, section_title, status_pill,
+};
+use crate::viewport::{
+    ViewportWidget,
+    guidance::{GuidanceMarker, GuidanceScene, GuidanceTargetMesh, GuidanceWaypoint},
 };
 
 pub struct CalibrationWizard {
@@ -98,23 +103,42 @@ fn save_qr_text_to_config(payload: &str) {
 }
 
 impl CalibrationWizard {
-    pub fn begin(&mut self, s:&scan_api::AppStateSnapshot){
+    pub fn begin(&mut self, s: &scan_api::AppStateSnapshot) {
         self.retake_slot = None;
-        if crate::calibration_library::can_open(s){self.target=s.device.active_scanner_id.clone();self.open=true;}
+        if crate::calibration_library::can_open(s) {
+            self.target = s.device.active_scanner_id.clone();
+            self.open = true;
+        }
     }
-    /// Render the CBR1 Calibration Wizard in its own dedicated OS window when `self.open` is true.
-    pub fn show_window(&mut self, egui_ctx: &egui::Context, state: &scan_api::AppStateSnapshot,
-        commands: &mut Vec<UiCommand>, de: bool) {
+
+    pub fn close(&mut self) {
+        if let Some(mut w) = self.worker.take() {
+            w.stop();
+        }
+        self.open = false;
+    }
+
+    /// Render CBR1 Calibration controls inline inside the unified main window's left sidebar.
+    pub fn show_inline(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &scan_api::AppStateSnapshot,
+        commands: &mut Vec<UiCommand>,
+        de: bool,
+    ) {
         let tr = |de_text: &'static str, en_text: &'static str| if de { de_text } else { en_text };
-        if self.open && (self.target!=state.device.active_scanner_id || !crate::calibration_library::can_open(state)) { self.open=false; }
+        if self.open
+            && (self.target != state.device.active_scanner_id
+                || !crate::calibration_library::can_open(state))
+        {
+            self.open = false;
+        }
         if !self.open {
             if let Some(mut w) = self.worker.take() {
                 w.stop();
             }
             return;
         }
-
-        // The workspace host owns the physical Start interlock, including on return to Studio.
 
         let mut open = self.open;
         let is_idle = !matches!(
@@ -124,44 +148,36 @@ impl CalibrationWizard {
 
         let snap: Option<CalibrationWizardSnapshot> = self.worker.as_ref().map(|w| w.snapshot());
         if self.worker.is_some() {
-            egui_ctx.request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
-
-
-        let vp_id = egui::ViewportId::from_hash_of("cbr1_calibration_window");
-        let vp_builder = egui::ViewportBuilder::default()
-            .with_title(tr("CBR1 · Kalibrierung und Prüfung", "CBR1 · Calibration and checks"))
-            .with_app_id("Open3DScan")
-            .with_inner_size([980.0, 680.0])
-            .with_min_inner_size([760.0, 520.0]);
-
-        egui_ctx.show_viewport_immediate(vp_id, vp_builder, |vp_ctx, _class| {
-            if vp_ctx.input(|i| i.viewport().close_requested()) {
-                open = false;
+        // Progress indicator strip
+        let phase = match snap.as_ref() {
+            Some(s) if s.solve_report.is_some() => 3,
+            Some(s) if s.capture_complete || s.solving => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in [
+                tr("Prüfplatte", "Board"),
+                tr("Positionen", "Poses"),
+                tr("Berechnung", "Solve"),
+                tr("Ergebnis", "Result"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let color = if phase == i { ACCENT_CYAN } else { TEXT_SECONDARY };
+                ui.colored_label(color, format!("{} · {label}", i + 1));
             }
-            if self.worker.is_some() {
-                vp_ctx.request_repaint_after(Duration::from_millis(33));
-            }
-            // Progress is informational. Never let a tab bypass board/device validation.
-            let phase = match snap.as_ref() {
-                Some(s) if s.solve_report.is_some() => 3,
-                Some(s) if s.capture_complete || s.solving => 2,
-                Some(_) => 1,
-                None => 0,
-            };
-            egui::Panel::top("calibration.progress").show(vp_ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(tr("Kalibrierung", "Calibration"));
-                    ui.separator();
-                    for (i, label) in [tr("Prüfplatte", "Board"), tr("Positionen", "Poses"),
-                        tr("Berechnung", "Solve"), tr("Ergebnis", "Result")].iter().enumerate() {
-                        let color = if phase == i { ACCENT_CYAN } else { TEXT_SECONDARY };
-                        ui.colored_label(color, format!("{} · {label}", i + 1));
-                    }
-                });
-            });
-            egui::CentralPanel::default().show(vp_ctx, |ui| {
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("calibration.inline.scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 if let Some(s) = &snap && s.capture_complete {
                     if !open { return; }
                     match finish::show(ui, s, &mut self.refine_stereo, &mut self.retake_slot) {
@@ -316,7 +332,6 @@ impl CalibrationWizard {
                     );
                 });
             });
-        });
 
         if !open && let Some(mut w) = self.worker.take() {
             w.stop();
@@ -324,9 +339,110 @@ impl CalibrationWizard {
         self.open = open;
 
         // A queued Save is not a successful write. Refresh after closing the worker only.
-        if !open && state.device.active_scanner_id==self.target {
+        if !open && state.device.active_scanner_id == self.target {
             commands.push(UiCommand::Capture(CaptureCmd::RefreshDevice));
         }
+    }
+
+    /// Render the 3D CBR1 board, dots, 9 guided pose slots, and 6-DoF rotated Target & Live Scanner Models.
+    pub fn render_viewport(
+        &self,
+        viewport: &mut ViewportWidget,
+        ui: &mut egui::Ui,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
+        let snap = self.worker.as_ref().map(CalibrationWorker::snapshot);
+        let active_slot = snap.as_ref().map_or(0, |s| s.active_slot.min(GUIDED_POSES.len() - 1));
+        let locked = snap.as_ref().is_some_and(|s| s.live_locked);
+
+        let markers: Vec<GuidanceMarker> = if let Some(ref board) = self.parsed_board {
+            let n = board.points_mm.len().max(1) as f64;
+            let cx: f64 = board.points_mm.iter().map(|p| p[0]).sum::<f64>() / n;
+            let cy: f64 = board.points_mm.iter().map(|p| p[1]).sum::<f64>() / n;
+            board
+                .points_mm
+                .iter()
+                .map(|p| GuidanceMarker {
+                    pos_mm: [(p[0] - cx) as f32, (p[1] - cy) as f32, 0.5],
+                    normal: [0.0, 0.0, 1.0],
+                    diameter_mm: 6.0,
+                    locked,
+                })
+                .collect()
+        } else {
+            let mut fallback = Vec::new();
+            for iy in -2..=2 {
+                for ix in -3..=3 {
+                    fallback.push(GuidanceMarker {
+                        pos_mm: [ix as f32 * 32.0, iy as f32 * 32.0, 0.5],
+                        normal: [0.0, 0.0, 1.0],
+                        diameter_mm: 6.0,
+                        locked,
+                    });
+                }
+            }
+            fallback
+        };
+
+        let pose_for_slot = |slot_idx: usize| -> Pose3 {
+            let spec = &GUIDED_POSES[slot_idx];
+            let dist = 0.5 * (spec.dist_min_mm + spec.dist_max_mm);
+            let (tx_deg, ty_deg) = match spec.target_tilt_axis {
+                Some((0, sign, min_d, max_d)) => (sign * 0.5 * (min_d + max_d), 0.0),
+                Some((1, sign, min_d, max_d)) => (0.0, sign * 0.5 * (min_d + max_d)),
+                _ => (0.0, 0.0),
+            };
+            let rx = tx_deg.to_radians();
+            let ry = ty_deg.to_radians();
+            let cam_pos = [dist * rx.sin(), dist * ry.sin(), dist * rx.cos() * ry.cos()];
+            look_at_pose(cam_pos, [0.0, 0.0, 0.0])
+        };
+
+        let waypoints: Vec<GuidanceWaypoint> = GUIDED_POSES
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                let p = pose_for_slot(idx);
+                let done = snap
+                    .as_ref()
+                    .is_some_and(|s| s.captured_slots[idx].is_some());
+                GuidanceWaypoint {
+                    id: (idx + 1) as u32,
+                    pos_mm: [p.t[0] as f32, p.t[1] as f32, p.t[2] as f32],
+                    done,
+                    active: idx == active_slot,
+                }
+            })
+            .collect();
+
+        let target_scanner = Some(pose_for_slot(active_slot));
+        let live_scanner = snap.as_ref().and_then(|s| {
+            if !s.live_locked || !s.live_distance_mm.is_finite() || s.live_distance_mm < 50.0 {
+                return None;
+            }
+            let rx = s.live_tilt_xy_deg[0].to_radians();
+            let ry = s.live_tilt_xy_deg[1].to_radians();
+            let d = s.live_distance_mm;
+            let pos = [d * rx.sin(), d * ry.sin(), d * rx.cos() * ry.cos()];
+            Some(look_at_pose(pos, [0.0, 0.0, 0.0]))
+        });
+
+        let banner = snap
+            .as_ref()
+            .map(|s| s.target_hint.as_str())
+            .filter(|s| !s.is_empty())
+            .or(Some(GUIDED_POSES[active_slot].instruction));
+
+        let scene = GuidanceScene {
+            target_mesh: GuidanceTargetMesh::Cbr1Board,
+            markers,
+            waypoints,
+            target_scanner,
+            live_scanner,
+            laser_hits_3d: &[],
+            banner_text: banner,
+        };
+        viewport.ui_guidance(ui, render_state, &scene);
     }
 
     fn show_left_camera_column(
