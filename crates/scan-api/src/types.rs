@@ -415,6 +415,7 @@ pub struct DeviceStatus {
     pub color_mapping: bool,
     pub session_state: ScanSessionState,
     pub idle_start_enabled: bool,
+    pub quiet_fan: bool,
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
@@ -504,6 +505,7 @@ impl Default for DeviceStatus {
             color_mapping: false,
             session_state: ScanSessionState::Disconnected,
             idle_start_enabled: false,
+            quiet_fan: false,
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,

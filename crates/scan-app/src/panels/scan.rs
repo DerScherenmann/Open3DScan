@@ -587,6 +587,23 @@ impl ScanPanel {
                 if new_scan {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
                 }
+                if ready && dev.connected && dev.driver_id == "creality-raptor"
+                    && (dev.quiet_fan || dev.firmware_version == "1.5.9")
+                    && let Some(scanner) = &dev.active_scanner_id
+                {
+                    let label = if dev.quiet_fan { tr(de, "Lüfter ein", "Enable fan") }
+                        else { tr(de, "Lüfter aus", "Quiet fan") };
+                    let enabled = ctx.snap.active_job.is_none() && !ctx.snap.recording_raw && !dev.laser_enabled;
+                    if ui.add_enabled(enabled, egui::Button::new(label).corner_radius(8.))
+                        .on_hover_text(tr(de, "Nur im Leerlauf. Vor dem Scan und beim Beenden wird Modus 2 wiederhergestellt.",
+                            "Idle only. Restore mode 2 before scanning and on exit."))
+                        .clicked()
+                    {
+                        ctx.commands.push(UiCommand::Capture(CaptureCmd::SetQuietFan {
+                            scanner: scanner.clone(), quiet: !dev.quiet_fan,
+                        }));
+                    }
+                }
                 if dev.idle_start_enabled {
                     let label = tr(de, "Starttaste deaktivieren", "Disable Start button");
                     if ui.small_button(label).clicked() {
@@ -2251,6 +2268,8 @@ mod profile_sync_tests {
             ),
             (Paused, true, "Scan starten", None),
             (Ready, false, "Weiter scannen", None),
+            (Ready, false, "Lüfter aus", Some(CaptureCmd::SetQuietFan { scanner: scan_api::ScannerId("test".into()), quiet: true })),
+            (Ready, false, "Lüfter ein", Some(CaptureCmd::SetQuietFan { scanner: scan_api::ScannerId("test".into()), quiet: false })),
             (Ready, false, "Starttaste aktivieren", Some(CaptureCmd::ListenForStart(scan_api::ScannerId("test".into())))),
             (Ready, false, "Starttaste deaktivieren", Some(CaptureCmd::CancelStartListener)),
             (Paused, false, "Scan starten", Some(CaptureCmd::ToggleScan)),
@@ -2267,6 +2286,9 @@ mod profile_sync_tests {
             }
             snap.device.connected = true;
             snap.device.waiting_for_stereo = waiting;
+            snap.device.driver_id = "creality-raptor".into();
+            snap.device.firmware_version = "1.5.9".into();
+            snap.device.quiet_fan = button == "Lüfter ein";
             snap.device.active_scanner_id = Some(scan_api::ScannerId("test".into()));
             if button.starts_with("Starttaste deaktivieren") {
                 snap.device.idle_start_enabled = true;
@@ -2329,6 +2351,8 @@ mod profile_sync_tests {
             );
             let (_, commands) = frame(&mut panel, vec![click(false)]);
             match expected {
+                Some(CaptureCmd::SetQuietFan { scanner, quiet }) => assert!(matches!(commands.as_slice(),
+                    [UiCommand::Capture(CaptureCmd::SetQuietFan { scanner: id, quiet: value })] if *id == scanner && *value == quiet)),
                 None => assert!(commands.is_empty()),
                 Some(action) => assert!(
                     matches!(commands.as_slice(), [UiCommand::Capture(actual)] if std::mem::discriminant(actual)==std::mem::discriminant(&action)),
