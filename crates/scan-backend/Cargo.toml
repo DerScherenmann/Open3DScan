@@ -14,6 +14,7 @@ name = "reconstruct_precision"
 required-features = ["experimental-t14"]
 
 [dependencies]
+libc = "0.2"
 flate2 = "1.1.11"
 pollster = "1.0"
 scan-api = { path = "../scan-api" }

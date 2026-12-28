@@ -233,6 +233,13 @@ impl SceneTreePanel {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        self.ui_with_scan(ui, ctx, de, None);
+    }
+
+    pub(crate) fn ui_with_scan(
+        &mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool,
+        scan: Option<&super::scan::ScanPanel>,
+    ) {
         let tr = |de_text, en_text| if de { de_text } else { en_text };
         card(ui, |ui| {
             tree_header(ui, tr("Szene", "Scene"), ctx.snap.scene.len());
@@ -248,9 +255,16 @@ impl SceneTreePanel {
             }
 
             ui.add_space(4.0);
+            let height = ui.available_height() * 0.4;
+            let limit = if scan.is_some() {
+                height.clamp(48.0, 280.0)
+            } else {
+                height.clamp(172.0, 360.0)
+            };
             egui::ScrollArea::vertical()
                 .id_salt("scene_tree_scroll")
-                .max_height((ui.available_height() * 0.4).clamp(172.0, 360.0))
+                .min_scrolled_height(48.0)
+                .max_height(limit)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (kind, title) in [
@@ -400,6 +414,20 @@ impl SceneTreePanel {
                                             );
                                             ui.separator();
 
+                                            if let Some(scan) = scan
+                                                && let Some(t) = ctx.snap.timelines.iter().find(|t| t.node == node_id)
+                                            {
+                                                if ui.add_enabled(
+                                                    scan.resume_enabled(ctx.snap, t),
+                                                    egui::Button::new(tr("Weiter scannen · Laser", "Continue scanning · Laser")),
+                                                ).clicked() {
+                                                    ctx.commands.push(UiCommand::Capture(scan_api::CaptureCmd::ContinueScan {
+                                                        node: node_id, epoch: ctx.snap.project_epoch,
+                                                    }));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
                                             if ui.add_enabled(
                                                 can_request_export(ctx.snap, node_id),
                                                 egui::Button::new(if de { "Objekt exportieren…" } else { "Export object…" }),

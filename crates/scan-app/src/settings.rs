@@ -1,4 +1,5 @@
 mod about;
+mod storage;
 
 use crate::{
     panels::WorkflowStage,
@@ -22,6 +23,7 @@ pub struct Settings {
     query: String,
     hardware: crate::performance_profile::Hardware,
     quick_test: crate::quick_test::QuickTest,
+    cleanup: storage::Cleanup,
     devices: Vec<DeviceInfo>,
     render: Option<wgpu::AdapterInfo>,
     error: Option<String>,
@@ -78,6 +80,7 @@ impl Settings {
             page: Page::Performance,
             query: String::new(),
             quick_test: Default::default(),
+            cleanup: Default::default(),
             devices: vec![],
             render,
             hardware,
@@ -163,13 +166,22 @@ impl Settings {
         snap: &scan_api::AppStateSnapshot,
         commands: &mut Vec<scan_api::UiCommand>,
     ) {
+        self.cleanup.poll();
         self.setup.poll(ctx, snap, commands);
         if !self.open {
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("studio.preferences"))
-            .show(ctx, |ui| self.contents(ctx, ui, snap, commands));
-        if modal.inner || modal.should_close() {
+            .show(ctx, |ui| {
+                if self.cleanup.running() {
+                    ui.disable();
+                }
+                self.contents(ctx, ui, snap, commands)
+            });
+        // Keep the settings modal above transport and job controls until the worker exits.
+        if self.cleanup.running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if modal.inner || modal.should_close() {
             self.open = false;
         }
         if !self.open || self.page != Page::Calibration {
@@ -266,6 +278,10 @@ impl Settings {
                         self.scanners.show(ui,snap,commands,de);
                     },
                     Page::Hardware=>self.setup.show(ui,snap,commands,de),
+                    Page::Storage => {
+                        self.cleanup.show(ui, snap, de, scan_slam::ssd::usage());
+                        ssd_options(ui, &mut self.draft);
+                    }
                     Page::Performance=>{
                         ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
                         capture_options(ui, &mut self.draft.capture, de);
@@ -313,7 +329,7 @@ impl Settings {
             if self.page == Page::Scanner {
                 ui.small(t("Lokal pro Gerät", "Local to each device"));
             }
-            if matches!(self.page, Page::Look | Page::Gpu | Page::Performance | Page::Language)
+            if matches!(self.page, Page::Look | Page::Gpu | Page::Performance | Page::Storage | Page::Language)
                 && ui.button(t("Standardwerte", "Defaults")).clicked()
             {
                 let defaults = Preferences::default();
@@ -324,6 +340,10 @@ impl Settings {
                         self.draft.scale = defaults.scale;
                         self.draft.compact = defaults.compact;
                         self.draft.floating_tools = defaults.floating_tools;
+                    }
+                    Page::Storage => {
+                        self.draft.ssd_mode = defaults.ssd_mode;
+                        self.draft.ssd_gib = defaults.ssd_gib;
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
@@ -382,6 +402,51 @@ impl Settings {
         close
     }
 }
+
+fn ssd_options(ui: &mut Ui, draft: &mut Preferences) {
+    use crate::preferences::{SSD_GIB_RANGE, SsdMode};
+
+    let de = draft.language == Language::Deutsch;
+    let t = |a: &'static str, b: &'static str| if de { a } else { b };
+    ui.strong(t("SSD-Auslagerung & Wiederherstellung", "SSD offload & recovery"));
+    ui.label(t(
+        "Änderungen gelten nach dem Neustart von Open3DScan.",
+        "Changes take effect after restarting Open3DScan.",
+    ));
+    if let Some(mib) = std::env::var("OPEN3DSCAN_SSD_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let note = t("hat Vorrang vor dieser Einstellung.", "overrides this setting.");
+        ui.colored_label(STATUS_YELLOW, format!("OPEN3DSCAN_SSD_MIB={mib} {note}"));
+    }
+    ui.add_space(10.);
+    ui.radio_value(&mut draft.ssd_mode, SsdMode::Auto, t("Automatisch", "Automatic"));
+    ui.weak(t(
+        "Nutzt den verfügbaren Speicherplatz bis auf 8 GiB Sicherheitsreserve.",
+        "Uses available space but keeps 8 GiB free as a safety reserve.",
+    ));
+    ui.add_space(8.);
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(&mut draft.ssd_mode, SsdMode::Fixed, t("Feste Obergrenze", "Fixed limit"));
+        ui.add_enabled(
+            draft.ssd_mode == SsdMode::Fixed,
+            egui::DragValue::new(&mut draft.ssd_gib).range(SSD_GIB_RANGE).suffix(" GiB"),
+        )
+        .on_hover_text(t("Zum Eingeben klicken (1–65536 GiB)", "Click to enter a value (1–65536 GiB)"));
+    });
+    ui.weak(t(
+        "Vorhandene Sicherungen zählen mit. Auch hier gilt die Reserve von 8 GiB.",
+        "Existing backups count toward this limit. The 8 GiB reserve still applies.",
+    ));
+    ui.add_space(8.);
+    ui.radio_value(&mut draft.ssd_mode, SsdMode::Disabled, t("Deaktiviert", "Disabled"));
+    ui.weak(t(
+        "Keine neuen Schreibvorgänge für die Auslagerung oder Wiederherstellung. Vorhandene Sicherungen bleiben lesbar.",
+        "No new offload or recovery writes. Existing backups remain readable.",
+    ));
+}
+
 pub(crate) fn capture_options(ui: &mut Ui, profile: &mut scan_backend::CaptureProfile, de: bool) {
     use scan_backend::CaptureProfile;
     let t = |a: &'static str, b: &'static str| if de { a } else { b };
@@ -448,6 +513,37 @@ fn adapter(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    #[test]
+    fn ssd_cleanup_is_visible_in_both_languages_without_changing_preferences() {
+        for (language, label) in [
+            (Language::Deutsch, "Nicht mehr benötigte Daten bereinigen"),
+            (Language::English, "Clean up unused data"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut settings = Settings::new(&ctx, None);
+            settings.open = true;
+            settings.page = Page::Storage;
+            settings.draft.language = language;
+            settings.draft.ssd_gib = 37;
+            for width in [960., 640.] {
+                for i in 0..4 {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 620.))),
+                        ..Default::default()
+                    }, |ui| settings.show(ui.ctx(), &Default::default(), &mut vec![]));
+                    out.textures_delta.clear();
+                    if i == 3 {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::epaint::Shape::Text(t) if t.galley.text() == label
+                                && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                        )), "{label} missing or clipped at {width}");
+                    }
+                }
+                assert_eq!(settings.draft.ssd_gib, 37);
+            }
+        }
+    }
+
     #[test]
     fn preferences_fit_viewport() {
         for (w, h) in [(1280., 800.), (640., 413.)] {

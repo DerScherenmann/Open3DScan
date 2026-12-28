@@ -39,6 +39,7 @@ pub struct ViewportWidget {
     pub(crate) offline_preview: Option<scan_api::SceneNodeId>,
     pub show_grid: bool,
     pub show_markers: bool,
+    pub(crate) export_preview: bool,
     pub show_laser_lines: bool,
     pub follow_scan: bool,
     pub scanner_cam_roll_quarters: u8,
@@ -67,6 +68,7 @@ impl ViewportWidget {
             offline_preview: None,
             show_grid: true,
             show_markers: true,
+            export_preview: false,
             show_laser_lines: true,
             follow_scan: true,
             scanner_cam_roll_quarters: 0,
@@ -127,7 +129,7 @@ impl ViewportWidget {
         prefs: &crate::preferences::Preferences,
     ) -> Rect {
         let shading = toolbar::ShadingControls::new(snap, prefs, backend, &interaction.split_align);
-        if interaction.split_align.active {
+        if interaction.split_align.active && !self.export_preview {
             self.clear_active_stroke();
             let rect = self.ui_split_align(ui, render_state, backend, snap, interaction, shading.mode);
             shading.split_toolbar(ui, rect, commands);

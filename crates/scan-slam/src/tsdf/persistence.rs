@@ -120,7 +120,7 @@ impl TsdfVolume {
                 observed += u64::from(v.weight > 0.0);
                 v.synthetic = flag != 0;
             }
-            if volume.chunks.insert(k, Arc::new(chunk)).is_some() {
+            if volume.chunks.insert(k, Chunk::new(chunk)).is_some() {
                 return Err(invalid("duplicate TSDF chunk"));
             }
         }
@@ -166,6 +166,7 @@ mod tests {
                 obs_frames: 17,
                 view_mask: 0x80000005,
                 synthetic: true,
+                reserved: 0,
             },
         );
         // Surface extraction invalidates neighboring chunks even when they have

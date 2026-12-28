@@ -17,13 +17,13 @@ impl TsdfVolume {
             let dst = out
                 .chunks
                 .entry(key)
-                .or_insert_with(|| Arc::new([Voxel::default(); CHUNK_VOXELS]));
+                .or_insert_with(Chunk::empty);
             for (index, from) in chunk.iter().enumerate() {
                 if from.weight <= 0.0 {
                     continue;
                 }
                 if dst[index].weight <= 0.0 {
-                    Arc::make_mut(dst)[index] = *from;
+                    dst.write(self.frame_counter)[index] = *from;
                     out.voxel_count += 1;
                 } else if &dst[index] != from {
                     return Err("Conflicting observations in regions of the same scan");
@@ -120,7 +120,7 @@ impl TsdfVolume {
             }
             if count > 0 {
                 out.voxel_count += count;
-                out.chunks.insert(ck, Arc::new(chunk));
+                out.chunks.insert(ck, Chunk::new(chunk));
                 out.dirty_chunks.insert(ck);
             }
         }

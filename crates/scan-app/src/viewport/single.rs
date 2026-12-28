@@ -46,7 +46,7 @@ impl ViewportWidget {
         let selected_count = self.selected_point_count(snap.project_epoch, active_cloud_id, backend);
 
         let preview = snap.timeline_preview.is_some();
-        let pick_mode = if preview { SinglePickMode::None } else { interaction.single_pick_mode };
+        let pick_mode = if preview || self.export_preview { SinglePickMode::None } else { interaction.single_pick_mode };
         let hole_mode = !preview && interaction.hole_tool.active;
         let selection_active = show_selection_tools && !preview
             && snap.selection_tool != SelectionTool::None
@@ -120,6 +120,7 @@ impl ViewportWidget {
         // Gather visible nodes (applying live Coordinate System preview transform if any)
         let is_live_scan = snap.device.session_state == ScanSessionState::Scanning
             || snap.device.session_state == ScanSessionState::Paused;
+        let draw_markers = self.show_markers && !self.export_preview && !preview;
         let mut nodes_to_render = Vec::new();
         let mut scene_markers: Vec<DetectedMarker> = Vec::new();
         for node in &snap.scene {
@@ -134,16 +135,23 @@ impl ViewportWidget {
                 node.transform
             };
             nodes_to_render.push((node, model));
-            if !is_live_scan && node.kind == SceneNodeKind::PointCloud {
+            if show_selection_tools && draw_markers && !is_live_scan && node.kind == SceneNodeKind::PointCloud {
                 let raw_markers = collect_node_markers(backend, snap, node.id);
                 scene_markers.extend(transform_markers(&raw_markers, model));
             }
         }
 
-        let markers_to_draw: &[DetectedMarker] = if show_selection_tools || (!is_live_scan && !scene_markers.is_empty()) {
+        // Scan must render the same ordered set that the list and deletion command use.
+        let scan_node = nodes_to_render.iter().find(|(node, _)| Some(node.id) == active_cloud_id);
+        let markers_to_draw: &[DetectedMarker] = if show_selection_tools {
+            &scene_markers
+        } else if is_live_scan {
+            &snap.markers
+        } else if draw_markers && let Some((_, model)) = scan_node {
+            scene_markers = transform_markers(&snap.markers, *model);
             &scene_markers
         } else {
-            &snap.markers
+            &[]
         };
         #[cfg(feature = "experimental-t14")]
         let voxel_display = {
@@ -187,13 +195,40 @@ impl ViewportWidget {
             snap,
             &nodes_to_render,
             markers_to_draw,
-            self.show_markers,
+            draw_markers,
             !show_selection_tools && self.show_laser_lines,
             shading.mode,
             render_grid,
         );
 
         let painter = ui.painter_at(rect);
+        if !show_selection_tools {
+            let selection = &mut interaction.scan_markers;
+            selection.sync(snap, preview);
+            if draw_markers && selection.selectable() && scan_node.is_some() {
+                // The render list already includes the node's transform.
+                let world = [[1.,0.,0.,0.], [0.,1.,0.,0.], [0.,0.,1.,0.], [0.,0.,0.,1.]];
+                let camera = &self.main_pane.camera;
+                let hit = response.hover_pos().and_then(|pos|
+                    pick_marker(camera, rect, aspect, world, markers_to_draw, pos, 18.));
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    selection.pressed = hit.map(|(index, _)| index);
+                }
+                if let Some((index, pos)) = hit {
+                    paint_marker_hover_ring(&painter, camera, rect, aspect, pos,
+                        &format!("Marker #{}", index + 1), STATUS_YELLOW);
+                    if response.clicked_by(egui::PointerButton::Primary) && selection.pressed == Some(index) {
+                        selection.toggle(index);
+                        selection.reveal = Some(index);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                paint_selected_markers(&painter, camera, rect, aspect, world, markers_to_draw, &selection.indices);
+            }
+            if !draw_markers || scan_node.is_none() || !ui.input(|i| i.pointer.primary_down()) {
+                selection.pressed = None;
+            }
+        }
         if show_selection_tools && !preview && !hole_mode && !is_live_scan && snap.fusion_preview.is_none()
             && interaction.feature_overlay.is_none() && interaction.precision_overlay.is_none() {
             super::measurements::draw(&painter,rect,&self.main_pane.camera,backend,snap,interaction,&nodes_to_render);

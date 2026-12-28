@@ -529,6 +529,7 @@ pub(super) fn apply(
             "Fusion Cloud"
         },
     );
+    s.inherit_marker_roles(r.source, SceneNodeId(s.next_id), &cloud.markers, false, Some(record.len()))?;
     let mut node = a.scene[index].clone();
     node.visible = model.is_none();
     let id = s.alloc_id();

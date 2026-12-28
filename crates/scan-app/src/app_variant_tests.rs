@@ -344,6 +344,32 @@ fn dashboard_card_waits_for_confirmed_open_and_retries_after_failure() {
     assert!(control.lock().unwrap().suspension.is_empty());
 }
 
+#[test]
+fn ssd_recovery_chooser_only_offers_journals_and_projects() {
+    let dir = std::env::temp_dir().join(format!("recovery-list-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _scope = scan_slam::ssd::test_workspace(&dir, 4096);
+    for name in ["scan.o3dt", "project.o3dp", "undo.tmp", "project.o3dp.part"] {
+        std::fs::write(dir.join(name), b"data").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(AppStateSnapshot::default()));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    ).with_dashboard();
+    app.settings.saved.language = crate::preferences::Language::English;
+    app.open_project_dialog(ProjectDialogMode::Open, &state.lock().unwrap());
+    app_frame(&mut app, &ctx);
+    let screen = app_frame(&mut app, &ctx);
+    assert!(screen.contains("Recovery") && screen.contains("scan.o3dt") && screen.contains("project.o3dp"));
+    assert!(!screen.contains("undo.tmp") && !screen.contains(".part"));
+    assert!(control.lock().unwrap().projects.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn dashboard_key(app: &mut RaptorStudioApp, ctx: &egui::Context, key: Key) {
     for pressed in [true, false] {
         app_frame_events(app, ctx, vec![egui::Event::Key {
@@ -717,6 +743,42 @@ fn scanner_controls_do_not_leak_into_other_workspaces() {
             assert!(!text.contains(forbidden), "{stage:?} leaks {forbidden}");
         }
     }
+}
+
+#[test]
+fn export_suppresses_marker_overlays_without_changing_preference() {
+    let mut snap = fixture();
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_node = Some(snap.scene[0].id);
+    snap.markers.push(DetectedMarker {
+        position_mm: [0.; 3], image_uv: [0.; 2], normal: [0.,0.,1.],
+        curvature: [0.;3], distance_mm: 200., diameter_mm: 6., visible: true,
+    });
+    let mut app = mesh_test_app(&snap);
+    let ctx = egui::Context::default();
+    for stage in [WorkflowStage::Edit, WorkflowStage::Export, WorkflowStage::Edit] {
+        app.set_stage(stage, &snap, &mut vec![]);
+        app.interaction.single_pick_mode = SinglePickMode::SelectMarkers;
+        app.interaction.selected_markers = vec![0];
+        let labels = app_frame(&mut app, &ctx);
+        assert_eq!(labels.lines().any(|label| label == "M1"), stage != WorkflowStage::Export, "{stage:?}");
+        assert!(app.viewport.show_markers);
+    }
+}
+
+#[test]
+fn scan_marker_commands_are_scan_only() {
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetMarkerMode(scan_api::MarkerMode::Local))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetMarkerRole {
+        node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
+        role: scan_api::MarkerRole::Object,
+    })));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::LoadGlobalMarkers("map".into()))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SaveGlobalMarkers("map".into()))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
+        node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
+    })));
 }
 
 #[test]

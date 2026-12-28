@@ -3,6 +3,14 @@
 #[cfg(test)]
 #[path = "project_archive_tests.rs"]
 mod archive_tests;
+#[cfg(test)]
+mod export_tests;
+mod export;
+mod delta;
+mod cleanup;
+pub use cleanup::clean_unused_recovery;
+pub(crate) use cleanup::retire_recovery;
+mod checkpoint;
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -88,7 +96,16 @@ pub(super) fn recipe_owner(bytes: &[u8]) -> Option<SceneNodeId> {
 fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let mut bindings = std::collections::HashMap::new();
+    let mut role_owners = std::collections::HashSet::new();
     for r in recipes {
+        if super::marker_roles::is_recipe(r) {
+            super::marker_roles::validate(r)?;
+            let id = super::marker_roles::owner(r).ok_or("Missing marker role owner")?;
+            if !role_owners.insert(id) {
+                return Err("Duplicate marker role owner".into());
+            }
+            continue;
+        }
         if !r.starts_with(b"[\"laser-result/1\"") {
             continue;
         }
@@ -101,6 +118,9 @@ fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), 
         }
     }
     for node in nodes {
+        if node.kind == ProjectNodeKind::PointCloud {
+            role_owners.remove(&SceneNodeId(node.id));
+        }
         for it in &node.iterations {
             if it.algorithm.starts_with(HUBER)
                 && (node.kind != ProjectNodeKind::Mesh
@@ -110,6 +130,9 @@ fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), 
                 return Err("Missing or mismatched laser recipe".into());
             }
         }
+    }
+    if !role_owners.is_empty() {
+        return Err("Orphan marker role history".into());
     }
     if !bindings.is_empty() {
         return Err("Orphan laser recipe".into());
@@ -473,11 +496,129 @@ fn serialized_size(project: &RaptorProject, metadata: &scan_io::project::Project
     Ok(counter.0)
 }
 
+fn checked_destination(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    const PROTECTED: &str = "Wiederherstellungsdatei geschützt – als .raptor-proj speichern";
+    let reserved = |p: &std::path::Path| p.extension().is_some_and(|s| s == "o3dp" || s == "o3dt");
+    if reserved(path) {
+        return Err(PROTECTED.into());
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let root = scan_slam::ssd::recovery_directory();
+    let parent = match parent.canonicalize() {
+        Ok(parent) => parent,
+        // Ordinary project saves can create directories when no recovery root is configured.
+        Err(e) if root.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(path.to_owned());
+        }
+        Err(_) => return Err(PROTECTED.into()),
+    };
+    let destination = parent.join(path.file_name().ok_or(PROTECTED)?);
+    if let Some(root) = &root && path.starts_with(root) {
+        return Err(PROTECTED.into());
+    }
+    let root = root.map(std::fs::canonicalize).transpose().map_err(|_| PROTECTED)?;
+    let in_recovery = |p: &std::path::Path| root.as_ref().is_some_and(|r| p.starts_with(r));
+    if in_recovery(&destination) {
+        return Err(PROTECTED.into());
+    }
+    // Only an absent leaf is safe to create. A dangling symlink is not absent.
+    match destination.symlink_metadata() {
+        Ok(_) => {
+            let resolved = destination.canonicalize().map_err(|_| PROTECTED)?;
+            if reserved(&resolved) || in_recovery(&resolved) {
+                return Err(PROTECTED.into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(PROTECTED.into()),
+    }
+    Ok(destination)
+}
+
+fn atomic_node_export(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+) -> Result<(), String> {
+    // Resolve parent links once; never open the destination inode for writing.
+    let destination = checked_destination(path)?;
+    let tmp = destination.with_file_name(format!(
+        ".open3dscan-{}-{}.export.tmp", std::process::id(), scan_driver::monotonic_us()
+    ));
+    let file = File::create_new(&tmp).map_err(|e| format!("Export create failed: {e}"))?;
+    let result = (|| {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        writer.flush().map_err(|e| format!("Export flush failed: {e}"))?;
+        drop(writer);
+        if checked_destination(path)? != destination {
+            return Err("Export directory changed".into());
+        }
+        std::fs::rename(&tmp, &destination).map_err(|e| format!("Export rename failed: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn full_save_propagates_directory_sync_failure_after_rename() {
+    let dir = std::env::temp_dir().join(format!("project-sync-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let tmp = dir.join("staging");
+    let path = dir.join("saved.raptor-proj");
+    std::fs::write(&tmp, b"saved").unwrap();
+    let err = publish_project(&tmp, &path, |parent| {
+        assert_eq!(parent, dir);
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+        Err(std::io::Error::other("sync failed"))
+    }).unwrap_err();
+    assert!(err.contains("sync failed"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn publish_project(
+    tmp: &std::path::Path,
+    path: &std::path::Path,
+    _sync: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    std::fs::rename(tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        format!("Save failed: {e}")
+    })?;
+    // Do not acknowledge the save (and retire recovery) until the directory
+    // entry itself is durable, including saves relative to the working dir.
+    #[cfg(target_os = "linux")]
+    {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        _sync(parent).map_err(|e| format!("Save directory sync failed: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn handle_project_cmd(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
     events: &mut Vec<BackendEvent>,
     cmd: ProjectCmd,
+) -> Result<(), String> {
+    if let ProjectCmd::SaveProject(path) | ProjectCmd::SaveCompactCopy { path, .. }
+        | ProjectCmd::ExportPortable { out: path, .. } = &cmd
+    {
+        checked_destination(path)?;
+    }
+    project_command(store, state, events, cmd, false)
+}
+
+fn project_command(
+    store: &mut SceneStore,
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    cmd: ProjectCmd,
+    checkpoint: bool,
 ) -> Result<(), String> {
     match cmd {
         ProjectCmd::CloneOriginal { node, epoch } => {
@@ -486,6 +627,7 @@ pub fn handle_project_cmd(
         ProjectCmd::ExtractSelection { node, epoch, revision } => {
             store.extract_selection(state, events, node, epoch, revision)?;
         }
+        ProjectCmd::DiscardProject { .. } => return Err("Discard requires worker epoch validation".into()),
         ProjectCmd::NewProject => {
             super::fusion::cancel(store,state);
             let epoch = state
@@ -677,15 +819,18 @@ pub fn handle_project_cmd(
             super::metrology::refresh(store, state);
             capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
             absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
+            // Eligibility is current cloud data, not disposable reconstruction history.
+            let compact_roles = || store.branch_recipes.iter()
+                .filter(|r| super::marker_roles::is_recipe(r)).cloned().collect::<Vec<_>>();
             if let ProjectCmd::EstimateProject { request, .. } = cmd {
                 // Compact files are standalone, even for an untouched branch.
                 let archives: Vec<_> = proj.nodes.iter_mut().map(|n| std::mem::take(&mut n.iterations)).collect();
                 let compact_metadata = scan_io::project::ProjectCaptureMetadata {
-                    cylinders: std::mem::take(&mut capture_metadata.cylinders), ..Default::default()
+                    cylinders: with_branches(&compact_roles(), capture_metadata.cylinders.clone())?, ..Default::default()
                 };
                 let compact_bytes = serialized_size(&proj, &compact_metadata)?
                     .checked_add(compact_points).ok_or("Project size overflow")?;
-                capture_metadata.cylinders = with_branches(&store.branch_recipes, compact_metadata.cylinders)?;
+                capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
                 for (n, iterations) in proj.nodes.iter_mut().zip(archives) {
                     n.iterations = iterations;
                 }
@@ -696,6 +841,7 @@ pub fn handle_project_cmd(
                 return Ok(());
             }
             if compact {
+                capture_metadata.cylinders = with_branches(&compact_roles(), capture_metadata.cylinders)?;
                 for node in &mut proj.nodes { node.iterations.clear(); }
             } else {
                 capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
@@ -706,6 +852,11 @@ pub fn handle_project_cmd(
             };
             if path.extension().is_none() {
                 path.set_extension("raptor-proj");
+            }
+            if checkpoint {
+                return delta::save(&path, |out| {
+                    proj.save_with_metadata(BufWriter::with_capacity(256 * 1024, out), &capture_metadata)
+                }).map_err(|e| format!("SSD checkpoint: {e}"));
             }
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -756,10 +907,7 @@ pub fn handle_project_cmd(
                 push_log(state, events, LogLevel::Info, format!("Saved compact copy to {}", path.display()));
                 return Ok(());
             }
-            std::fs::rename(&tmp_path, &path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("Save failed: {e}")
-            })?;
+            publish_project(&tmp_path, &path, |dir| File::open(dir)?.sync_all())?;
             state.project_path = Some(path.clone());
             push_log(
                 state,
@@ -773,7 +921,8 @@ pub fn handle_project_cmd(
             );
         }
         ProjectCmd::OpenProject(path) => {
-            if is_portable_archive(&path)? {
+            let recovery = path.extension().is_some_and(|e| e == "o3dp");
+            if !recovery && is_portable_archive(&path)? {
                 let destination = path.with_extension("imported");
                 let result =
                     import_portable_project(&path, &destination).and_then(|project_path| {
@@ -787,8 +936,12 @@ pub fn handle_project_cmd(
                 // Existing destinations are never deleted or overwritten.
                 return result;
             }
-            let file = File::open(&path).map_err(|e| format!("Open failed: {e}"))?;
-            let (proj, metadata) = RaptorProject::load_with_metadata(BufReader::new(file))
+            let input: Box<dyn std::io::Read + '_> = if recovery {
+                Box::new(delta::open(&path).map_err(|e| format!("SSD checkpoint: {e}"))?)
+            } else {
+                Box::new(File::open(&path).map_err(|e| format!("Open failed: {e}"))?)
+            };
+            let (proj, metadata) = RaptorProject::load_with_metadata(BufReader::new(input))
                 .map_err(|e| format!("Load failed: {e}"))?;
             let epoch = state
                 .project_epoch
@@ -1042,6 +1195,7 @@ pub fn handle_project_cmd(
                 .sum();
             store.color_keyframes = metadata.color_keyframes;
             store.branch_recipes = branches;
+            store.sync_marker_roles(state);
             super::fusion::cancel(store,state);
             store.capture_dependencies = metadata
                 .dependencies
@@ -1055,7 +1209,7 @@ pub fn handle_project_cmd(
                 })
                 .collect();
             state.capture_integrity_report = metadata.integrity_report;
-            state.project_path = Some(path.clone());
+            state.project_path = (!recovery).then(|| path.clone());
             push_log(
                 state,
                 events,
@@ -1175,14 +1329,10 @@ pub fn handle_project_cmd(
                 faces.extend([[a,b,c],[a,c,d]]);
             }
             let volume = scan_geom::solid::validate(&mesh.positions, &faces)?;
-            // Validate before touching the destination and atomically replace it only on success.
-            let tmp = path.with_file_name(format!(".open3dscan-{}-{}.step.tmp", std::process::id(), scan_driver::monotonic_us()));
-            let file = File::create_new(&tmp).map_err(|e| e.to_string())?;
-            if let Err(e) = scan_io::step::write_solid(BufWriter::new(file), &mesh.positions, &faces)
-                .and_then(|_| std::fs::rename(&tmp, &path)) {
-                let _ = std::fs::remove_file(tmp);
-                return Err(format!("STEP: {e}"));
-            }
+            atomic_node_export(&path, |writer| {
+                scan_io::step::write_solid(writer, &mesh.positions, &faces)
+                    .map_err(|e| format!("STEP: {e}"))
+            })?;
             push_log(state, events, LogLevel::Info, format!("STEP Solid · {volume:.3} mm³ · {}", path.display()));
         }
         ProjectCmd::ExportNode {
@@ -1190,39 +1340,51 @@ pub fn handle_project_cmd(
             format,
             path,
         } => {
-            let file = File::create(&path).map_err(|e| format!("Export create failed: {e}"))?;
-            let writer = BufWriter::new(file);
-            match format {
-                ExportFormat::StepSolid => unreachable!(),
-                ExportFormat::Ply => {
-                    if let Some(cloud) = store.clouds.get(&target) {
-                        let cols: Vec<[u8; 3]> = cloud
-                            .colors_rgba
-                            .iter()
-                            .map(|c| [c[0], c[1], c[2]])
-                            .collect();
-                        write_ply_points(
-                            writer,
-                            &cloud.positions,
-                            if cloud.normals.len() == cloud.positions.len() {
-                                Some(&cloud.normals)
-                            } else {
-                                None
-                            },
-                            if cols.len() == cloud.positions.len() {
-                                Some(&cols)
-                            } else {
-                                None
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
-                    } else if let Some(mesh) = store.meshes.get(&target) {
-                        let cols: Vec<[u8; 3]> = mesh
-                            .colors_rgba
-                            .iter()
-                            .map(|c| [c[0], c[1], c[2]])
-                            .collect();
-                        write_ply_points(
+            atomic_node_export(&path, |writer| {
+                match format {
+                    ExportFormat::StepSolid => unreachable!(),
+                    ExportFormat::Ply => {
+                        if let Some(cloud) = store.clouds.get(&target) {
+                            export::write_cloud(writer, cloud, format)?;
+                        } else if let Some(mesh) = store.meshes.get(&target) {
+                            let cols: Vec<[u8; 3]> = mesh
+                                .colors_rgba
+                                .iter()
+                                .map(|c| [c[0], c[1], c[2]])
+                                .collect();
+                            write_ply_points(
+                                writer,
+                                &mesh.positions,
+                                if mesh.normals.len() == mesh.positions.len() {
+                                    Some(&mesh.normals)
+                                } else {
+                                    None
+                                },
+                                if cols.len() == mesh.positions.len() {
+                                    Some(&cols)
+                                } else {
+                                    None
+                                },
+                            )
+                            .map_err(|e| e.to_string())?;
+                        } else {
+                            return Err("Node not found for PLY export".into());
+                        }
+                    }
+                    ExportFormat::Stl => {
+                        let mesh = store
+                            .meshes
+                            .get(&target)
+                            .ok_or_else(|| "STL export requires a Mesh node".to_string())?;
+                        write_stl_binary(writer, &mesh.positions, &mesh.indices)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    ExportFormat::Obj => {
+                        let mesh = store
+                            .meshes
+                            .get(&target)
+                            .ok_or_else(|| "OBJ export requires a Mesh node".to_string())?;
+                        write_obj_mesh(
                             writer,
                             &mesh.positions,
                             if mesh.normals.len() == mesh.positions.len() {
@@ -1230,77 +1392,42 @@ pub fn handle_project_cmd(
                             } else {
                                 None
                             },
-                            if cols.len() == mesh.positions.len() {
-                                Some(&cols)
+                            &mesh.indices,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    ExportFormat::Glb => {
+                        let mesh = store
+                            .meshes
+                            .get(&target)
+                            .ok_or_else(|| "GLB export requires a Mesh node".to_string())?;
+                        write_glb_mesh(
+                            writer,
+                            &mesh.positions,
+                            if mesh.normals.len() == mesh.positions.len() {
+                                Some(&mesh.normals)
                             } else {
                                 None
                             },
+                            &mesh.indices,
                         )
                         .map_err(|e| e.to_string())?;
-                    } else {
-                        return Err("Node not found for PLY export".into());
+                    }
+                    ExportFormat::DxfCrossSection => {
+                        if let Some(pts2d) = store.cross_sections.get(&target) {
+                            write_dxf_cross_section(writer, pts2d).map_err(|e| e.to_string())?;
+                        } else if let Some(cloud) = store.clouds.get(&target) {
+                            export::write_cloud(writer, cloud, format)?;
+                        } else {
+                            return Err("DXF export requires a CrossSection or PointCloud node".into());
+                        }
+                    }
+                    ExportFormat::ThreeMf | ExportFormat::E57 => {
+                        return Err(format!("{format:?} export is not yet implemented"));
                     }
                 }
-                ExportFormat::Stl => {
-                    let mesh = store
-                        .meshes
-                        .get(&target)
-                        .ok_or_else(|| "STL export requires a Mesh node".to_string())?;
-                    write_stl_binary(writer, &mesh.positions, &mesh.indices)
-                        .map_err(|e| e.to_string())?;
-                }
-                ExportFormat::Obj => {
-                    let mesh = store
-                        .meshes
-                        .get(&target)
-                        .ok_or_else(|| "OBJ export requires a Mesh node".to_string())?;
-                    write_obj_mesh(
-                        writer,
-                        &mesh.positions,
-                        if mesh.normals.len() == mesh.positions.len() {
-                            Some(&mesh.normals)
-                        } else {
-                            None
-                        },
-                        &mesh.indices,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                ExportFormat::Glb => {
-                    let mesh = store
-                        .meshes
-                        .get(&target)
-                        .ok_or_else(|| "GLB export requires a Mesh node".to_string())?;
-                    write_glb_mesh(
-                        writer,
-                        &mesh.positions,
-                        if mesh.normals.len() == mesh.positions.len() {
-                            Some(&mesh.normals)
-                        } else {
-                            None
-                        },
-                        &mesh.indices,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                ExportFormat::DxfCrossSection => {
-                    if let Some(pts2d) = store.cross_sections.get(&target) {
-                        write_dxf_cross_section(writer, pts2d).map_err(|e| e.to_string())?;
-                    } else if let Some(cloud) = store.clouds.get(&target) {
-                        let pts2d: Vec<[f64; 2]> = cloud
-                            .positions
-                            .iter()
-                            .map(|p| [p[0] as f64, p[2] as f64])
-                            .collect();
-                        write_dxf_cross_section(writer, &pts2d).map_err(|e| e.to_string())?;
-                    } else {
-                        return Err("DXF export requires a CrossSection or PointCloud node".into());
-                    }
-                }
-                ExportFormat::ThreeMf | ExportFormat::E57 => {
-                    return Err(format!("{format:?} export is not yet implemented"));
-                }
-            }
+                Ok(())
+            })?;
             push_log(
                 state,
                 events,

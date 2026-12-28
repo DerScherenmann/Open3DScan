@@ -414,7 +414,7 @@ pub struct DeviceStatus {
     pub tracking_mode: TrackingMode,
     pub color_mapping: bool,
     pub session_state: ScanSessionState,
-    pub idle_start_seconds: u64,
+    pub idle_start_enabled: bool,
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
@@ -503,7 +503,7 @@ impl Default for DeviceStatus {
             tracking_mode: TrackingMode::Marker,
             color_mapping: false,
             session_state: ScanSessionState::Disconnected,
-            idle_start_seconds: 0,
+            idle_start_enabled: false,
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,
@@ -1113,9 +1113,44 @@ pub struct CloudSourceInfo {
     pub has_selection: bool,
 }
 
+/// Source of marker coordinates for one acquisition, independent of geometry assistance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkerMode {
+    #[default]
+    Local,
+    /// Use the fixed setup without learning additional landmarks.
+    Reference,
+    /// Learn additional tracking landmarks in the setup's coordinate frame.
+    Hybrid,
+}
+
+/// Only object markers may participate in cross-scan registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerRole {
+    Reference,
+    Local,
+    Object,
+}
+
+#[test]
+fn new_session_does_not_inherit_a_fixture_or_alignment_targets() {
+    let mut snapshot = AppStateSnapshot::default();
+    assert_eq!(snapshot.marker_mode, MarkerMode::Local);
+    assert_eq!(snapshot.reference_count, 0);
+    assert!(snapshot.marker_roles.is_empty());
+    snapshot.marker_mode = MarkerMode::Hybrid;
+    assert_eq!(snapshot.scan_marker_mode, MarkerMode::Local);
+}
+
 /// Complete read-only UI state snapshot polled each frame by `egui`.
 #[derive(Debug, Clone, Default)]
 pub struct AppStateSnapshot {
+    /// Next new acquisition only. Continue uses the selected scan's own mode.
+    pub marker_mode: MarkerMode,
+    pub reference_count: usize,
+    pub scan_marker_mode: MarkerMode,
+    /// Same order as `markers`; not an index into the reusable setup.
+    pub marker_roles: Vec<MarkerRole>,
     /// Includes selection changes. Valid only for the active working cloud.
     pub active_cloud_revision: Option<u64>,
     pub fusion_preview: Option<std::sync::Arc<FusionPreview>>,

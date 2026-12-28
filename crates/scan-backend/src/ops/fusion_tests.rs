@@ -325,6 +325,21 @@ fn fusion_evidence_controls_and_source_cut() {
 }
 
 #[test]
+fn fusion_preserves_reference_role() {
+    let (mut s, mut a, r) = fixture(4);
+    let marker = DetectedMarker {
+        position_mm: [2., 3., 4.], image_uv: [0.; 2], normal: [0., 0., 1.],
+        curvature: [0.; 3], distance_mm: 300., diameter_mm: 6., visible: true,
+    };
+    Arc::make_mut(s.clouds.get_mut(&r.source).unwrap()).markers.push(marker);
+    s.timelines[&r.source].lock().unwrap().geometry = crate::live::history::geometry(&s.clouds[&r.source]);
+    s.record_marker_roles(r.source, scan_api::MarkerMode::Reference, &[marker], &[scan_api::MarkerRole::Reference]).unwrap();
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    cmd(&mut s, &mut a, MeshCmd::FusionApply(r));
+    assert_eq!(s.marker_roles(a.active_node.unwrap(), &a.markers).1, [scan_api::MarkerRole::Reference]);
+}
+
+#[test]
 fn fusion_cloned_variant_keeps_its_own_surface_recipe() {
     let (mut s, mut a, mut r) = fixture(4);
     r.raster = 1.5;

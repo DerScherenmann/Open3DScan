@@ -17,12 +17,13 @@ pub enum Page {
     Hardware,
     Calibration,
     Performance,
+    Storage,
     Gpu,
     System,
     About,
 }
 impl Page {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Look,
         Self::Language,
         Self::Navigation,
@@ -31,6 +32,7 @@ impl Page {
         Self::Hardware,
         Self::Calibration,
         Self::Performance,
+        Self::Storage,
         Self::Gpu,
         Self::System,
         Self::About,
@@ -46,6 +48,7 @@ impl Page {
             Page::Scanner => t("Scanner", "Scanners"),
             Page::Hardware => "Hardware",
             Page::Performance => t("Leistung", "Performance"),
+            Page::Storage => t("SSD-Speicher", "SSD storage"),
             Page::Gpu => t("Grafik & GPU", "Graphics & GPU"),
             Page::System => t("Systeminfo", "System info"),
             Page::About => t("Über Open3DScan", "About Open3DScan"),
@@ -54,7 +57,7 @@ impl Page {
 
     pub fn group(self, de: bool) -> &'static str {
         match self {
-            Self::Scanner | Self::Hardware | Self::Calibration | Self::Performance | Self::Gpu => "HARDWARE",
+            Self::Scanner | Self::Hardware | Self::Calibration | Self::Performance | Self::Storage | Self::Gpu => "HARDWARE",
             Self::System | Self::About => "INFORMATION",
             _ if de => "OBERFLÄCHE",
             _ => "INTERFACE",
@@ -78,6 +81,7 @@ impl Page {
             Self::Scanner => {
                 "scanner scanners geräte devices tastenbelegung buttons profil profile belichtung exposure gain verstärkung tracking scanmodus usb raptor"
             }
+            Self::Storage => "ssd-auslagerung & wiederherstellung ssd offload & recovery pagefile backup sicherung speicherplatz limit gib bereinigen clean up cleanup temporär temporary budget",
             Self::Performance => {
                 "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps aufnahme capture klassisch classic laser+ high-end"
             }
@@ -111,6 +115,13 @@ mod tests {
         assert_eq!(select(&cards, Some((0x8086, 5))), Some(2));
         assert_eq!(select(&[(0, 1, false, 2)], None), None);
     }
+    #[test]
+    fn ssd_storage_is_searchable_in_both_languages() {
+        for query in ["Auslagerung", "Pagefile", "SSD", "Wiederherstellung", "Recovery", "Bereinigen", "Clean up"] {
+            assert!(Page::ALL.iter().any(|page| page.matches(query)), "{query}");
+        }
+    }
+
     #[test]
     fn about_is_searchable_in_both_languages() {
         for word in ["Über", "About", "Credits", "Mitwirkende", "Buildnummer", "Lizenz"] {
