@@ -79,6 +79,7 @@ impl Harness {
                         self.tool,
                         self.de,
                         &mut Default::default(),
+                        &mut Default::default(),
                     );
                 });
                 self.center = self
