@@ -869,11 +869,8 @@ impl eframe::App for RaptorStudioApp {
 
                 let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
                 if self.stage == WorkflowStage::Scan {
-                    if !capture_active(&snap) {
-                        ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui_with_scan(ui, &mut pctx, de, Some(&self.scan_panel)));
-                    }
                     let mut profile = self.settings.saved.capture;
-                    self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile);
+                    self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile, &mut self.scene_tree);
                     if profile != self.settings.saved.capture && allow_settings && !self.settings.open
                         && let Err(error) = self.settings.save_capture(profile)
                     {
