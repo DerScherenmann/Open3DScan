@@ -3,19 +3,25 @@
 //! - 3-Point Base Plane -> X-Z alignment via clickable points or 3D markers
 //! - Quick 90° / 180° turns and fine Rotate/Translate sliders with live 3D viewport preview
 
-use egui::RichText;
-use scan_api::{CoordAlignAction, EditCmd, SceneNodeKind, UiCommand};
-
-use crate::interaction::SinglePickMode;
+use super::{Tool, Value, json, text};
+use crate::interaction::{PickedPoint, SinglePickMode};
 use crate::panels::PanelCtx;
-use crate::theme::TEXT_MUTED;
-use crate::ui_kit::{
-    card, labeled_slider, primary_button, secondary_button, section_title, target_badge,
-};
+use crate::ui_kit::{labeled_slider, secondary_button};
+use scan_api::{AppStateSnapshot, CoordAlignAction, EditCmd, SceneNode, SceneNodeKind, UiCommand};
+
+const MODES: [(&str, &str, &str); 4] = [
+    ("pca", "Automatisch ausrichten (PCA)", "Auto-align (PCA)"),
+    ("floor", "Auf X-Z-Ebene setzen", "Place on X-Z plane"),
+    ("axis", "Auf Y-Achse zentrieren", "Center on Y axis"),
+    ("origin", "Im Ursprung zentrieren", "Center at origin"),
+];
 
 pub struct CoordSystemTool {
+    mode: &'static str,
     place_on_xz: bool,
     center_xz: bool,
+    base_center: bool,
+    flip_up: bool,
     rot_deg: [f32; 3],
     translate_mm: [f32; 3],
 }
@@ -23,296 +29,285 @@ pub struct CoordSystemTool {
 impl Default for CoordSystemTool {
     fn default() -> Self {
         Self {
+            mode: "pca",
             place_on_xz: true,
             center_xz: true,
-            rot_deg: [0.0; 3],
-            translate_mm: [0.0; 3],
+            base_center: true,
+            flip_up: false,
+            rot_deg: [0.; 3],
+            translate_mm: [0.; 3],
         }
     }
 }
 
+fn target(snap: &AppStateSnapshot) -> Option<&SceneNode> {
+    let id = snap.active_node?;
+    snap.scene.iter().find(|n| {
+        n.id == id
+            && !n.locked
+            && matches!(
+                n.kind,
+                SceneNodeKind::PointCloud | SceneNodeKind::Mesh | SceneNodeKind::CadReference
+            )
+    })
+}
+
+fn base_points(picks: &[PickedPoint]) -> Option<[[f32; 3]; 3]> {
+    let [a, b, c] = picks else { return None };
+    let points = [a.pos_mm, b.pos_mm, c.pos_mm];
+    if !points.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Use the backend's own degeneracy threshold without copying the target cloud.
+    let [p, q, r] = points.map(|p| p.map(f64::from));
+    scan_slam::metrology::align_plane_to_xz(&[], p, q, r, false, false)?;
+    Some(points)
+}
+
+fn triple(v: &Value, max: f64) -> Option<[f32; 3]> {
+    let [a, b, c] = v.as_array()?.as_slice() else {
+        return None;
+    };
+    let values = [a.as_f64()?, b.as_f64()?, c.as_f64()?];
+    values
+        .iter()
+        .all(|x| x.abs() <= max)
+        .then(|| values.map(|x| x as f32))
+}
+
 impl CoordSystemTool {
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+    pub(super) fn parameters(&self, tool: Tool) -> Value {
+        match tool {
+            Tool::Coordinates => {
+                json!({"mode":self.mode,"place_on_xz":self.place_on_xz,"center_xz":self.center_xz})
+            }
+            Tool::Base => json!({"flip_up":self.flip_up,"center_xz":self.base_center}),
+            Tool::Transform => json!({"rot_deg":self.rot_deg,"translate_mm":self.translate_mm}),
+            _ => json!({}),
+        }
+    }
+    pub(super) fn restore(&mut self, tool: Tool, v: &Value, len: usize) -> bool {
+        match (tool, len) {
+            (Tool::Coordinates, 3) => {
+                let Some(&(mode, _, _)) = MODES.iter().find(|m| v["mode"] == m.0) else {
+                    return false;
+                };
+                let (Some(place), Some(center)) =
+                    (v["place_on_xz"].as_bool(), v["center_xz"].as_bool())
+                else {
+                    return false;
+                };
+                self.mode = mode;
+                self.place_on_xz = place;
+                self.center_xz = center;
+            }
+            (Tool::Base, 2) => {
+                let (Some(flip), Some(center)) = (v["flip_up"].as_bool(), v["center_xz"].as_bool())
+                else {
+                    return false;
+                };
+                self.flip_up = flip;
+                self.base_center = center;
+            }
+            (Tool::Transform, 2) => {
+                let (Some(rot), Some(translate)) = (
+                    triple(&v["rot_deg"], 180.),
+                    triple(&v["translate_mm"], 250.),
+                ) else {
+                    return false;
+                };
+                self.rot_deg = rot;
+                self.translate_mm = translate;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn has_delta(&self) -> bool {
+        self.rot_deg
+            .iter()
+            .chain(&self.translate_mm)
+            .any(|x| x.abs() > 1e-3)
+    }
+
+    pub(super) fn apply(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
+        let Some(node) = target(ctx.snap) else {
+            return false;
+        };
+        let target = node.id;
+        let action = match tool {
+            Tool::Coordinates => match self.mode {
+                "pca" if node.vertex_count >= 3 => CoordAlignAction::AutoPca {
+                    place_on_xz: self.place_on_xz,
+                    center_xz: self.center_xz,
+                },
+                "floor" => CoordAlignAction::PlaceOnXzPlane,
+                "axis" => CoordAlignAction::CenterOnYAxis,
+                "origin" => CoordAlignAction::CenterOrigin,
+                _ => return false,
+            },
+            Tool::Base => {
+                let Some(points) = base_points(&ctx.interaction.coord_pick_points) else {
+                    return false;
+                };
+                CoordAlignAction::PlaneToXz {
+                    points,
+                    flip_up: self.flip_up,
+                    center_xz: self.base_center,
+                }
+            }
+            Tool::Transform if self.has_delta() => CoordAlignAction::Transform {
+                rot_deg: self.rot_deg,
+                translate_mm: self.translate_mm,
+            },
+            _ => return false,
+        };
+        ctx.commands
+            .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
+                target,
+                action,
+            }));
+        if tool == Tool::Transform {
+            self.reset_preview(ctx);
+        } else {
+            *ctx.fit_node = Some(target);
+        }
+        if tool == Tool::Base {
+            ctx.interaction.coord_pick_points.clear();
+            ctx.interaction.single_pick_mode = SinglePickMode::None;
+        }
+        true
+    }
+
+    pub(super) fn cancel(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) {
+        ctx.interaction.force_grid = false;
+        if tool == Tool::Transform {
+            self.reset_preview(ctx);
+        }
+        if tool == Tool::Base {
+            ctx.interaction.coord_pick_points.clear();
+            ctx.interaction.coord_flip_up = false;
+            if ctx.interaction.single_pick_mode == SinglePickMode::CoordThreePoint {
+                ctx.interaction.single_pick_mode = SinglePickMode::None;
+            }
+        }
+    }
+
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, tool: Tool, de: bool) {
+        let tr = text(de);
         ctx.interaction.force_grid = true;
         ctx.interaction.split_align.active = false;
-
-        let active_node = ctx.snap.active_node.and_then(|id| {
-            ctx.snap.scene.iter().find(|n| {
-                n.id == id
-                    && matches!(
-                        n.kind,
-                        SceneNodeKind::PointCloud
-                            | SceneNodeKind::Mesh
-                            | SceneNodeKind::CadReference
-                    )
-            })
-        });
-        let target_id = active_node.map(|n| n.id);
-
-        target_badge(
-            ui,
-            "Target Scan / Mesh",
-            active_node.map(|n| n.name.as_str()),
-        );
-        ui.add_space(8.0);
-
-        // Card 1: Auto Align & Quick CAD Positioning
-        card(ui, |ui| {
-            section_title(ui, "Auto CAD Coordinate Alignment");
-            ui.label(
-                RichText::new("Align object to world X-Z floor plane with Y axis centered so it imports ready for CAD.")
-                    .size(10.8)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(4.0);
-            ui.checkbox(&mut self.place_on_xz, "Place bottom on X-Z plane (Y = 0)");
-            ui.checkbox(
-                &mut self.center_xz,
-                "Center Y axis in middle (X = 0, Z = 0)",
-            );
-            ui.add_space(4.0);
-
-            if primary_button(ui, "Auto Align to Coordinate System", target_id.is_some()).clicked()
-                && let Some(target) = target_id
-            {
-                ctx.commands
-                    .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                        target,
-                        action: CoordAlignAction::AutoPca {
-                            place_on_xz: self.place_on_xz,
-                            center_xz: self.center_xz,
-                        },
-                    }));
-                self.reset_preview(ctx);
-                *ctx.fit_node = Some(target);
+        match tool {
+            Tool::Coordinates => {
+                for (mode, german, english) in MODES {
+                    ui.radio_value(&mut self.mode, mode, tr(german, english));
+                }
+                if self.mode == "pca" {
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.place_on_xz,
+                        tr(
+                            "Unterseite auf X-Z-Ebene (Y = 0)",
+                            "Place bottom on X-Z plane (Y = 0)",
+                        ),
+                    );
+                    ui.checkbox(
+                        &mut self.center_xz,
+                        tr("Um Y-Achse zentrieren", "Center on Y axis"),
+                    );
+                }
             }
+            Tool::Base => {
+                ui.label(tr(
+                    "Drei Punkte oder Marker auf der Unterseite wählen.",
+                    "Pick three points or markers on the bottom face.",
+                ));
+                let state = &mut ctx.interaction;
+                let picking = state.single_pick_mode == SinglePickMode::CoordThreePoint;
+                let label = if picking {
+                    tr("Auswahl anhalten", "Pause picking")
+                } else {
+                    tr("Punkte wählen", "Pick points")
+                };
+                let count = state.coord_pick_points.len();
+                if ui.button(format!("{label} ({count}/3)")).clicked() {
+                    state.single_pick_mode = if picking {
+                        SinglePickMode::None
+                    } else {
+                        SinglePickMode::CoordThreePoint
+                    };
+                }
+                if secondary_button(ui, tr("Punkte löschen", "Clear points"), count > 0).clicked()
+                {
+                    state.coord_pick_points.clear();
+                }
+                if state.coord_pick_points.len() == 3
+                    && base_points(&state.coord_pick_points).is_none()
+                {
+                    ui.label(tr(
+                        "Die Punkte dürfen nicht auf einer Geraden liegen.",
+                        "Pick three non-collinear points.",
+                    ));
+                }
+                ui.checkbox(
+                    &mut self.flip_up,
+                    tr("Ober- und Unterseite tauschen", "Flip up/down"),
+                );
+                state.coord_flip_up = self.flip_up;
+                ui.checkbox(
+                    &mut self.base_center,
+                    tr("Um Y-Achse zentrieren", "Center on Y axis"),
+                );
+            }
+            Tool::Transform => self.transform_ui(ui, ctx, de),
+            _ => {}
+        }
+    }
 
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                if secondary_button(&mut cols[0], "Sit on X-Z (Y=0)", target_id.is_some()).clicked()
-                    && let Some(target) = target_id
-                {
-                    ctx.commands
-                        .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                            target,
-                            action: CoordAlignAction::PlaceOnXzPlane,
-                        }));
-                    self.reset_preview(ctx);
-                }
-                if secondary_button(&mut cols[1], "Center Y-Axis", target_id.is_some()).clicked()
-                    && let Some(target) = target_id
-                {
-                    ctx.commands
-                        .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                            target,
-                            action: CoordAlignAction::CenterOnYAxis,
-                        }));
-                    self.reset_preview(ctx);
-                }
-            });
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                if secondary_button(&mut cols[0], "Center Origin", target_id.is_some()).clicked()
-                    && let Some(target) = target_id
-                {
-                    ctx.commands
-                        .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                            target,
-                            action: CoordAlignAction::CenterOrigin,
-                        }));
-                    self.reset_preview(ctx);
-                }
-                if secondary_button(&mut cols[1], "Flip 180° (X)", target_id.is_some()).clicked()
-                    && let Some(target) = target_id
-                {
-                    ctx.commands
-                        .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                            target,
-                            action: CoordAlignAction::Transform {
-                                rot_deg: [180.0, 0.0, 0.0],
-                                translate_mm: [0.0; 3],
-                            },
-                        }));
-                    self.reset_preview(ctx);
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.label(RichText::new("Quick 90° Turn").size(10.8).color(TEXT_MUTED));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (label, rot) in [
-                    ("X-90", [-90.0, 0.0, 0.0]),
-                    ("X+90", [90.0, 0.0, 0.0]),
-                    ("Y-90", [0.0, -90.0, 0.0]),
-                    ("Y+90", [0.0, 90.0, 0.0]),
-                    ("Z-90", [0.0, 0.0, -90.0]),
-                    ("Z+90", [0.0, 0.0, 90.0]),
-                ] {
-                    if ui
-                        .add_enabled(
-                            target_id.is_some(),
-                            egui::Button::new(RichText::new(label).monospace().size(10.2)),
-                        )
-                        .clicked()
-                        && let Some(target) = target_id
-                    {
-                        ctx.commands
-                            .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                                target,
-                                action: CoordAlignAction::Transform {
-                                    rot_deg: rot,
-                                    translate_mm: [0.0; 3],
-                                },
-                            }));
-                        self.reset_preview(ctx);
+    fn transform_ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let tr = text(de);
+        ui.label(tr("Drehung (Live-Vorschau)", "Rotation (live preview)"));
+        ui.horizontal_wrapped(|ui| {
+            for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                for angle in [-90, 90] {
+                    if ui.small_button(format!("{axis}{angle:+}°")).clicked() {
+                        let a = self.rot_deg[i] + angle as f32;
+                        self.rot_deg[i] = if a.abs() > 180. {
+                            a - 360. * a.signum()
+                        } else {
+                            a
+                        };
                     }
                 }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        // Card 2: 3-Point Base Plane -> X-Z Plane
-        card(ui, |ui| {
-            section_title(ui, "3-Point Base Plane -> X-Z");
-            ui.label(
-                RichText::new("Click 3 points or markers on the object's bottom face to set it flat on the X-Z plane.")
-                    .size(10.8)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(4.0);
-            let picking = ctx.interaction.single_pick_mode == SinglePickMode::CoordThreePoint;
-            let pick_label = if picking {
-                format!(
-                    "Picking Base ({}/3) — Click to Stop",
-                    ctx.interaction.coord_pick_points.len()
-                )
-            } else {
-                format!(
-                    "Pick 3 Base Points / Markers ({}/3)",
-                    ctx.interaction.coord_pick_points.len()
-                )
-            };
-            if ui
-                .add_enabled(
-                    target_id.is_some(),
-                    egui::Button::new(RichText::new(pick_label).size(11.5))
-                        .selected(picking)
-                        .min_size(egui::vec2(ui.available_width(), 26.0)),
-                )
-                .clicked()
-            {
-                ctx.interaction.single_pick_mode = if picking {
-                    SinglePickMode::None
-                } else {
-                    SinglePickMode::CoordThreePoint
-                };
             }
-
-            let has_three = ctx.interaction.coord_pick_points.len() == 3;
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                if secondary_button(&mut cols[0], "Flip Up/Down", has_three).clicked() {
-                    ctx.interaction.coord_flip_up = !ctx.interaction.coord_flip_up;
-                }
-                if secondary_button(
-                    &mut cols[1],
-                    "Clear Points",
-                    !ctx.interaction.coord_pick_points.is_empty(),
-                )
-                .clicked()
-                {
-                    ctx.interaction.coord_pick_points.clear();
-                }
-            });
-            ui.add_space(4.0);
-            if primary_button(
-                ui,
-                "Align Plane to X-Z & Center Y",
-                target_id.is_some() && has_three,
-            )
-            .clicked()
-                && let Some(target) = target_id
-                && has_three
-            {
-                let pts = [
-                    ctx.interaction.coord_pick_points[0].pos_mm,
-                    ctx.interaction.coord_pick_points[1].pos_mm,
-                    ctx.interaction.coord_pick_points[2].pos_mm,
-                ];
-                ctx.commands
-                    .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                        target,
-                        action: CoordAlignAction::PlaneToXz {
-                            points: pts,
-                            flip_up: ctx.interaction.coord_flip_up,
-                            center_xz: self.center_xz,
-                        },
-                    }));
-                ctx.interaction.coord_pick_points.clear();
-                ctx.interaction.single_pick_mode = SinglePickMode::None;
-                self.reset_preview(ctx);
-                *ctx.fit_node = Some(target);
+            if ui.small_button("X 180°").clicked() {
+                self.rot_deg[0] = 180.;
             }
         });
-
-        ui.add_space(8.0);
-
-        // Card 3: Fine Rotation & Translation with Live 3D Preview
-        card(ui, |ui| {
-            section_title(ui, "Fine Rotate & Move (Live Preview)");
-            ui.add_space(4.0);
-            for (axis, idx) in [("Rot X", 0), ("Rot Y", 1), ("Rot Z", 2)] {
-                labeled_slider(ui, axis, &mut self.rot_deg[idx], -180.0..=180.0, |v| {
-                    format!("{v:+.1}°")
-                });
-            }
-            ui.add_space(4.0);
-            for (axis, idx) in [("Move X", 0), ("Move Y", 1), ("Move Z", 2)] {
-                labeled_slider(ui, axis, &mut self.translate_mm[idx], -250.0..=250.0, |v| {
-                    format!("{v:+.1} mm")
-                });
-            }
-
-            let has_delta = self.rot_deg.iter().any(|v| v.abs() > 1e-3)
-                || self.translate_mm.iter().any(|v| v.abs() > 1e-3);
-
-            if has_delta && let Some(node) = active_node {
-                let b = node.bounds_mm;
-                let pivot = [
-                    0.5 * (b[0][0] + b[1][0]),
-                    0.5 * (b[0][1] + b[1][1]),
-                    0.5 * (b[0][2] + b[1][2]),
-                ];
-                ctx.interaction.preview_transform = Some((
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            labeled_slider(ui, axis, &mut self.rot_deg[i], -180.0..=180.0, |v| {
+                format!("{v:+.1}°")
+            });
+        }
+        ui.label(tr("Verschiebung", "Translation"));
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            labeled_slider(ui, axis, &mut self.translate_mm[i], -250.0..=250.0, |v| {
+                format!("{v:+.1} mm")
+            });
+        }
+        if secondary_button(ui, tr("Zurücksetzen", "Reset"), self.has_delta()).clicked() {
+            self.reset_preview(ctx);
+        }
+        ctx.interaction.preview_transform =
+            target(ctx.snap).filter(|_| self.has_delta()).map(|node| {
+                let [lo, hi] = node.bounds_mm;
+                let pivot = std::array::from_fn(|i| 0.5 * (lo[i] + hi[i]));
+                (
                     node.id,
                     euler_deg_and_translation_mat4(self.rot_deg, self.translate_mm, pivot),
-                ));
-            } else {
-                ctx.interaction.preview_transform = None;
-            }
-
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                if primary_button(&mut cols[0], "Apply", target_id.is_some() && has_delta).clicked()
-                    && let Some(target) = target_id
-                {
-                    ctx.commands
-                        .push(UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                            target,
-                            action: CoordAlignAction::Transform {
-                                rot_deg: self.rot_deg,
-                                translate_mm: self.translate_mm,
-                            },
-                        }));
-                    self.reset_preview(ctx);
-                }
-                if secondary_button(&mut cols[1], "Reset", has_delta).clicked() {
-                    self.reset_preview(ctx);
-                }
+                )
             });
-        });
     }
 
     fn reset_preview(&mut self, ctx: &mut PanelCtx<'_>) {

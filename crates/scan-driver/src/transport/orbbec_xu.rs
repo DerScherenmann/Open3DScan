@@ -96,6 +96,11 @@ pub const PROP_AUX_LEVEL: u32 = 192;
 /// events. Inert for illumination on FW 1.5.7 (emitter probe 2026-12-08). Keep
 /// at `0`. NOT a laser enable — the blue laser is prop 158.
 pub const PROP_AUX_ENABLE: u32 = 239;
+// Older firmware and diagnostic clients use the original names.
+pub const PROP_LASER_ENABLE: u32 = PROP_AUX_ENABLE;
+pub const PROP_WHITE_LED_LEVEL: u32 = PROP_AUX_LEVEL;
+pub const PROP_LASER_POWER: u32 = PROP_AUX_LEVEL;
+pub const PROP_LASER_STREAM_SYNC: u32 = PROP_ACCEL_SWITCH;
 
 // IMU control properties (Orbbec MX6600 family, ICM-42668-P). Verified against the
 // official CrealityScan wire trace (raptor_init.pcapng): the app always sequences
@@ -475,8 +480,41 @@ impl<'a> OrbbecXuClient<'a> {
         Ok(parse_work_mode_list(&raw))
     }
 
-    /// Read the firmware's current work-mode name from `PROP_WORK_MODE` (`1043`);
-    /// the NUL-terminated name sits at struct offset 18.
+    /// Parse a firmware version string like `"1.4.8"` into `(major, minor, patch)`.
+    /// Tolerant of suffixes (`"1.5.9-beta"`) and garbage (returns `(0, 0, 0)`).
+    pub fn parse_fw_version(s: &str) -> (u32, u32, u32) {
+        let nums: Vec<u32> = s
+            .trim()
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        (
+            nums.first().copied().unwrap_or(0),
+            nums.get(1).copied().unwrap_or(0),
+            nums.get(2).copied().unwrap_or(0),
+        )
+    }
+
+    /// Switch work mode strictly by dynamic `PROP_WORK_MODE_LIST` (`4037`) name lookup —
+    /// NO hardcoded fallback payload. Used on FW ≥ 1.5 where the 1.4.x-era fallback bytes
+    /// are unverified: a missing/renamed mode fails loudly instead of silently writing
+    /// stale mode data.
+    pub fn set_work_mode_by_name_strict(&self, name: &str) -> io::Result<()> {
+        let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
+        let _ = self.set_int(2019, 0);
+        let entries = self.get_work_mode_list()?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "work mode '{name}' not in FW mode list ({} entries) — refusing stale fallback payload",
+                    entries.len()
+                ))
+            })?;
+        self.set_struct_ext(PROP_WORK_MODE, &entry.to_set_payload())
+    }
+
     pub fn current_work_mode_name(&self) -> io::Result<String> {
         let raw = self.get_struct_ext(PROP_WORK_MODE)?;
         if raw.len() <= 18 {
@@ -490,16 +528,14 @@ impl<'a> OrbbecXuClient<'a> {
     /// Switch firmware work mode by name via dynamic `PROP_WORK_MODE_LIST` (`4037`) lookup,
     /// falling back to the verified hardcoded payload for `fallback` if `4037` is unavailable.
     pub fn set_work_mode_by_name(&self, name: &str, fallback: WorkMode) -> io::Result<()> {
-        let _ = self.set_int(PROP_ACCEL_SWITCH, 0);
-        let _ = self.set_int(PROP_GYRO_SWITCH, 0);
-        if let Ok(entries) = self.get_work_mode_list()
-            && let Some(entry) = entries
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(name.trim()))
-        {
-            return self.set_struct_ext(PROP_WORK_MODE, &entry.to_set_payload());
+        match self.set_work_mode_by_name_strict(name) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
+                let _ = self.set_int(2019, 0);
+                self.set_struct_ext(PROP_WORK_MODE, &fallback.payload_bytes())
+            }
         }
-        self.set_struct_ext(PROP_WORK_MODE, &fallback.payload_bytes())
     }
 
     /// Switch the CR-Scan Raptor firmware work mode (`LaserLines`, `ChipScaleSpeckle`, `SensorBinnedSpeckle`).
@@ -528,12 +564,8 @@ impl<'a> OrbbecXuClient<'a> {
             PROP_LED_LEVEL,
             PROP_BUTTON_LED,
         ] {
-            if let Err(e) = self.set_int(prop, 0) {
-                if !((prop == PROP_AUX_ENABLE || prop == PROP_LASER_ENABLE_V14)
-                    && e.to_string().contains("status=0x0002"))
-                {
-                    failure.get_or_insert(e);
-                }
+            if let Err(e) = emitter_result(prop, self.set_int(prop, 0)) {
+                failure.get_or_insert(e);
             }
         }
         failure.map_or(Ok(()), Err)
@@ -627,9 +659,26 @@ fn check_reply_header(op: u16, id: u16, reply_op: u16, reply_id: u16) -> ReplyCh
     }
 }
 
+// FW 1.4.8 rejects the optional legacy switch (239). The actual enable
+// (152) and strobe (151) must acknowledge both activation and shutdown.
+pub(crate) fn emitter_result(prop: u32, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if prop == PROP_LASER_ENABLE && e.to_string().contains("status=0x0002") => Ok(()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod transaction_tests {
     use super::*;
+    #[test]
+    fn only_legacy_laser_enable_can_be_unsupported() {
+        let unsupported = || Err(io::Error::other("status=0x0002"));
+        assert!(emitter_result(PROP_LASER_ENABLE, unsupported()).is_ok());
+        assert!(emitter_result(PROP_LASER_ENABLE_V14, unsupported()).is_err());
+        assert!(emitter_result(PROP_LASER_STROBE, unsupported()).is_err());
+        assert!(emitter_result(PROP_LASER_ENABLE, Err(io::Error::other("timeout"))).is_err());
+    }
     #[test]
     fn rejects_stale_and_wrong_opcode_replies() {
         assert!(matches!(check_reply_header(1, 2, 1, 2), ReplyCheck::Ok));

@@ -467,9 +467,11 @@ fn validate_retro_component(
     if med_val.saturating_sub(ring_med) < 12 || peak.saturating_sub(ring_med) < 16 {
         return None;
     }
-    // Reject narrow laser-line slivers that happen to have bright poles at opposite ends of the ring.
+    // Reject narrow laser-line slivers that happen to have bright poles at opposite ends of the ring,
+    // while keeping genuine solid round 3 mm markers (`solidity >= 0.80 && aspect >= 0.50`) that
+    // happen to be crossed by a blue laser stripe.
     let opposite_bright = (0..6).any(|k| ring_bright[k] && ring_bright[k + 6]);
-    if opposite_bright {
+    if opposite_bright && !(solidity >= 0.80 && aspect >= 0.50) {
         if b < 4.5 {
             return None;
         }
@@ -509,10 +511,9 @@ pub fn retro_marker_threshold(gray: &[u8], tuning: &RetroDetectorTuning) -> u8 {
     let bg_mean = (bg_sum / sample_count as u64) as u32;
     // Grazing-angle 3 mm markers on dark surfaces often sit at 35-75 DN on a 15-20 DN ring.
     // Lower the segmentation floor and rely on elliptical solidity + black-ring + stereo checks.
-    (bg_mean + u32::from(tuning.threshold_offset_dn)).clamp(
-        u32::from(tuning.threshold_min_dn),
-        u32::from(tuning.threshold_max_dn),
-    ) as u8
+    let min_dn = u32::from(tuning.threshold_min_dn);
+    let max_dn = u32::from(tuning.threshold_max_dn).max(min_dn);
+    (bg_mean + u32::from(tuning.threshold_offset_dn)).clamp(min_dn, max_dn) as u8
 }
 
 /// Coarse (2×2-pooled) bounding box of one connected marker-mask component in half-resolution
@@ -816,9 +817,8 @@ pub fn retro_markers_from_coarse_boxes(
             }
         }
         // Estimate local dark surround (15th percentile in window) and initial disk median
-        // to compute a local half-maximum threshold. This prevents low global thresholds on
-        // dark scenes from bloating marker halos or turning laser-stripe halos into 2D blobs,
-        // while still keeping dim grazing 3 mm markers intact.
+        // (excluding 250..=255 saturated laser-core pixels when non-saturated body pixels exist)
+        // in a single pass with zero extra morphological overhead.
         let win_pixels = (win_w * win_h) as u32;
         let p15_target = win_pixels / 7;
         let mut acc = 0u32;
@@ -830,16 +830,20 @@ pub fn retro_markers_from_coarse_boxes(
                 break;
             }
         }
-        let mut above_count = 0u32;
-        for &c in &win_hist[usize::from(threshold)..] {
-            above_count += c;
-        }
+        let body_hi = usize::from(threshold).max(250);
+        let non_sat_above: u32 = win_hist[usize::from(threshold)..body_hi].iter().sum();
+        let all_above: u32 = non_sat_above + win_hist[body_hi..].iter().sum::<u32>();
+        let (above_count, hi_lim) = if non_sat_above >= 10 {
+            (non_sat_above, body_hi)
+        } else {
+            (all_above, 256)
+        };
         let mut local_thr = threshold;
         if above_count >= 10 {
             let half_above = above_count / 2;
             let mut acc_a = 0u32;
             let mut above_med = threshold;
-            for (v, &c) in win_hist.iter().enumerate().skip(usize::from(threshold)) {
+            for (v, &c) in win_hist[..hi_lim].iter().enumerate().skip(usize::from(threshold)) {
                 acc_a += c;
                 if acc_a > half_above {
                     above_med = v as u8;
@@ -1269,16 +1273,17 @@ fn classify_marker_diameter_mm(blob: &DetectedBlob, z_mm: f64, fx: f64) -> f64 {
 }
 
 fn snap_standard_marker_mm(d1: f64, d2: f64) -> Option<f64> {
-    if (d1 - d2).abs() > 0.9 {
+    if (d1 - d2).abs() > 1.2 {
         return None;
     }
-    // 3 mm markers have larger relative pixel-quantization/threshold variance (`2.16..=3.84 mm`).
-    // 6 mm markers use a tighter lower bound (`5.55..=7.20 mm`, stereo mean `>= 5.65 mm`) so
-    // CBR1 calibration board dots (5.0 mm small, 10.0 mm large) are rejected even with slight bloom.
-    if (2.16..=3.84).contains(&d1) && (2.16..=3.84).contains(&d2) {
+    // Real-world 3 mm (~3.16 mm) and 6 mm (~6.35 mm) retro-reflective markers bloom by
+    // ~0.5–1.0 mm at higher exposure/ISO. Keep a clean gap around CBR1 calibration dots
+    // (5.0–5.4 mm small, 10.0 mm large) while preventing real tracking markers from flickering
+    // out of bounds under handheld exposure changes.
+    if (2.00..=4.35).contains(&d1) && (2.00..=4.35).contains(&d2) {
         return Some(NIR_MARKER_MIN_DIAMETER_MM);
     }
-    if (5.55..=7.20).contains(&d1) && (5.55..=7.20).contains(&d2) && 0.5 * (d1 + d2) >= 5.65 {
+    if (5.55..=8.10).contains(&d1) && (5.55..=8.10).contains(&d2) && 0.5 * (d1 + d2) >= 5.65 {
         return Some(NIR_MARKER_MAX_DIAMETER_MM);
     }
     None
@@ -1294,6 +1299,8 @@ const TRACK_CONTINUITY_BONUS_PX: f64 = 1.5;
 #[derive(Debug, Clone)]
 pub struct TrackedStereoMatch {
     pub marker: StereoMarker3D,
+    /// Two-camera residual before applying temporal pairing bonuses.
+    pub reprojection_rms_px: Option<f64>,
     /// Index into the left (IR1) blob slice.
     pub left: usize,
     /// Index into the right (IR2) blob slice.
@@ -1356,6 +1363,7 @@ pub fn triangulate_nir_markers_sized_tracked(
             }
             let a = &left[i];
             Some(TrackedStereoMatch {
+                reprojection_rms_px: None,
                 marker: StereoMarker3D {
                     position_mm: [
                         (a.u - cal.ir1_intrinsics.cx) * z / cal.ir1_intrinsics.fx,
@@ -1497,7 +1505,7 @@ pub fn triangulate_stereo_markers_sized_indexed(
                         } else {
                             0.0
                         };
-                    candidates.push((i, j, score, pt, std_d));
+                    candidates.push((i, j, score, pt, std_d, reproj1.hypot(reproj2) / 2f64.sqrt()));
                 }
             }
         }
@@ -1505,10 +1513,10 @@ pub fn triangulate_stereo_markers_sized_indexed(
 
     // Reject ambiguous epipolar correspondences where another pair sharing `i` or `j`
     // is within `1.0 mm` skew, preventing hallucinated mid-air markers.
-    let mut surviving: Vec<(f64, StereoMarker3D, usize, usize)> = candidates
+    let mut surviving: Vec<(f64, StereoMarker3D, usize, usize, f64)> = candidates
         .iter()
-        .filter_map(|&(i, j, score, pt, std_d)| {
-            if candidates.iter().any(|&(ii, jj, ss, _, _)| {
+        .filter_map(|&(i, j, score, pt, std_d, px)| {
+            if candidates.iter().any(|&(ii, jj, ss, ..)| {
                 (ii == i || jj == j) && (ii != i || jj != j) && ss < score + 1.0
             }) {
                 return None;
@@ -1521,6 +1529,7 @@ pub fn triangulate_stereo_markers_sized_indexed(
                 },
                 i,
                 j,
+                px,
             ))
         })
         .collect();
@@ -1529,7 +1538,7 @@ pub fn triangulate_stereo_markers_sized_indexed(
     // (smallest marker diameter), preventing concentric duplicate detections.
     surviving.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<TrackedStereoMatch> = Vec::with_capacity(surviving.len());
-    for (_, m, i, j) in surviving {
+    for (_, m, i, j, px) in surviving {
         let too_close = out.iter().any(|k| {
             let dx = m.position_mm[0] - k.marker.position_mm[0];
             let dy = m.position_mm[1] - k.marker.position_mm[1];
@@ -1541,6 +1550,7 @@ pub fn triangulate_stereo_markers_sized_indexed(
             let (left, right) = if swapped { (j, i) } else { (i, j) };
             out.push(TrackedStereoMatch {
                 marker: m,
+                reprojection_rms_px: Some(px),
                 left,
                 right,
             });
@@ -2124,6 +2134,8 @@ mod nir_tests {
             semi_major_px: (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
             semi_minor_px: 0.95 * (220.0 / (std::f64::consts::PI * 0.95)).sqrt(),
         };
+        let both = triangulate_stereo_markers_sized_indexed(&[raw_cam1.clone()], &[], &[raw_cam2.clone()], &[], &[], &cal, 0.5, 100.0, 600.0);
+        assert!(both[0].reprojection_rms_px.unwrap() < 0.1);
         let sized = |l: &[DetectedBlob], r: &[DetectedBlob]| {
             triangulate_stereo_markers_sized_indexed(l, &[], r, &[], &[], &cal, 0.5, 100.0, 600.0)
                 .into_iter()

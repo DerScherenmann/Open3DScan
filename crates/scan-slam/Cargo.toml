@@ -5,5 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+memmap2 = "0.9"
+libc = "0.2"
 rustc-hash = "2"
 scan-cal = { path = "../scan-cal" }

@@ -49,6 +49,15 @@ pub struct ComputeContext {
 }
 
 impl ComputeContext {
+    /// Live only: `None` requests CPU; errors require a visible CPU fallback.
+    pub async fn new_live() -> Result<Option<Self>, String> {
+        crate::gpu::live().await
+    }
+
+    pub(crate) fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.device.adapter_info()
+    }
+
     pub async fn new_vulkan() -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,

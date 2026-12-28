@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/scan_compute-52d623078c8c43b7)
+
+running 2 tests
+test compute::pipeline::tests::vulkan_pipeline_matches_cpu_reference_and_reuses_buffers ... ok
+test compute::pipeline::tests::vulkan_marker_detection_matches_cpu_reference ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.18s

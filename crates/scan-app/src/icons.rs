@@ -1,16 +1,33 @@
 //! Crisp procedural vector icons painted directly via `egui::Painter`.
 //! Avoids missing system glyph issues and keeps iconography razor-sharp at any DPI.
 
-use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Color32, Pos2, Rect, Stroke, StrokeKind};
+
+pub fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../../assets/branding/app-icon-light.png"
+    ))
+    .expect("bundled Open3DScan icon must be valid PNG")
+}
+
+pub fn brand_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = app_icon();
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    ctx.load_texture("Open3DScan", image, egui::TextureOptions::LINEAR)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     // Brand & workflow
-    RaptorLogo,
     Scan,
     Edit,
     Align,
     Mesh,
+    SmoothFusion,
+    SolidCopy,
     Texture,
     Metrology,
     Export,
@@ -42,6 +59,25 @@ pub enum Icon {
     Redo,
     ChevronRight,
     ChevronDown,
+    Settings,
+}
+
+#[test]
+fn ui114_fusion_and_copy_have_distinct_glyphs() {
+    let draw = |icon| {
+        let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(21.));
+            paint_icon(ui.painter(), rect, icon, Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+        out.shapes
+    };
+    let fusion = draw(Icon::SmoothFusion);
+    let copy = draw(Icon::SolidCopy);
+    assert_ne!(fusion, draw(Icon::Grid));
+    assert_ne!(copy, draw(Icon::Mesh));
+    assert_ne!(fusion, copy);
 }
 
 /// Allocate a square icon slot and paint it centered.
@@ -54,14 +90,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     let pt = |x: f32, y: f32| Pos2::new(c.x + x * r, c.y + y * r);
 
     match icon {
-        Icon::RaptorLogo => {
-            // 3 diagonal laser beams + diamond sensor reticle
-            let inner = Rect::from_center_size(c, Vec2::splat(r * 1.7));
-            painter.rect_stroke(inner, 3.0, st, StrokeKind::Inside);
-            painter.line_segment([pt(-0.6, -0.55), pt(0.6, -0.55)], st);
-            painter.line_segment([pt(-0.75, 0.0), pt(0.75, 0.0)], st);
-            painter.line_segment([pt(-0.6, 0.55), pt(0.6, 0.55)], st);
-        }
         Icon::Scan => {
             // Corner brackets + horizontal laser scan line
             let k = 0.85;
@@ -95,6 +123,57 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let r2 = Rect::from_min_max(pt(-0.25, -0.25), pt(0.85, 0.85));
             painter.rect_stroke(r1, 1.5, st, StrokeKind::Middle);
             painter.rect_stroke(r2, 1.5, st, StrokeKind::Middle);
+        }
+        Icon::SmoothFusion => {
+            // Irregular samples above a continuous, smoothed profile.
+            for (x, y) in [
+                (-0.88, -0.22),
+                (-0.44, -0.75),
+                (0., -0.48),
+                (0.44, -0.22),
+                (0.88, -0.57),
+            ] {
+                painter.circle_filled(pt(x, y), sw * 0.72, color);
+            }
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    pt(-0.94, 0.55),
+                    pt(-0.3, -0.6),
+                    pt(0.3, 1.4),
+                    pt(0.94, 0.25),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                st,
+            ));
+        }
+        Icon::SolidCopy => {
+            // A closed block with a second silhouette behind it.
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(-0.9, 0.42),
+                    pt(-0.9, -0.55),
+                    pt(-0.18, -0.92),
+                    pt(0.45, -0.63),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    pt(-0.46, -0.2),
+                    pt(0.2, -0.51),
+                    pt(0.86, -0.2),
+                    pt(0.86, 0.55),
+                    pt(0.2, 0.9),
+                    pt(-0.46, 0.55),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![pt(-0.46, -0.2), pt(0.2, 0.12), pt(0.86, -0.2)],
+                st,
+            ));
+            painter.line_segment([pt(0.2, 0.12), pt(0.2, 0.9)], st);
         }
         Icon::Mesh => {
             // Triangulated hexagon / wireframe diamond
@@ -177,6 +256,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.rect_stroke(body, 1.0, st, StrokeKind::Middle);
             painter.line_segment([pt(-0.18, -0.2), pt(-0.18, 0.5)], st);
             painter.line_segment([pt(0.18, -0.2), pt(0.18, 0.5)], st);
+        }
+        Icon::Settings => {
+            // Gear: 8-tooth silhouette + hub
+            let teeth = 8;
+            let outer = r * 0.88;
+            let inner = r * 0.60;
+            let mut outline = Vec::with_capacity(teeth * 2 + 1);
+            for i in 0..=teeth * 2 {
+                let a = (i as f32) * std::f32::consts::TAU / (teeth as f32 * 2.0);
+                let rad = if i % 2 == 0 { outer } else { inner };
+                outline.push(Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad));
+            }
+            painter.add(egui::Shape::line(outline, st));
+            painter.circle_stroke(c, r * 0.24, st);
         }
         Icon::Refresh => {
             // Circular arrow

@@ -1,0 +1,120 @@
+warning: variable does not need to be mutable
+   --> crates/scan-io/src/project.rs:513:25
+    |
+513 |                     let mut read_str = |r: &mut R| -> io::Result<String> {
+    |                         ----^^^^^^^^
+    |                         |
+    |                         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `scan-io` (lib) generated 1 warning (run `cargo fix --lib -p scan-io` to apply 1 suggestion)
+warning: unnecessary parentheses around pattern
+   --> crates/scan-geom/src/goal_repair.rs:743:14
+    |
+743 |         for &(lambda) in &[params.smooth_lambda, mu] {
+    |              ^      ^
+    |
+    = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+    |
+743 -         for &(lambda) in &[params.smooth_lambda, mu] {
+743 +         for &lambda in &[params.smooth_lambda, mu] {
+    |
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:187:13
+    |
+187 |         let mut fill = |a: u32, b: u32, neighbors: &mut [u32], cursor: &mut [u32]| {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:250:9
+    |
+250 |     let mut accumulate = |tri: [u32; 3], normals: &mut [[f32; 3]]| {
+    |         ----^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:287:9
+    |
+287 |     let mut add = |a: [f32; 3], b: [f32; 3], sum: &mut f64, count: &mut usize| {
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:322:9
+    |
+322 |     let mut push_dir = |a: u32, b: u32, edges: &mut Vec<(u32, u32)>| {
+    |         ----^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:416:13
+    |
+416 |         let mut accumulate = |tri: [u32; 3], normals: &mut Vec<[f32; 3]>| {
+    |             ----^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: value assigned to `c` is never read
+   --> crates/scan-geom/src/goal_repair.rs:677:9
+    |
+677 |         c[2] *= inv;
+    |         ^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:868:17
+    |
+868 |             let mut fit = |pick_a: bool| -> Option<([f32; 3], [f32; 3])> {
+    |                 ----^^^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/scan-geom/src/goal_repair.rs:1072:9
+     |
+1072 |     let mut key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+     |         ----^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: field `dihedral_deg` is never read
+   --> crates/scan-geom/src/goal_repair.rs:141:5
+    |
+136 | struct EdgeData {
+    |        -------- field in this struct
+...
+141 |     dihedral_deg: f32,
+    |     ^^^^^^^^^^^^
+    |
+    = note: `EdgeData` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `scan-geom` (lib) generated 10 warnings (run `cargo fix --lib -p scan-geom` to apply 8 suggestions)
+warning: unused import: `std::io::Write`
+   --> crates/scan-backend/src/ops/source_workflow_tests.rs:863:17
+    |
+863 |             use std::io::Write;
+    |                 ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `scan-backend` (lib test) generated 1 warning (run `cargo fix --lib -p scan-backend --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/scan_backend-6ddc29b07eee7dea)
+
+running 1 test
+test live::reconstruction_tests::live_nir_fuses_only_scanning_frames_and_publishes_final_surface ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 80 filtered out; finished in 0.13s

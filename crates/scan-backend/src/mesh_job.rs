@@ -10,12 +10,22 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 
-use scan_api::{DecimateParams, JobProgress, MeshBuffer, MeshParams, PointCloudBuffer, SceneNodeId};
+use scan_api::{JobProgress, MeshBuffer, SceneNodeId};
 
-use crate::ops::mesh::{
-    CancelFlag, MeshJobError, MeshJobOutcome, ProgressFlag, decimate_mesh_compute,
-    fuse_and_mesh_compute, smooth_mesh_compute,
-};
+type CancelFlag = Arc<AtomicBool>;
+type ProgressFlag = Arc<AtomicU8>;
+
+#[derive(Debug)]
+pub enum MeshJobOutcome {
+    FuseCreated { mesh: MeshBuffer, resolution_mm: f32, solid_mm3: Option<f64>, log: String },
+    MeshReplaced { target: SceneNodeId, mesh: MeshBuffer, log: String },
+}
+
+#[derive(Debug)]
+pub enum MeshJobError {
+    Cancelled,
+    Failed(String),
+}
 
 struct MeshJob {
     label: String,
@@ -47,7 +57,7 @@ impl MeshJobRunner {
         Self { job: None }
     }
 
-    fn start<F>(&mut self, label: &str, compute: F) -> Result<(), String>
+    pub(crate) fn start<F>(&mut self, label: &str, compute: F) -> Result<(), String>
     where
         F: FnOnce(CancelFlag, ProgressFlag) -> Result<MeshJobOutcome, MeshJobError> + Send + 'static,
     {
@@ -76,40 +86,8 @@ impl MeshJobRunner {
         Ok(())
     }
 
-    pub fn start_fuse(
-        &mut self,
-        source: SceneNodeId,
-        cloud: Arc<PointCloudBuffer>,
-        params: MeshParams,
-    ) -> Result<(), String> {
-        self.start("Fusing mesh", move |cancel, progress| {
-            fuse_and_mesh_compute(&cloud, &params, &cancel, &progress)
-        })
-        .map_err(|e| format!("{e} (source {})", source.0))?;
-        Ok(())
-    }
-
-    pub fn start_smooth(
-        &mut self,
-        target: SceneNodeId,
-        mesh: Arc<MeshBuffer>,
-        iterations: u32,
-        lambda: f32,
-    ) -> Result<(), String> {
-        self.start("Smoothing mesh", move |cancel, progress| {
-            smooth_mesh_compute(target, &mesh, iterations, lambda, &cancel, &progress)
-        })
-    }
-
-    pub fn start_decimate(
-        &mut self,
-        target: SceneNodeId,
-        mesh: Arc<MeshBuffer>,
-        params: DecimateParams,
-    ) -> Result<(), String> {
-        self.start("Decimating mesh", move |cancel, progress| {
-            decimate_mesh_compute(target, &mesh, &params, &cancel, &progress)
-        })
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
     }
 
     /// Signal cancellation. Returns `true` when a job was running.
@@ -155,6 +133,7 @@ impl MeshJobRunner {
         }
         let label = std::mem::take(&mut job.label);
         Some(match result {
+            Ok(_) if job.cancel.load(Ordering::Acquire) => JobCompletion::Cancelled { label },
             Ok(outcome) => JobCompletion::Finished { outcome },
             Err(MeshJobError::Cancelled) => JobCompletion::Cancelled { label },
             Err(MeshJobError::Failed(error)) => JobCompletion::Failed { label, error },

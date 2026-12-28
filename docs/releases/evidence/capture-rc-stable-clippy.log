@@ -1,0 +1,1269 @@
+warning: the loop variable `c` is only used to index `a`
+   --> crates/scan-cal/src/calibrate_solve.rs:221:22
+    |
+221 |             for c in col..n {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator
+    |
+221 -             for c in col..n {
+221 +             for <item> in a.iter_mut().take(n).skip(col) {
+    |
+
+warning: the loop variable `c` is only used to index `a`
+   --> crates/scan-cal/src/calibrate_solve.rs:309:22
+    |
+309 |             for c in col..4 {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+    |
+309 -             for c in col..4 {
+309 +             for <item> in a.iter_mut().skip(col) {
+    |
+
+warning: the loop variable `pi` is only used to index `h_pp_list`
+   --> crates/scan-cal/src/calibrate_solve.rs:563:19
+    |
+563 |         for pi in 0..m {
+    |                   ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+    |
+563 -         for pi in 0..m {
+563 +         for <item> in h_pp_list.iter_mut().take(m) {
+    |
+
+warning: the loop variable `k` is used to index `h_pp_list`
+   --> crates/scan-cal/src/calibrate_solve.rs:564:22
+    |
+564 |             for k in 0..6 {
+    |                      ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+564 -             for k in 0..6 {
+564 +             for (k, <item>) in h_pp_list.iter_mut().enumerate().take(6) {
+    |
+
+warning: the loop variable `k` is used to index `h_ss`
+   --> crates/scan-cal/src/calibrate_solve.rs:569:22
+    |
+569 |             for k in 0..6 {
+    |                      ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+569 -             for k in 0..6 {
+569 +             for (k, <item>) in h_ss.iter_mut().enumerate() {
+    |
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-cal/src/calibrate_solve.rs:1086:9
+     |
+1086 | /         if pidx < 7 && pts_per_plane[pidx].len() >= cfg.min_samples_per_plane {
+1087 | |             if let Some(fitted) = fit_laser_plane_irls(plane.index, plane, &pts_per_plane[pidx]) {
+1088 | |                 *plane = fitted;
+1089 | |                 planes_updated[pidx] = true;
+1090 | |             }
+1091 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+     = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+     |
+1086 ~         if pidx < 7 && pts_per_plane[pidx].len() >= cfg.min_samples_per_plane
+1087 ~             && let Some(fitted) = fit_laser_plane_irls(plane.index, plane, &pts_per_plane[pidx]) {
+1088 |                 *plane = fitted;
+1089 |                 planes_updated[pidx] = true;
+1090 ~             }
+     |
+
+warning: the loop variable `c` is only used to index `a`
+   --> crates/scan-cal/src/cbr1.rs:723:22
+    |
+723 |             for c in col..n {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+    |
+723 -             for c in col..n {
+723 +             for <item> in a.iter_mut().take(n).skip(col) {
+    |
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/scan-cal/src/cbr1.rs:766:43
+    |
+766 | fn hartley_normalize(pts: &[[f64; 2]]) -> Option<(Vec<[f64; 2]>, [[f64; 3]; 3], [[f64; 3]; 3])> {
+    |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+    --> crates/scan-cal/src/cbr1.rs:1077:33
+     |
+1077 |     let mut best_constellation: Option<([usize; 4], [[f64; 3]; 3], Vec<(usize, usize)>)> = None;
+     |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#type_complexity
+
+warning: `scan-cal` (lib) generated 9 warnings (run `cargo clippy --fix --lib -p scan-cal -- ` to apply 1 suggestion)
+warning: variable does not need to be mutable
+   --> crates/scan-io/src/project.rs:513:25
+    |
+513 |                     let mut read_str = |r: &mut R| -> io::Result<String> {
+    |                         ----^^^^^^^^
+    |                         |
+    |                         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: you seem to be trying to use `match` for an equality check. Consider using `if`
+   --> crates/scan-io/src/derived.rs:321:9
+    |
+321 | /         match self.inner.read(&mut kind_b)? {
+322 | |             0 => {
+323 | |                 return Err(io::Error::new(
+324 | |                     io::ErrorKind::UnexpectedEof,
+...   |
+328 | |             _ => {}
+329 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#single_match
+    = note: `#[warn(clippy::single_match)]` on by default
+help: try
+    |
+321 ~         if self.inner.read(&mut kind_b)? == 0 {
+322 +             return Err(io::Error::new(
+323 +                 io::ErrorKind::UnexpectedEof,
+324 +                 "derived file ended before declared record count",
+325 +             ))
+326 +         }
+    |
+
+warning: methods with the following characteristics: (`to_*` and `self` type is `Copy`) usually take `self` by value
+   --> crates/scan-io/src/raw_recording.rs:964:19
+    |
+964 |     fn to_raw_u32(&self) -> u32 {
+    |                   ^^^^^
+    |
+    = help: consider choosing a less ambiguous name
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+    = note: `#[warn(clippy::wrong_self_convention)]` on by default
+
+warning: `scan-io` (lib) generated 3 warnings (run `cargo clippy --fix --lib -p scan-io -- ` to apply 2 suggestions)
+warning: explicit call to `.into_iter()` in function argument accepting `IntoIterator`
+   --> crates/scan-driver/src/drivers/orbbec_family.rs:944:17
+    |
+944 | /                 (if write_legacy_laser {
+945 | |                     Some((PROP_LASER_ENABLE, i32::from(laser)))
+946 | |                 } else {
+947 | |                     None
+948 | |                 })
+949 | |                 .into_iter(),
+    | |____________________________^
+    |
+note: this parameter accepts any `IntoIterator`, so you don't need to call `.into_iter()`
+   --> /var/home/jensh/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/traits/iterator.rs:513:12
+    |
+513 |         U: [const] IntoIterator<Item = Self::Item>,
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#useless_conversion
+    = note: `#[warn(clippy::useless_conversion)]` on by default
+help: consider removing the `.into_iter()`
+    |
+948 -                 })
+949 -                 .into_iter(),
+948 +                 }),
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-driver/src/drivers/orbbec_family.rs:990:13
+    |
+990 | /             if self.fw < (1, 5, 0) {
+991 | |                 if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled)) {
+992 | |                     if !e.to_string().contains("status=0x0002") {
+993 | |                         return Err(e);
+...   |
+996 | |             }
+    | |_____________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+990 ~             if self.fw < (1, 5, 0)
+991 ~                 && let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled)) {
+992 |                     if !e.to_string().contains("status=0x0002") {
+993 |                         return Err(e);
+994 |                     }
+995 ~                 }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-driver/src/drivers/orbbec_family.rs:991:17
+    |
+991 | /                 if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled)) {
+992 | |                     if !e.to_string().contains("status=0x0002") {
+993 | |                         return Err(e);
+994 | |                     }
+995 | |                 }
+    | |_________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+991 ~                 if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled))
+992 ~                     && !e.to_string().contains("status=0x0002") {
+993 |                         return Err(e);
+994 ~                     }
+    |
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-driver/src/drivers/orbbec_family.rs:997:13
+     |
+ 997 | /             if let Err(e) = c.set_int(PROP_LASER_ENABLE_V14, i32::from(enabled)) {
+ 998 | |                 if !e.to_string().contains("status=0x0002") {
+ 999 | |                     return Err(e);
+1000 | |                 }
+1001 | |             }
+     | |_____________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+ 997 ~             if let Err(e) = c.set_int(PROP_LASER_ENABLE_V14, i32::from(enabled))
+ 998 ~                 && !e.to_string().contains("status=0x0002") {
+ 999 |                     return Err(e);
+1000 ~                 }
+     |
+
+warning: the loop variable `k` is only used to index `a`
+   --> crates/scan-slam/src/math.rs:217:22
+    |
+217 |             for k in col..N {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator
+    |
+217 -             for k in col..N {
+217 +             for <item> in a.iter_mut().take(N).skip(col) {
+    |
+
+warning: the loop variable `r` is used to index `a`
+   --> crates/scan-slam/src/metrology.rs:124:22
+    |
+124 |             for r in 0..3 {
+    |                      ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+124 -             for r in 0..3 {
+124 +             for (r, <item>) in a.iter_mut().enumerate() {
+    |
+
+warning: the loop variable `r` is used to index `a`
+   --> crates/scan-slam/src/multiscan.rs:127:22
+    |
+127 |             for r in 0..3 {
+    |                      ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+127 -             for r in 0..3 {
+127 +             for (r, <item>) in a.iter_mut().enumerate() {
+    |
+
+warning: the loop variable `i` is used to index `gyro_rads`
+  --> crates/scan-slam/src/tracker.rs:61:30
+   |
+61 |                     for i in 0..3 {
+   |                              ^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+   |
+61 -                     for i in 0..3 {
+61 +                     for (i, <item>) in gyro_rads.iter().enumerate() {
+   |
+
+warning: the loop variable `j` is only used to index `info`
+   --> crates/scan-slam/src/tracker.rs:573:22
+    |
+573 |             for j in col..6 {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+    |
+573 -             for j in col..6 {
+573 +             for <item> in info.iter_mut().skip(col) {
+    |
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-slam/src/tracker.rs:1563:9
+     |
+1563 | /         if obs_diameters_mm.is_some() && obs_cam.len() >= 6 {
+1564 | |             if let Some((pose, matched, rms, local)) = self.localize_pose_inner(
+1565 | |                 obs_cam,
+1566 | |                 None,
+...    |
+1577 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+     = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+     |
+1563 ~         if obs_diameters_mm.is_some() && obs_cam.len() >= 6
+1564 ~             && let Some((pose, matched, rms, local)) = self.localize_pose_inner(
+1565 |                 obs_cam,
+ ...
+1575 |                 return Some((pose, matched, rms, local));
+1576 ~             }
+     |
+
+warning: manual implementation of `.is_multiple_of()`
+    --> crates/scan-slam/src/tracker.rs:1682:24
+     |
+1682 |                     if n % 10 == 0 {
+     |                        ^^^^^^^^^^^ help: replace with: `n.is_multiple_of(10)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+     = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: manual implementation of `.is_multiple_of()`
+    --> crates/scan-slam/src/tracker.rs:1736:20
+     |
+1736 |                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(10)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> crates/scan-slam/src/tracker.rs:1761:20
+     |
+1761 |                 if N2.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `N2.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(10)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> crates/scan-slam/src/tracker.rs:1800:20
+     |
+1800 |                 if N3.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `N3.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(10)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-slam/src/tracker.rs:2117:9
+     |
+2117 | /         if !fit_accepted && tracked_locally && allow_global {
+2118 | |             if let Some((p, mi, r, tl)) = self
+2119 | |                 .localize_pose_inner(
+2120 | |                     obs_cam,
+...    |
+2139 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+2117 ~         if !fit_accepted && tracked_locally && allow_global
+2118 ~             && let Some((p, mi, r, tl)) = self
+2119 |                 .localize_pose_inner(
+ ...
+2137 |                 fit_accepted = true;
+2138 ~             }
+     |
+
+warning: the loop variable `k` is used to index `col`
+   --> crates/scan-slam/src/tsdf.rs:621:34
+    |
+621 |                         for k in 0..3 {
+    |                                  ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+621 -                         for k in 0..3 {
+621 +                         for (k, <item>) in col.iter().enumerate() {
+    |
+
+warning: this function has too many arguments (8/7)
+   --> crates/scan-slam/src/tsdf.rs:680:5
+    |
+680 | /     pub fn integrate_points_world_weighted(
+681 | |         &mut self,
+682 | |         points: &[[f64; 3]],
+683 | |         normals: &[[f64; 3]],
+...   |
+688 | |         weighting: &FusionWeighting,
+689 | |     ) {
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+    = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: the loop variable `k` is used to index `col`
+   --> crates/scan-slam/src/tsdf.rs:801:34
+    |
+801 |                         for k in 0..3 {
+    |                                  ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+801 -                         for k in 0..3 {
+801 +                         for (k, <item>) in col.iter().enumerate() {
+    |
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+    --> crates/scan-slam/src/tsdf.rs:1040:24
+     |
+1040 |             let parts: Vec<(Vec<[u32; 3]>, Vec<[u32; 4]>)> = std::thread::scope(|s| {
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#type_complexity
+     = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: the loop variable `ch` is used to index `rgb_sum`
+    --> crates/scan-slam/src/tsdf.rs:1675:27
+     |
+1675 |                 for ch in 0..3 {
+     |                           ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+1675 -                 for ch in 0..3 {
+1675 +                 for (ch, <item>) in rgb_sum.iter_mut().enumerate() {
+     |
+
+warning: the loop variable `ci` is used to index `vals`
+    --> crates/scan-slam/src/tsdf.rs:1795:19
+     |
+1795 |         for ci in 0..8 {
+     |                   ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+1795 -         for ci in 0..8 {
+1795 +         for (ci, <item>) in vals.iter_mut().enumerate() {
+     |
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+    --> crates/scan-slam/src/tsdf.rs:1915:10
+     |
+1915 |     ) -> Option<([f32; 3], [f32; 3], [u8; 3], f32)> {
+     |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#type_complexity
+
+warning: the loop variable `ch` is used to index `sum_c`
+    --> crates/scan-slam/src/tsdf.rs:2037:19
+     |
+2037 |         for ch in 0..3 {
+     |                   ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+2037 -         for ch in 0..3 {
+2037 +         for (ch, <item>) in sum_c.iter_mut().enumerate() {
+     |
+
+warning: the loop variable `ch` is used to index `sum_c`
+    --> crates/scan-slam/src/tsdf.rs:2102:19
+     |
+2102 |         for ch in 0..3 {
+     |                   ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+2102 -         for ch in 0..3 {
+2102 +         for (ch, <item>) in sum_c.iter_mut().enumerate() {
+     |
+
+warning: the loop variable `j` is only used to index `information`
+   --> crates/scan-slam/src/live.rs:500:22
+    |
+500 |             for j in col..6 {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+    |
+500 -             for j in col..6 {
+500 +             for <item> in information.iter_mut().skip(col) {
+    |
+
+warning: `scan-driver` (lib) generated 4 warnings (run `cargo clippy --fix --lib -p scan-driver -- ` to apply 4 suggestions)
+warning: `scan-slam` (lib) generated 21 warnings (run `cargo clippy --fix --lib -p scan-slam -- ` to apply 6 suggestions)
+warning: the loop variable `k` is used to index `target`
+   --> crates/scan-compute/src/camera.rs:148:18
+    |
+148 |         for k in 0..3 {
+    |                  ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+    |
+148 -         for k in 0..3 {
+148 +         for (k, <item>) in target.iter().enumerate() {
+    |
+
+warning: unnecessary parentheses around pattern
+   --> crates/scan-geom/src/goal_repair.rs:743:14
+    |
+743 |         for &(lambda) in &[params.smooth_lambda, mu] {
+    |              ^      ^
+    |
+    = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+    |
+743 -         for &(lambda) in &[params.smooth_lambda, mu] {
+743 +         for &lambda in &[params.smooth_lambda, mu] {
+    |
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:187:13
+    |
+187 |         let mut fill = |a: u32, b: u32, neighbors: &mut [u32], cursor: &mut [u32]| {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:250:9
+    |
+250 |     let mut accumulate = |tri: [u32; 3], normals: &mut [[f32; 3]]| {
+    |         ----^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:287:9
+    |
+287 |     let mut add = |a: [f32; 3], b: [f32; 3], sum: &mut f64, count: &mut usize| {
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:322:9
+    |
+322 |     let mut push_dir = |a: u32, b: u32, edges: &mut Vec<(u32, u32)>| {
+    |         ----^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:416:13
+    |
+416 |         let mut accumulate = |tri: [u32; 3], normals: &mut Vec<[f32; 3]>| {
+    |             ----^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: value assigned to `c` is never read
+   --> crates/scan-geom/src/goal_repair.rs:677:9
+    |
+677 |         c[2] *= inv;
+    |         ^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/scan-geom/src/goal_repair.rs:868:17
+    |
+868 |             let mut fit = |pick_a: bool| -> Option<([f32; 3], [f32; 3])> {
+    |                 ----^^^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/scan-geom/src/goal_repair.rs:1072:9
+     |
+1072 |     let mut key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+     |         ----^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: field `dihedral_deg` is never read
+   --> crates/scan-geom/src/goal_repair.rs:141:5
+    |
+136 | struct EdgeData {
+    |        -------- field in this struct
+...
+141 |     dihedral_deg: f32,
+    |     ^^^^^^^^^^^^
+    |
+    = note: `EdgeData` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: the loop variable `i` is used to index `ring`
+   --> crates/scan-geom/src/goal_repair.rs:539:18
+    |
+539 |         for i in 0..ring.len() {
+    |                  ^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+    |
+539 -         for i in 0..ring.len() {
+539 +         for (i, <item>) in ring.iter().enumerate() {
+    |
+
+warning: `scan-compute` (lib) generated 1 warning
+warning: `scan-geom` (lib) generated 11 warnings (run `cargo clippy --fix --lib -p scan-geom -- ` to apply 8 suggestions)
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates/scan-backend/src/calibration_worker.rs:272:9
+    |
+272 |         init.board_serial = board.serial.clone();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `calibration_worker::CalibrationWizardSnapshot { board_serial: board.serial.clone(), status_message: "Connecting to scanner…".into(), ..Default::default() }` and removing relevant reassignments
+   --> crates/scan-backend/src/calibration_worker.rs:271:9
+    |
+271 |         let mut init = CalibrationWizardSnapshot::default();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#field_reassign_with_default
+    = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: redundant redefinition of a binding `profile`
+   --> crates/scan-backend/src/live.rs:846:9
+    |
+846 |         let mut profile = profile;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+help: `profile` is initially defined here
+   --> crates/scan-backend/src/live.rs:832:13
+    |
+832 |         let mut profile = profile_from_overrides(&driver.compute_overrides(mode));
+    |             ^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#redundant_locals
+    = note: `#[warn(clippy::redundant_locals)]` on by default
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-backend/src/live.rs:915:9
+    |
+915 | /         if self.state.device.white_led_level > 0 {
+916 | |             if let Some(sess) = &self.session {
+917 | |                 let _ = sess.set_white_led_level(self.state.device.white_led_level);
+918 | |             }
+919 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+915 ~         if self.state.device.white_led_level > 0
+916 ~             && let Some(sess) = &self.session {
+917 |                 let _ = sess.set_white_led_level(self.state.device.white_led_level);
+918 ~             }
+    |
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-backend/src/live.rs:1384:9
+     |
+1384 | /         if let Some(recorder) = self.recorder.take() {
+1385 | |             if let Err(e) = recorder.finish_at(monotonic_us()) { errors.push(format!("raw seal failed: {e}")); }
+1386 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1384 ~         if let Some(recorder) = self.recorder.take()
+1385 ~             && let Err(e) = recorder.finish_at(monotonic_us()) { errors.push(format!("raw seal failed: {e}")); }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-backend/src/live.rs:1388:9
+     |
+1388 | /         if let Some(archive) = self.derived_archive.take() {
+1389 | |             if let Err(e) = archive.finish() { errors.push(format!("derived seal failed: {e}")); }
+1390 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1388 ~         if let Some(archive) = self.derived_archive.take()
+1389 ~             && let Err(e) = archive.finish() { errors.push(format!("derived seal failed: {e}")); }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates/scan-backend/src/live.rs:3368:13
+     |
+3368 | /             if let Some(archive) = &mut self.derived_archive {
+3369 | |                 if let Err(e) = archive.submit(frame) {
+3370 | |                     self.capture_failure = Some(format!("derived archive failed: {e}"));
+3371 | |                 }
+3372 | |             }
+     | |_____________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+3368 ~             if let Some(archive) = &mut self.derived_archive
+3369 ~                 && let Err(e) = archive.submit(frame) {
+3370 |                     self.capture_failure = Some(format!("derived archive failed: {e}"));
+3371 ~                 }
+     |
+
+warning: the loop variable `i` is used to index `p2`
+    --> crates/scan-backend/src/live.rs:4235:18
+     |
+4235 |         for i in 0..BINS {
+     |                  ^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+     = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+     |
+4235 -         for i in 0..BINS {
+4235 +         for (i, <item>) in p2.iter().enumerate().take(BINS) {
+     |
+
+warning: unused import: `std::io::Write`
+   --> crates/scan-backend/src/ops/source_workflow_tests.rs:863:17
+    |
+863 |             use std::io::Write;
+    |                 ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates/scan-backend/src/ops/project_archive_tests.rs:374:9
+    |
+374 |         state.capture_integrity_report = Some("previous scene".into());
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `scan_api::AppStateSnapshot { capture_integrity_report: Some("previous scene".into()), ..Default::default() }` and removing relevant reassignments
+   --> crates/scan-backend/src/ops/project_archive_tests.rs:373:9
+    |
+373 |         let mut state = AppStateSnapshot::default();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#field_reassign_with_default
+
+warning: methods with the following characteristics: (`to_*` and `self` type is `Copy`) usually take `self` by value
+   --> crates/scan-driver/tests/../../scan-io/src/raw_recording.rs:964:19
+    |
+964 |     fn to_raw_u32(&self) -> u32 {
+    |                   ^^^^^
+    |
+    = help: consider choosing a less ambiguous name
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+    = note: `#[warn(clippy::wrong_self_convention)]` on by default
+
+warning: methods with the following characteristics: (`to_*` and `self` type is `Copy`) usually take `self` by value
+    --> crates/scan-driver/tests/../../scan-io/src/raw_recording.rs:1014:22
+     |
+1014 |     pub fn to_record(&self, timestamp_us: i64) -> RawRecord {
+     |                      ^^^^^
+     |
+     = help: consider choosing a less ambiguous name
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+
+warning: methods with the following characteristics: (`to_*` and `self` type is `Copy`) usually take `self` by value
+    --> crates/scan-driver/tests/../../scan-io/src/raw_recording.rs:1125:22
+     |
+1125 |     pub fn to_record(&self, timestamp_us: i64) -> RawRecord {
+     |                      ^^^^^
+     |
+     = help: consider choosing a less ambiguous name
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+
+warning: methods with the following characteristics: (`to_*` and `self` type is `Copy`) usually take `self` by value
+    --> crates/scan-driver/tests/../../scan-io/src/raw_recording.rs:1201:22
+     |
+1201 |     pub fn to_record(&self, timestamp_us: i64) -> RawRecord {
+     |                      ^^^^^
+     |
+     = help: consider choosing a less ambiguous name
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+
+warning: methods with the following characteristics: (`to_*` and `self` type is `Copy`) usually take `self` by value
+    --> crates/scan-driver/tests/../../scan-io/src/raw_recording.rs:1282:22
+     |
+1282 |     pub fn to_record(&self, timestamp_us: i64) -> RawRecord {
+     |                      ^^^^^
+     |
+     = help: consider choosing a less ambiguous name
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+
+warning: `scan-backend` (lib) generated 7 warnings (run `cargo clippy --fix --lib -p scan-backend -- ` to apply 4 suggestions)
+warning: `scan-compute` (lib test) generated 1 warning (1 duplicate)
+warning: `scan-backend` (lib test) generated 9 warnings (7 duplicates) (run `cargo clippy --fix --lib -p scan-backend --tests -- ` to apply 1 suggestion)
+warning: `scan-driver` (test "original_capture_roundtrip") generated 5 warnings
+warning: variable does not need to be mutable
+    --> crates/scan-geom/src/goal_repair.rs:1496:13
+     |
+1496 |         let mut mesh = build_chamfer_cube(10.0, 12, 0.0);
+     |             ----^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `normals`
+    --> crates/scan-geom/src/goal_repair.rs:1498:13
+     |
+1498 |         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+     |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_normals`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `normals`
+    --> crates/scan-geom/src/goal_repair.rs:1516:13
+     |
+1516 |         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+     |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_normals`
+
+warning: unused variable: `normals`
+    --> crates/scan-geom/src/goal_repair.rs:1593:13
+     |
+1593 |         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+     |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_normals`
+
+warning: unused variable: `post`
+    --> crates/scan-geom/src/goal_repair.rs:1602:13
+     |
+1602 |         let post = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+     |             ^^^^ help: if this is intentional, prefix it with an underscore: `_post`
+
+warning: unused variable: `post_naive`
+    --> crates/scan-geom/src/goal_repair.rs:1658:13
+     |
+1658 |         let post_naive = recompute_normals_mixed(&naive.positions, &[], &naive.quad_faces);
+     |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_post_naive`
+
+warning: variable does not need to be mutable
+    --> crates/scan-geom/src/goal_repair.rs:1800:13
+     |
+1800 |         let mut idx = |i: usize, j: usize, positions: &mut Vec<[f32; 3]>| -> u32 {
+     |             ----^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: the loop variable `k` is only used to index `p`
+    --> crates/scan-geom/src/goal_repair.rs:1588:22
+     |
+1588 |             for k in 0..3 {
+     |                      ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+     |
+1588 -             for k in 0..3 {
+1588 +             for <item> in p.iter_mut().take(3) {
+     |
+
+warning: the loop variable `k` is only used to index `p`
+    --> crates/scan-geom/src/goal_repair.rs:1646:22
+     |
+1646 |             for k in 0..3 {
+     |                      ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+     |
+1646 -             for k in 0..3 {
+1646 +             for <item> in p.iter_mut().take(3) {
+     |
+
+warning: the loop variable `i` is used to index `grid`
+    --> crates/scan-geom/src/goal_repair.rs:1805:18
+     |
+1805 |         for i in 0..=n {
+     |                  ^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+1805 -         for i in 0..=n {
+1805 +         for (i, <item>) in grid.iter_mut().enumerate().take(n + 1) {
+     |
+
+warning: the loop variable `j` is used to index `grid`
+    --> crates/scan-geom/src/goal_repair.rs:1806:22
+     |
+1806 |             for j in 0..=n {
+     |                      ^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+1806 -             for j in 0..=n {
+1806 +             for (j, <item>) in grid.iter_mut().enumerate().take(n + 1) {
+     |
+
+warning: the loop variable `axis` is used to index `pt`
+    --> crates/scan-cal/src/board.rs:2130:21
+     |
+2130 |         for axis in 0..3 {
+     |                     ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+     = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+     |
+2130 -         for axis in 0..3 {
+2130 +         for (axis, <item>) in pt.iter().enumerate() {
+     |
+
+warning: the loop variable `axis` is used to index `expected`
+    --> crates/scan-cal/src/board.rs:2262:25
+     |
+2262 |             for axis in 0..3 {
+     |                         ^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+     |
+2262 -             for axis in 0..3 {
+2262 +             for (axis, <item>) in expected.iter().enumerate() {
+     |
+
+warning: the loop variable `c` is only used to index `a`
+   --> crates/scan-cal/src/calibrate_solve.rs:221:22
+    |
+221 |             for c in col..n {
+    |                      ^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+help: consider using an iterator
+    |
+221 -             for c in col..n {
+221 +             for <item> in a.iter_mut().take(n).skip(col) {
+    |
+
+warning: `scan-geom` (lib test) generated 22 warnings (11 duplicates) (run `cargo clippy --fix --lib -p scan-geom --tests -- ` to apply 7 suggestions)
+warning: `scan-driver` (lib test) generated 4 warnings (4 duplicates)
+warning: `scan-slam` (lib test) generated 21 warnings (21 duplicates)
+warning: `scan-cal` (lib test) generated 11 warnings (8 duplicates)
+warning: `scan-io` (lib test) generated 3 warnings (3 duplicates)
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:157:21
+    |
+157 | /                     if ui
+158 | |                         .selectable_label(fac_sel, RichText::new("Factory").size(11.0))
+159 | |                         .on_hover_text("Use original read-only scanner flash calibration")
+160 | |                         .clicked()
+...   |
+168 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+161 ~                         && ov.active
+162 ~                         && set_driver_override_active(&driver_id, false).is_ok() {
+163 |                             self.override_needs_refresh = true;
+164 |                             ctx.commands
+165 |                                 .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
+166 ~                         }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:169:21
+    |
+169 | /                     if ui
+170 | |                         .selectable_label(cus_sel, RichText::new("Custom CBR1").size(11.0))
+171 | |                         .on_hover_text(format!(
+172 | |                             "Use host-side CBR1 calibration (board {}, {} poses)",
+...   |
+183 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+176 ~                         && !ov.active
+177 ~                         && set_driver_override_active(&driver_id, true).is_ok() {
+178 |                             self.override_needs_refresh = true;
+179 |                             ctx.commands
+180 |                                 .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
+181 ~                         }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:316:25
+    |
+316 | /                         if primary_button(ui, "Start Calibration Camera", can_start).clicked() {
+317 | |                             if let Some(ref board) = self.parsed_board {
+318 | |                                 self.worker = Some(CalibrationWorker::start(board.clone()));
+319 | |                             }
+320 | |                         }
+    | |_________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+316 ~                         if primary_button(ui, "Start Calibration Camera", can_start).clicked()
+317 ~                             && let Some(ref board) = self.parsed_board {
+318 |                                 self.worker = Some(CalibrationWorker::start(board.clone()));
+319 ~                             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:329:25
+    |
+329 | /                         if danger_button(ui, "Stop Calibration Camera", true).clicked() {
+330 | |                             if let Some(mut w) = self.worker.take() {
+331 | |                                 w.stop();
+332 | |                             }
+333 | |                         }
+    | |_________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+329 ~                         if danger_button(ui, "Stop Calibration Camera", true).clicked()
+330 ~                             && let Some(mut w) = self.worker.take() {
+331 |                                 w.stop();
+332 ~                             }
+    |
+
+warning: the loop variable `idx` is used to index `GUIDED_POSES`
+   --> crates/scan-app/src/panels/calibration.rs:633:36
+    |
+633 |                         for idx in 0..5 {
+    |                                    ^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+    |
+633 -                         for idx in 0..5 {
+633 +                         for (idx, <item>) in GUIDED_POSES.iter().enumerate().take(5) {
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:705:25
+    |
+705 | /                         if ui.selectable_label(sel, RichText::new(lbl).monospace().size(10.5)).clicked() {
+706 | |                             if let Some(ref w) = self.worker {
+707 | |                                 w.send(CalibrationWorkerCmd::SetExposureUs(preset_us));
+708 | |                             }
+709 | |                         }
+    | |_________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+705 ~                         if ui.selectable_label(sel, RichText::new(lbl).monospace().size(10.5)).clicked()
+706 ~                             && let Some(ref w) = self.worker {
+707 |                                 w.send(CalibrationWorkerCmd::SetExposureUs(preset_us));
+708 ~                             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:711:21
+    |
+711 | /                     if ui
+712 | |                         .add(
+713 | |                             egui::Slider::new(&mut exp, 400..=7500)
+714 | |                                 .suffix(" µs")
+...   |
+722 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+717 ~                         .changed()
+718 ~                         && let Some(ref w) = self.worker {
+719 |                             w.send(CalibrationWorkerCmd::SetExposureUs(exp));
+720 ~                         }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:728:21
+    |
+728 | /                     if ui
+729 | |                         .checkbox(&mut auto_cap, "Auto-Capture on Steady Hold")
+730 | |                         .changed()
+...   |
+735 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+730 ~                         .changed()
+731 ~                         && let Some(ref w) = self.worker {
+732 |                             w.send(CalibrationWorkerCmd::SetAutoCapture(auto_cap));
+733 ~                         }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:741:21
+    |
+741 | /                     if primary_button(ui, "Capture Pose Now", s.live_locked && !busy).clicked() {
+742 | |                         if let Some(ref w) = self.worker {
+743 | |                             w.send(CalibrationWorkerCmd::CaptureActiveSlotNow);
+744 | |                         }
+745 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+741 ~                     if primary_button(ui, "Capture Pose Now", s.live_locked && !busy).clicked()
+742 ~                         && let Some(ref w) = self.worker {
+743 |                             w.send(CalibrationWorkerCmd::CaptureActiveSlotNow);
+744 ~                         }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:746:21
+    |
+746 | /                     if secondary_button(ui, "Quick Health Check", s.live_locked && !busy).clicked()
+747 | |                     {
+748 | |                         if let Some(ref w) = self.worker {
+749 | |                             w.send(CalibrationWorkerCmd::RunQuickHealthCheck);
+750 | |                         }
+751 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+746 ~                     if secondary_button(ui, "Quick Health Check", s.live_locked && !busy).clicked()
+747 ~                         && let Some(ref w) = self.worker {
+748 |                             w.send(CalibrationWorkerCmd::RunQuickHealthCheck);
+749 ~                         }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:787:29
+    |
+787 | / ...                   if ui
+788 | | ...                       .selectable_label(
+789 | | ...                           is_active,
+790 | | ...                           RichText::new(format!("{icon} {}", spec.label))
+...   |
+799 | | ...                   }
+    | |_______________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+794 ~                                 .clicked()
+795 ~                                 && let Some(ref w) = self.worker {
+796 |                                     w.send(CalibrationWorkerCmd::SelectSlot(spec.index));
+797 ~                                 }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:804:41
+    |
+804 | / ...                   if ui.small_button("×").on_hover_text("Clear pose").clicked()
+805 | | ...                   {
+806 | | ...                       if let Some(ref w) = self.worker {
+807 | | ...                           w.send(CalibrationWorkerCmd::ClearSlot(spec.index));
+808 | | ...                       }
+809 | | ...                   }
+    | |_______________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+804 ~                                         if ui.small_button("×").on_hover_text("Clear pose").clicked()
+805 ~                                             && let Some(ref w) = self.worker {
+806 |                                                 w.send(CalibrationWorkerCmd::ClearSlot(spec.index));
+807 ~                                             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:841:25
+    |
+841 | /                         if primary_button(
+842 | |                             ui,
+843 | |                             &format!("Solve Calibration ({captured_count}/9 poses)"),
+844 | |                             can_solve,
+...   |
+853 | |                         }
+    | |_________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+846 ~                         .clicked()
+847 ~                             && let Some(ref w) = self.worker {
+848 |                                 w.send(CalibrationWorkerCmd::Solve {
+849 |                                     refine_stereo: self.refine_stereo,
+850 |                                 });
+851 ~                             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/calibration.rs:854:25
+    |
+854 | /                         if secondary_button(ui, "Reset All", captured_count > 0 && !busy).clicked()
+855 | |                         {
+856 | |                             if let Some(ref w) = self.worker {
+857 | |                                 w.send(CalibrationWorkerCmd::ClearAllSlots);
+858 | |                             }
+859 | |                         }
+    | |_________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+854 ~                         if secondary_button(ui, "Reset All", captured_count > 0 && !busy).clicked()
+855 ~                             && let Some(ref w) = self.worker {
+856 |                                 w.send(CalibrationWorkerCmd::ClearAllSlots);
+857 ~                             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates/scan-app/src/panels/edit/cleanup.rs:88:21
+    |
+ 88 | /                     if ui
+ 89 | |                         .checkbox(&mut self.live_preview, "Live Preview")
+ 90 | |                         .on_hover_text(
+ 91 | |                             "Highlight points that would be deleted in red inside the 3D viewport",
+...   |
+103 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+ 93 ~                         .changed()
+ 94 ~                         && let Some(target) = target_id {
+ 95 |                             if self.live_preview {
+...
+100 |                             }
+101 ~                         }
+    |
+
+warning: `scan-app` (bin "scan-app") generated 15 warnings (run `cargo clippy --fix --bin "scan-app" -p scan-app -- ` to apply 14 suggestions)
+warning: `scan-app` (bin "scan-app" test) generated 15 warnings (15 duplicates)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s

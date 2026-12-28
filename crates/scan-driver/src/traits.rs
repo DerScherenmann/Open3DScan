@@ -69,6 +69,7 @@ impl DiscoveredScanner {
 pub struct SessionConfig {
     pub scan_mode: ScanMode,
     pub tracking_mode: TrackingMode,
+    pub blue_marker_light: Option<bool>,
     pub exposure_us: u32,
     pub gain: u32,
     pub laser_power: u8,
@@ -83,6 +84,7 @@ impl Default for SessionConfig {
         Self {
             scan_mode: ScanMode::BlueLaser7Line,
             tracking_mode: TrackingMode::Marker,
+            blue_marker_light: None,
             exposure_us: 1200,
             gain: 1000,
             laser_power: 4,
@@ -146,6 +148,8 @@ pub type RecordSink = Box<dyn FnMut(CaptureRecord) -> io::Result<()> + Send>;
 pub struct SessionHealth {
     pub dropped_packets: u64,
     pub rejected_frames: u64,
+    /// Missing intervals between valid IR1 buffers, estimated from kernel timestamps.
+    pub ir1_missing_estimate: u64,
     pub decode_errors: u64,
     pub last_decode_error: Option<String>,
     /// Non-fatal raw recording failure (stops recording without aborting the live scan).
@@ -224,6 +228,8 @@ pub trait ScannerSession: Send {
         })
     }
     fn set_exposure_us(&self, exposure_us: u32) -> io::Result<()>;
+    /// Firmware where automatic mid-session drive writes disrupt projection.
+    fn fixed_laser_drive(&self) -> bool { false }
     fn set_gain(&self, _gain: u32) -> io::Result<()> {
         Ok(())
     }
@@ -234,6 +240,9 @@ pub trait ScannerSession: Send {
     }
     fn set_laser_enabled(&self, enabled: bool) -> io::Result<()>;
     fn set_led_level(&self, level: u8) -> io::Result<()>;
+    fn set_white_led_level(&self, _level: u8) -> io::Result<()> {
+        Ok(())
+    }
     fn set_record_sink(&self, sink: Option<RecordSink>);
     fn health(&self) -> SessionHealth;
     fn stop(&mut self);
@@ -245,6 +254,9 @@ pub type CalibrationLoadResult = Result<(ScannerCalibration, Vec<(u32, Vec<u8>)>
 pub trait ScannerDriver: Send + Sync {
     fn driver_id(&self) -> &str;
     fn matches(&self, usb: &UsbDeviceInfo) -> bool;
+    /// Map cached sysfs descriptors only. Never open camera, HID or USB nodes here.
+    fn describe(&self, usb: &UsbDeviceInfo) -> DiscoveredScanner;
+    /// Active query for explicit device inspection or capture, never hotplug polling.
     fn probe(&self, usb: &UsbDeviceInfo) -> io::Result<DiscoveredScanner>;
     fn load_calibration(&self, dev: &DiscoveredScanner, mode: ScanMode) -> CalibrationLoadResult;
     fn start_session(
@@ -252,6 +264,16 @@ pub trait ScannerDriver: Send + Sync {
         dev: &DiscoveredScanner,
         cfg: SessionConfig,
     ) -> io::Result<Box<dyn ScannerSession>>;
+    /// Optional out-of-band interrupt for drivers supporting cancellable capture.
+    fn start_session_cancellable(
+        &self, dev: &DiscoveredScanner, cfg: SessionConfig,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Box<dyn ScannerSession>> {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Capture stopped"));
+        }
+        self.start_session(dev, cfg)
+    }
     fn compute_overrides(&self, mode: ScanMode) -> ScannerComputeOverrides;
 }
 

@@ -120,10 +120,17 @@ pub(super) fn handle_align_cmd(
             let ref_id = sources[0];
             let (ref_pts, ref_nrms, ref_markers) = extract_cloud_for_align(store, ref_id)?;
             let ref_sub = subsample_pts_nrms(&ref_pts, &ref_nrms, 6000);
-            let mut aligned_count = 0usize;
+            // A failed command creates no undo entry. Solve every pose against
+            // the unchanged reference before publishing any scene changes.
+            let mut planned = Vec::with_capacity(sources.len() - 1);
+            let mut seen = std::collections::HashSet::from([ref_id]);
             let mut total_rms = 0.0f64;
 
             for &mov_id in &sources[1..] {
+                if !seen.insert(mov_id) {
+                    return Err("Select each scan only once for alignment".into());
+                }
+                store.require_editable_result(mov_id)?;
                 let (mov_pts, _mov_nrms, mov_markers) = extract_cloud_for_align(store, mov_id)?;
                 let mov_sub = subsample_pts(&mov_pts, 4000);
                 let icp_cfg = match method {
@@ -196,12 +203,17 @@ pub(super) fn handle_align_cmd(
                     AlignMethod::ManualThreePoint => unreachable!(),
                 };
 
-                apply_pose_to_node(store, state, events, mov_id, &res.pose)?;
+                planned.push((mov_id, res.pose));
+                total_rms += res.rms_mm;
+            }
+            // All targets are distinct, present and editable. Applying a pose
+            // changes neither node membership nor archive ownership.
+            let aligned_count = planned.len();
+            for (mov_id, pose) in planned {
+                apply_pose_to_node(store, state, events, mov_id, &pose)?;
                 if let Some(n) = state.scene.iter_mut().find(|n| n.id == mov_id) {
                     n.visible = true;
                 }
-                aligned_count += 1;
-                total_rms += res.rms_mm;
             }
             if let Some(n) = state.scene.iter_mut().find(|n| n.id == ref_id) {
                 n.visible = true;
@@ -227,6 +239,18 @@ pub(super) fn handle_align_cmd(
             }
             if pairs.len() < 3 {
                 return Err("Pick at least 3 corresponding marker/point pairs".into());
+            }
+            // Split-screen picks carry only CAD coordinates, not marker IDs.
+            for id in [reference, moving] {
+                if let Some(cloud) = store.clouds.get(&id) && store.has_marker_roles(id) {
+                    let (_, roles) = store.marker_roles(id, &cloud.markers);
+                    let blocked: std::collections::HashSet<_> = cloud.markers.iter().zip(roles)
+                        .filter(|(_, role)| *role != scan_api::MarkerRole::Object)
+                        .map(|(m, _)| super::sources::point_key(m.position_mm)).collect();
+                    if pairs.iter().any(|&(r,m)| blocked.contains(&super::sources::point_key(if id == reference {r} else {m}))) {
+                        return Err("Only object markers can be used for alignment".into());
+                    }
+                }
             }
             let ref_pts_pair: Vec<[f64; 3]> = pairs
                 .iter()
@@ -300,13 +324,26 @@ pub(super) fn handle_align_cmd(
             );
         }
         EditCmd::MergeScans { sources, voxel_mm } => {
+            let mut sources = sources;
+            sources.sort_unstable_by_key(|id| id.0);
+            sources.dedup();
+            if !voxel_mm.is_finite() || voxel_mm <= 0.0 {
+                return Err("Merge voxel size must be positive and finite".into());
+            }
             if sources.len() < 2 {
                 return Err("Select at least 2 scans to merge".into());
             }
             type MergeCloud = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>);
             let mut scan_data: Vec<MergeCloud> = Vec::with_capacity(sources.len());
             let mut merged_markers: Vec<DetectedMarker> = Vec::new();
+            use scan_api::MarkerRole::{Reference, Local, Object};
+            let mut merged_roles = Vec::new();
+            let mut tagged = false;
             let mut min_spacing = f32::INFINITY;
+            let mut retained = Vec::new();
+            // Node IDs and volume pointers can differ across branches and reloads.
+            // A retained measurement may contribute in only one coordinate frame.
+            let mut poses = std::collections::HashMap::new();
 
             for &id in &sources {
                 let Some(cloud) = store.clouds.get(&id) else {
@@ -341,15 +378,56 @@ pub(super) fn handle_align_cmd(
                 } else {
                     vec![[200, 214, 232]; pts.len()]
                 };
-                for m in &cloud.markers {
-                    let dup = merged_markers.iter().any(|existing| {
+                let mut entries = store.sources_for(id);
+                if entries.is_empty() {
+                    // Imported clouds have no scan-time history. Keep a labelled
+                    // reconstruction alongside genuine sources, never replace them.
+                    let mut volume = scan_slam::TsdfVolume::new(0.5);
+                    volume
+                        .integrate_points_world(&pts, &nrms, Some(&cols), None, 2.5)
+                        .map_err(|error| format!("imported-cloud TSDF fusion rejected: {error}"))?;
+                    entries.push(super::sources::TsdfSource {
+                        origin: id,
+                        volume: Arc::new(std::sync::Mutex::new(volume)),
+                        pose: Pose3::identity(),
+                        support: cloud.positions.clone(),
+                        owners: cloud.positions.clone(),
+                        original: false,
+                        smoothing: None,
+                    });
+                }
+                for entry in &entries {
+                    // Smoothed fields keep distinct volume IDs, but inherit the measurement frame.
+                    let measurement = entry.smoothing.map_or(entry.origin, |s| s.parent_origin);
+                    let (pose, first) = poses.entry(measurement).or_insert((entry.pose, id));
+                    if *pose != entry.pose {
+                        return Err(format!(
+                            "Messung #{} hat unterschiedliche Posen in den Wolken #{} und #{}. \
+                             Bitte nur eine Variante auswählen oder die Ausrichtung angleichen.",
+                            measurement.0, first.0, id.0
+                        ));
+                    }
+                }
+                retained.extend(entries);
+                tagged |= store.has_marker_roles(id);
+                let (_, roles) = store.marker_roles(id, &cloud.markers);
+                for (m, role) in cloud.markers.iter().zip(roles) {
+                    let dup = merged_markers.iter().position(|existing| {
                         let dx = existing.position_mm[0] - m.position_mm[0];
                         let dy = existing.position_mm[1] - m.position_mm[1];
                         let dz = existing.position_mm[2] - m.position_mm[2];
                         dx * dx + dy * dy + dz * dz < 9.0
                     });
-                    if !dup {
+                    if let Some(i) = dup {
+                        // A coincident object pick cannot promote a fixture.
+                        merged_roles[i] = match (merged_roles[i], role) {
+                            (Reference, _) | (_, Reference) => Reference,
+                            (Local, _) | (_, Local) => Local,
+                            _ => Object,
+                        };
+                    } else {
                         merged_markers.push(*m);
+                        merged_roles.push(role);
                     }
                 }
                 scan_data.push((pts, nrms, cols));
@@ -367,8 +445,31 @@ pub(super) fn handle_align_cmd(
                 })
                 .collect();
 
-            let (out_pts, out_nrms, out_cols) =
-                multiscan::merge_point_clouds_with_colors(&refs, voxel_mm.max(0.05) as f64);
+            let scores: Option<Vec<_>> = sources
+                .iter()
+                .map(|id| &store.clouds[id])
+                .filter(|c| !c.positions.is_empty())
+                .map(|c| c.quality.as_deref())
+                .collect();
+            let multiscan::MergedDisplay {
+                points: out_pts,
+                normals: out_nrms,
+                colors: out_cols,
+                quality,
+                cells,
+            } = multiscan::merge_supported(&refs, voxel_mm.max(0.05) as f64, scores.as_deref())?;
+            let cell = voxel_mm.max(0.05);
+            let owners: std::collections::HashMap<_, _> = cells
+                .into_iter()
+                .zip(out_pts.iter().map(|p| p.map(|v| v as f32)))
+                .collect();
+            for entry in &mut retained {
+                for owner in &mut entry.owners {
+                    *owner = *owners
+                        .get(&super::sources::voxel_key(*owner, cell))
+                        .ok_or("Cannot map retained source support to merged point")?;
+                }
+            }
             let positions: Vec<[f32; 3]> = out_pts
                 .into_iter()
                 .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
@@ -389,7 +490,45 @@ pub(super) fn handle_align_cmd(
                 voxel_mm
             };
 
+            // Flatten aliases of the same original history at the same pose.
+            // Union support, but never give duplicate observations extra weight.
+            let mut unique: Vec<super::sources::TsdfSource> = Vec::new();
+            for entry in retained {
+                if let Some(previous) = unique.iter_mut().find(|s| {
+                    s.origin == entry.origin && s.pose == entry.pose && s.original == entry.original
+                }) {
+                    // Spatial branches share lineage but not necessarily the same
+                    // voxels. Union the actual samples before uniting their masks.
+                    if !Arc::ptr_eq(&previous.volume, &entry.volume) {
+                        let joined = {
+                            let left = previous.volume.lock().map_err(|_| "Source unavailable")?;
+                            let right = entry.volume.lock().map_err(|_| "Source unavailable")?;
+                            left.union_subsets(&right)?
+                        };
+                        previous.volume = Arc::new(std::sync::Mutex::new(joined));
+                    }
+                    let mut keys: std::collections::HashSet<_> = previous
+                        .support
+                        .iter()
+                        .copied()
+                        .map(super::sources::point_key)
+                        .collect();
+                    for (p, owner) in entry.support.into_iter().zip(entry.owners) {
+                        if keys.insert(super::sources::point_key(p)) {
+                            previous.support.push(p);
+                            previous.owners.push(owner);
+                        }
+                    }
+                } else {
+                    unique.push(entry);
+                }
+            }
+            if tagged {
+                let mode = if merged_roles.contains(&Reference) { scan_api::MarkerMode::Hybrid } else { scan_api::MarkerMode::Local };
+                store.record_marker_roles(SceneNodeId(store.next_id), mode, &merged_markers, &merged_roles)?;
+            }
             let merged_id = store.alloc_id();
+            store.merged_sources.insert(merged_id, Arc::new(unique));
             store.clouds.insert(
                 merged_id,
                 Arc::new(PointCloudBuffer {
@@ -397,7 +536,7 @@ pub(super) fn handle_align_cmd(
                     normals,
                     colors_rgba,
                     deviation_mm: None,
-                    quality: None,
+                    quality,
                     selected: Vec::new(),
                     markers: merged_markers,
                     point_spacing_mm: spacing,
@@ -422,6 +561,10 @@ pub(super) fn handle_align_cmd(
                 transform: identity_mat4(),
             });
             state.active_node = Some(merged_id);
+            state.markers = store.clouds[&merged_id].markers.clone();
+            state.device.detected_markers = state.markers.len();
+            store.sync_marker_roles(state);
+            store.retain_original(state, merged_id, false);
             state.device.total_points = state
                 .scene
                 .iter()
@@ -471,16 +614,10 @@ fn extract_cloud_for_align(
     } else {
         multiscan::estimate_normals(&pts, 4.0)
     };
-    let markers: Vec<[f64; 3]> = cloud
-        .markers
-        .iter()
-        .map(|m| {
-            [
-                m.position_mm[0] as f64,
-                m.position_mm[1] as f64,
-                m.position_mm[2] as f64,
-            ]
-        })
+    let (_, roles) = store.marker_roles(id, &cloud.markers);
+    let markers: Vec<[f64; 3]> = cloud.markers.iter().zip(roles)
+        .filter(|(_, role)| *role == scan_api::MarkerRole::Object)
+        .map(|(m, _)| m.position_mm.map(f64::from))
         .collect();
     Ok((pts, nrms, markers))
 }
