@@ -72,6 +72,20 @@ pub struct XuHandle {
 }
 
 impl XuHandle {
+    /// Linux sysfs `dev` format, from fstat on the open FD, not the mutable path.
+    pub(crate) fn device_number(&self) -> io::Result<String> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let metadata = self.file.metadata()?;
+        if !metadata.file_type().is_char_device() {
+            return Err(io::Error::other("Expected a video character device"));
+        }
+        let dev = metadata.rdev();
+        // Linux dev_t: low 8 minor bits, 12 major bits, remaining minor/major bits.
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+        let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+        Ok(format!("{major}:{minor}"))
+    }
+
     pub fn open(video_dev: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(video_dev)?;
         Ok(Self { file })

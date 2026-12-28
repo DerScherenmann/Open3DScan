@@ -511,6 +511,7 @@ impl ScannerBackend for MockScannerBackend {
                     self.marker_setup.clear(&mut self.state);
                     push_log(&mut self.state, &mut self.events, LogLevel::Info, "Cleared marker setup");
                 }
+                CaptureCmd::SetQuietFan { .. } => return Err("No physical fan in mock mode".into()),
                 CaptureCmd::SetIdleButtonsSuspended(_) | CaptureCmd::ListenForStart(_)
                 | CaptureCmd::CancelStartListener => {}
             },

@@ -176,6 +176,7 @@ pub struct LiveScannerBackend {
     discovered: Vec<DiscoveredScanner>,
     device: Option<DiscoveredScanner>,
     idle_hid: Option<HidImu>,
+    quiet_fan: Option<scan_driver::raptor_fan::QuietFan>,
     idle_buttons_suspended: bool,
     session: Option<Box<dyn ScannerSession>>,
     calibration: Option<ScannerCalibration>,
@@ -366,6 +367,7 @@ impl LiveScannerBackend {
             discovered: Vec::new(),
             device: None,
             idle_hid: None,
+            quiet_fan: None,
             idle_buttons_suspended: false,
             session: None,
             calibration: None,
@@ -523,6 +525,16 @@ impl LiveScannerBackend {
         }
     }
 
+    fn try_activate_discovered(&mut self, dev: DiscoveredScanner) -> Result<(), String> {
+        if self.device.as_ref().is_none_or(|old| {
+            old.info.id != dev.info.id || old.info.driver_id != dev.info.driver_id || old.usb != dev.usb
+        }) {
+            self.restore_fan()?;
+        }
+        self.activate_discovered(dev);
+        Ok(())
+    }
+
     fn activate_discovered(&mut self, dev: DiscoveredScanner) {
         let changed = self.state.device.active_scanner_id.as_ref() != Some(&dev.info.id)
             || self.state.device.driver_id != dev.info.driver_id;
@@ -664,8 +676,7 @@ impl LiveScannerBackend {
             .find(|d| &d.info.id == id)
             .cloned()
             .ok_or_else(|| format!("Scanner '{id}' not found; refresh devices first"))?;
-        self.activate_discovered(dev);
-        Ok(())
+        self.try_activate_discovered(dev)
     }
 
     fn refresh_presence(&mut self) -> Result<(), String> {
@@ -732,6 +743,16 @@ impl LiveScannerBackend {
         self.state.available_scanners = found.iter().map(|d| d.info.clone()).collect();
         self.discovered = found;
 
+        // Camera metadata can change while the original USB instance is present.
+        if self.quiet_fan.is_some() && self.device.as_ref().is_some_and(|old| {
+            !self.discovered.iter().any(|d| {
+                d.usb.bus_num == old.usb.bus_num && d.usb.dev_num == old.usb.dev_num
+                    && d.usb.sysfs_dir == old.usb.sysfs_dir
+            })
+        }) && let Err(e) = scan_driver::raptor_fan::QuietFan::release(&mut self.quiet_fan, true) {
+            self.report_error(format!("Raptor cooling: {e}"));
+        }
+
         let preferred = self
             .state
             .device
@@ -765,7 +786,40 @@ impl LiveScannerBackend {
             return;
         };
 
-        self.activate_discovered(dev);
+        if let Err(e) = self.try_activate_discovered(dev) { self.report_error(e); }
+    }
+
+    pub(super) fn finish_idle_fan(&mut self) {
+        if self.session.is_none() && self.recorder.is_none()
+            && !self.emitter_shutdown_unconfirmed && !self.state.device.laser_enabled
+            && let Some(fan) = self.quiet_fan.take()
+            && let Err(e) = fan.close_idle()
+        {
+            eprintln!("Raptor idle shutdown: {e}");
+        }
+    }
+
+    fn restore_fan(&mut self) -> Result<(), String> {
+        scan_driver::raptor_fan::QuietFan::release(&mut self.quiet_fan, false)
+            .map_err(|e| format!("Raptor cooling: {e}"))
+    }
+
+    fn set_quiet_fan(&mut self, id: &ScannerId, quiet: bool) -> Result<(), String> {
+        if self.idle_buttons_suspended || self.session.is_some() || self.recorder.is_some()
+            || self.emitter_shutdown_unconfirmed || self.state.device.laser_enabled
+            || self.state.device.session_state != ScanSessionState::Ready
+            || self.state.device.active_scanner_id.as_ref() != Some(id)
+        {
+            return Err("Stop scanning before changing cooling".into());
+        }
+        if !quiet { return self.restore_fan(); }
+        if self.quiet_fan.is_none() {
+            let dev = self.device.as_ref().filter(|d| &d.info.id == id)
+                .ok_or("Selected scanner changed")?;
+            scan_driver::raptor_fan::QuietFan::start(dev, &mut self.quiet_fan)
+                .map_err(|e| format!("Raptor cooling: {e}"))?;
+        }
+        Ok(())
     }
 
     fn listen_for_start(&mut self, id: &ScannerId) -> Result<(), String> {
@@ -1135,6 +1189,7 @@ impl LiveScannerBackend {
     }
 
     fn arm_target(&mut self, resume:Option<history::Pending>) -> Result<(),String> {
+        self.restore_fan()?;
         self.idle_hid = None;
         if self.idle_buttons_suspended {
             return Err("Finish calibration before accessing the scanner".into());
@@ -2317,6 +2372,7 @@ impl LiveScannerBackend {
                 CaptureCmd::SeekScan{node,epoch,frame} => self.seek_scan(node,epoch,frame)?,
                 CaptureCmd::BalanceScan { node, epoch, cursor, cap } => self.balance_scan(node, epoch, cursor, cap)?,
                 CaptureCmd::ListenForStart(id) => self.listen_for_start(&id)?,
+                CaptureCmd::SetQuietFan { scanner, quiet } => self.set_quiet_fan(&scanner, quiet)?,
                 CaptureCmd::CancelStartListener => self.idle_hid = None,
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,
@@ -5318,6 +5374,8 @@ fn downsample_rgb_to_rgba(
 
 impl ScannerBackend for LiveScannerBackend {
     fn tick(&mut self, dt_secs: f32) {
+        if self.quiet_fan.as_ref().is_some_and(|fan| fan.finished())
+            && let Err(e) = self.restore_fan() { self.report_error(e); }
         if let Some(done) = self.mesh_jobs.poll() {
             match done {
                 JobCompletion::Finished { outcome } => {
@@ -5425,6 +5483,7 @@ impl ScannerBackend for LiveScannerBackend {
     fn snapshot(&self) -> AppStateSnapshot {
         let mut s=self.state.clone();
         s.device.idle_start_enabled = self.idle_hid.is_some();
+        s.device.quiet_fan = self.quiet_fan.is_some();
         s.active_job = self.mesh_jobs.active_job();
         if self.session.is_none() && !self.resuming {
             if self.final_surface.is_some() && self.active_scan_node != s.active_node {
@@ -6943,6 +7002,26 @@ mod scheduling_tests {
         assert!(b.idle_hid.is_none());
         b.emitter_shutdown_unconfirmed = true;
         assert!(b.send(listen).is_err());
+    }
+
+    #[test]
+    fn quiet_fan_rejects_stale_or_active_requests_without_usb() {
+        let mut b = LiveScannerBackend::offline();
+        let found = b.registry.discover_from_usb(&[raptor_without_cameras()]);
+        let id = found[0].info.id.clone();
+        b.update_discovery(found, true);
+        assert!(b.set_quiet_fan(&ScannerId("stale".into()), true).is_err());
+        // A passive Raptor selection can request quiet without starting capture.
+        assert!(b.set_quiet_fan(&id, true).unwrap_err().contains("Missing IR1"));
+        assert!(b.session.is_none());
+        for state in [ScanSessionState::Scanning, ScanSessionState::Paused] {
+            b.state.device.session_state = state;
+            assert!(b.set_quiet_fan(&id, true).unwrap_err().contains("Stop scanning"));
+        }
+        b.state.device.session_state = ScanSessionState::Ready;
+        b.emitter_shutdown_unconfirmed = true;
+        assert!(b.set_quiet_fan(&id, true).unwrap_err().contains("Stop scanning"));
+        assert!(!b.snapshot().device.quiet_fan);
     }
 
     #[test]

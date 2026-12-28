@@ -258,6 +258,8 @@ impl WorkerBackend {
             }
             if let Err(e) = backend.send(UiCommand::Capture(CaptureCmd::StopScan)) {
                 eprintln!("Shutdown: {e}");
+            } else if stop_worker.1.load(Ordering::Acquire) {
+                backend.finish_idle_fan();
             }
         });
         Self {

@@ -82,6 +82,8 @@ pub enum CaptureCmd {
     SetManualResolution(f32),
     SetButtonConfig(ButtonMappingConfig),
     ListenForStart(ScannerId),
+    /// Explicit, session-local idle cooling request. Never persisted.
+    SetQuietFan { scanner: ScannerId, quiet: bool },
     CancelStartListener,
     StartScan,
     /// Resume the chosen retained marker scan, never a new node.

@@ -58,6 +58,7 @@ fn transport(cmd: &UiCommand) -> bool {
         CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::PauseScan
         | CaptureCmd::ToggleScan | CaptureCmd::StopScan | CaptureCmd::SeekScan { .. }
         | CaptureCmd::ToggleRawRecording(_) | CaptureCmd::ListenForStart(_)
+        | CaptureCmd::SetQuietFan { .. }
         | CaptureCmd::DeleteScanMarkers { .. } | CaptureCmd::SetMarkerRole { .. }
         | CaptureCmd::SetMarkerMode(_) | CaptureCmd::SaveGlobalMarkers(_)
         | CaptureCmd::LoadGlobalMarkers(_) | CaptureCmd::ClearGlobalMarkers
