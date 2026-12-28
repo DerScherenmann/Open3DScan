@@ -1,5 +1,7 @@
 //! Start screen and reversible project picker. No scanner transport.
 mod library;
+#[cfg(test)]
+mod new_project_tests;
 mod thumbnail;
 
 use super::*;
@@ -19,13 +21,19 @@ pub(super) struct Dashboard {
     opening: Option<u64>,
     origin: Option<(WorkflowStage, u64)>,
     current: Option<PathBuf>,
-    confirm: Option<PathBuf>,
+    confirm: Option<Confirmation>,
+}
+
+enum Confirmation {
+    Switch(PathBuf),
+    Discard { epoch: u64 },
 }
 struct Card {
     file: library::Entry,
     preview: Option<(TextureHandle, usize, bool)>,
 }
 enum Intent {
+    New,
     Scan,
     Back,
     Browse,
@@ -122,7 +130,12 @@ impl RaptorStudioApp {
         let home = self.dashboard.as_mut().unwrap();
         // Never dismiss on mere enqueue, or on a failed open. An externally
         // replaced document also invalidates any pending confirmation.
-        let epoch = home.opening.or(home.origin.map(|(_, epoch)| epoch));
+        let epoch = home.opening.or(home.origin.map(|(_, epoch)| epoch)).or_else(|| {
+            match &home.confirm {
+                Some(Confirmation::Discard { epoch }) => Some(*epoch),
+                _ => None,
+            }
+        });
         if snap.active_job.is_none() && epoch.is_some_and(|epoch| snap.project_epoch != epoch) {
             self.dashboard = None;
             self.project_dialog = None;
@@ -150,6 +163,9 @@ impl RaptorStudioApp {
         };
         let intent = home.draw(ui, prefs, &self.brand, idle, snap.active_job.is_some());
         let mut commands = Vec::new();
+        let has_document = snap.project_path.is_some()
+            || !snap.scene.is_empty()
+            || snap.capture_integrity_report.is_some();
         if idle && switching && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.return_to_project(snap);
             return true;
@@ -161,6 +177,7 @@ impl RaptorStudioApp {
                 Some(Action::Open) => Some(Intent::Browse),
                 _ => None,
             }) {
+                Some(Intent::New) => commands.push(UiCommand::Project(ProjectCmd::NewProject)),
                 Some(Intent::Back) => {
                     self.return_to_project(snap);
                     return true;
@@ -179,25 +196,34 @@ impl RaptorStudioApp {
         self.ui_project_dialog(ui.ctx(), &mut commands);
         let home = self.dashboard.as_mut().unwrap();
         let mut target = home.confirm_switch(ui.ctx(), &self.settings.saved, snap.active_job.is_none());
-        if let Some(UiCommand::Project(ProjectCmd::OpenProject(path))) = commands.pop() {
+        let request = commands.pop();
+        if let Some(UiCommand::Project(ProjectCmd::NewProject)) = request {
+            // Even an empty switcher document may have undo history or recovery files.
+            if switching || has_document {
+                home.confirm = Some(Confirmation::Discard { epoch: snap.project_epoch });
+                ui.ctx().request_repaint();
+            } else {
+                target = Some(ProjectCmd::NewProject);
+            }
+        } else if let Some(UiCommand::Project(ProjectCmd::OpenProject(path))) = request {
             if switching && home.current.as_ref().is_some_and(|p| *p == library::document_path(&path)) {
                 self.return_to_project(snap);
                 return true;
             }
-            if switching && (snap.project_path.is_some() || !snap.scene.is_empty() || snap.capture_integrity_report.is_some()) {
-                home.confirm = Some(path);
+            if switching && has_document {
+                home.confirm = Some(Confirmation::Switch(path));
                 ui.ctx().request_repaint();
             } else {
-                target = Some(path);
+                target = Some(ProjectCmd::OpenProject(path));
             }
         }
-        if let Some(path) = target {
+        if let Some(command) = target {
             let current = self.backend.snapshot();
             if current.project_epoch == snap.project_epoch
                 && !capture_active(&current)
                 && current.active_job.is_none()
             {
-                match self.backend.send(UiCommand::Project(ProjectCmd::OpenProject(path))) {
+                match self.backend.send(UiCommand::Project(command)) {
                     Ok(()) => {
                         self.dashboard.as_mut().unwrap().opening = Some(current.project_epoch)
                     }
@@ -214,29 +240,48 @@ impl RaptorStudioApp {
 }
 
 impl Dashboard {
-    fn confirm_switch(&mut self, ctx: &egui::Context, p: &Preferences, enabled: bool) -> Option<PathBuf> {
-        let path = self.confirm.as_ref()?;
+    fn confirm_switch(&mut self, ctx: &egui::Context, p: &Preferences, enabled: bool) -> Option<ProjectCmd> {
+        let pending = self.confirm.as_ref()?;
         let mut accept = false;
         let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
         egui::Modal::new(egui::Id::unique(("switch-project", self.origin))).show(ctx, |ui| {
             ui.set_width(400.);
-            ui.heading(p.text("Projekt wechseln?", "Switch project?"));
-            ui.label(RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).strong())
-                .on_hover_text(path.display().to_string());
-            ui.label(p.text(
-                "Nicht gespeicherte Änderungen am aktuellen Projekt gehen beim Wechsel verloren.",
-                "Unsaved changes to the current project will be lost when you switch.",
-            ));
+            let action = match pending {
+                Confirmation::Switch(path) => {
+                    ui.heading(p.text("Projekt wechseln?", "Switch project?"));
+                    ui.label(RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).strong())
+                        .on_hover_text(path.display().to_string());
+                    ui.label(p.text(
+                        "Nicht gespeicherte Änderungen am aktuellen Projekt gehen beim Wechsel verloren.",
+                        "Unsaved changes to the current project will be lost when you switch.",
+                    ));
+                    p.text("Projekt wechseln", "Switch project")
+                }
+                Confirmation::Discard { .. } => {
+                    ui.heading(p.text("Aktuelles Projekt verwerfen?", "Discard current project?"));
+                    ui.label(p.text(
+                        "Ungespeicherte Änderungen gehen verloren. Automatische Sicherungen des aktuellen Projekts werden gelöscht. Gespeicherte Projekte und RAW-Aufnahmen bleiben erhalten.",
+                        "Unsaved changes will be lost. Automatic backups for the current project will be deleted. Saved projects and RAW recordings are kept.",
+                    ));
+                    p.text("Projekt verwerfen", "Discard project")
+                }
+            };
             ui.add_space(8.);
             ui.columns(2, |cols| {
                 cancel |= secondary_button(&mut cols[0], p.text("Abbrechen", "Cancel"), true).clicked();
-                accept = primary_button(&mut cols[1], p.text("Projekt wechseln", "Switch project"), enabled).clicked();
+                accept = primary_button(&mut cols[1], action, enabled).clicked();
             });
         });
         if cancel {
             self.confirm = None;
         }
-        if accept { self.confirm.take() } else { None }
+        if !accept {
+            return None;
+        }
+        Some(match self.confirm.take()? {
+            Confirmation::Switch(path) => ProjectCmd::OpenProject(path),
+            Confirmation::Discard { epoch } => ProjectCmd::DiscardProject { epoch },
+        })
     }
 
     #[cfg(test)]
@@ -312,7 +357,7 @@ impl Dashboard {
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let w = (ui.available_width() * 0.48).min(154.);
+                        let w = ((ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.).clamp(0., 154.);
                         ui.allocate_ui_with_layout(
                             vec2(w, 34.),
                             Layout::top_down(Align::Center),
@@ -332,6 +377,18 @@ impl Dashboard {
                                     .clicked()
                                 {
                                     intent = Some(Intent::Scan);
+                                }
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(w, 34.),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                if secondary_button(ui, p.text("Neues Projekt", "New project"), idle)
+                                    .on_hover_text(p.text("Ein leeres Projekt erstellen", "Create an empty project"))
+                                    .clicked()
+                                {
+                                    intent = Some(Intent::New);
                                 }
                             },
                         );

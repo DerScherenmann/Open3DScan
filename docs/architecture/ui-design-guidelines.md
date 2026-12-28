@@ -75,7 +75,8 @@ Solid requires one connected oriented shell without boundary, pinched vertices, 
 
 | Surface | Reference size | Responsibility |
 | --- | --- | --- |
-| Left sidebar | 316 wide, range 268–420 | Keep the scene tree above the inspector in Studio and Export. In Scan, prioritize transport over the collapsible scene tree. In docked mode place only the active inspector underneath, not a stack of all tools. With no operation, prompt for a tool. |
+| Left sidebar | 316 wide, range 268–420 | Keep the scene tree above the inspector in Studio and Export. In Scan, pin transport and the initially collapsed scene tree above the scrolling timeline and parameters. Long trees scroll independently. Keep scene actions disabled during capture. Use icons and labels alongside mint start, amber pause, coral stop and blue continuation. In docked mode place only the active inspector underneath, not a stack of all tools. With no operation, prompt for a tool. |
+| Dashboard | Project actions | Keep New project available beside Open and Back even with a document open. Confirm before discarding the current project; Escape cancels. |
 | Floating inspector | Default 334 × 410, minimum 255 × 160 | One movable, non-modal `studio.operation` window. Keep its identity across title, tool and language changes. Leave viewport picking usable. Do not also render docked controls. |
 | Center | Remaining space | Vulkan viewport, camera controls, selection overlays and operation previews. |
 | Optional right panel | 296 wide, range 250–400 | Camera and distance HUD in Scan; [feature tree](images/studio-trees.png) outside Scan. Match the left card, title, total count, group spacing, visibility controls and type badges. Place the deviation legend below measured and detected features. Keep widths and scrolling independent. |

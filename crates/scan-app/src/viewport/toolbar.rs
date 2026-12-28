@@ -332,18 +332,15 @@ impl ViewportWidget {
                             {
                                 self.show_grid = !self.show_grid;
                             }
-                            if icon_toggle_button(
-                                ui,
-                                Icon::Markers,
-                                "",
-                                self.show_markers,
-                                ACCENT_CYAN,
-                            )
-                            .on_hover_text("Toggle 3D Markers")
-                            .clicked()
-                            {
-                                self.show_markers = !self.show_markers;
-                            }
+                            ui.add_enabled_ui(!self.export_preview, |ui| {
+                                if icon_toggle_button(ui, Icon::Markers, "", self.show_markers && !self.export_preview, ACCENT_CYAN)
+                                    .on_hover_text(if self.german { "3D-Marker ein-/ausblenden" } else { "Toggle 3D markers" })
+                                    .on_disabled_hover_text(if self.german { "Keine Marker in der Exportvorschau" } else { "Markers are hidden in the export preview" })
+                                    .clicked()
+                                {
+                                    self.show_markers = !self.show_markers;
+                                }
+                            });
                             if !show_selection_tools {
                                 if icon_toggle_button(
                                     ui,

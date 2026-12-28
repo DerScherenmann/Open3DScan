@@ -139,6 +139,145 @@ fn mesh(s: &mut SceneStore, a: &mut AppStateSnapshot, id: SceneNodeId) -> Arc<Me
     s.meshes[&a.active_node.unwrap()].clone()
 }
 #[test]
+fn fusion_cut_reduces_blocks_without_changing_retained_surface() {
+    // Compare with a complete replay followed by the original exact owner mask.
+    for (pitch, filter) in [(0.125, false), (0.25, true)] {
+        let (mut s, mut a, mut r) = fixture(4);
+        r.voxel = pitch;
+        r.band = 2. * pitch;
+        r.balance = true;
+        r.robust = true;
+        r.filter = filter;
+        let id = r.source;
+        let original = s.clouds[&id].positions.clone();
+        {
+            let mut t = s.timelines[&id].lock().unwrap();
+            for f in &mut t.frames {
+                let f = Arc::get_mut(f).unwrap();
+                f.colors = Some((0..f.points.len()).map(|i| [i as u8, 42, 0]).collect());
+            }
+        }
+        let run = |s: &mut SceneStore, a: &mut AppStateSnapshot, request| {
+            cmd(s, a, MeshCmd::FusionPreview(request, Default::default()));
+            a.fusion_preview.clone().unwrap()
+        };
+        let full = run(&mut s, &mut a, r);
+        let indices = original
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0] > -3.5)
+            .map(|(i, _)| i as u32)
+            .collect();
+        for c in [
+            EditCmd::SelectPoints {
+                target: id,
+                indices,
+                additive: false,
+                deselect: false,
+            },
+            EditCmd::DeleteSelectedPoints,
+        ] {
+            handle_edit_cmd(&mut s, &mut a, &mut vec![], c).unwrap();
+        }
+        r.revision = s.clouds[&id].revision;
+        let mut reference = (*full.cloud).clone();
+        crate::live::history::transfer_edits(
+            &mut reference,
+            original,
+            &s.clouds[&id].positions,
+            0.25,
+        )
+        .unwrap();
+        let cut = run(&mut s, &mut a, r);
+        let rows = |cloud: &PointCloudBuffer| {
+            let mut rows: Vec<_> = cloud
+                .positions
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    (
+                        p.map(f32::to_bits),
+                        cloud.normals[i].map(f32::to_bits),
+                        cloud.colors_rgba[i],
+                        cloud.quality.as_ref().unwrap()[i].to_bits(),
+                    )
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(cut.frames, full.frames);
+        assert!(!reference.positions.is_empty());
+        assert!(
+            rows(&cut.cloud) == rows(&reference),
+            "replay changed retained samples at {pitch}"
+        );
+        eprintln!("pitch={pitch} full={} cut={}", full.bytes, cut.bytes);
+        assert!(
+            cut.bytes < full.bytes,
+            "removed observations still allocate blocks"
+        );
+    }
+}
+
+#[test]
+fn fusion_cut_evidence_excludes_deleted_halo_before_raster() {
+    let (mut s, mut a, mut r) = fixture(4);
+    // Only the deleted side loses observations in the last two frames.
+    for frame in s.timelines[&r.source]
+        .lock()
+        .unwrap()
+        .frames
+        .iter_mut()
+        .rev()
+        .take(2)
+    {
+        let f = Arc::get_mut(frame).unwrap();
+        f.points.retain(|p| p[0] <= 0.);
+        f.rays.truncate(f.points.len());
+        f.laser.as_mut().unwrap().ids.truncate(f.points.len());
+    }
+    let indices = s.clouds[&r.source]
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] > -1.)
+        .map(|(i, _)| i as u32)
+        .collect();
+    for c in [
+        EditCmd::SelectPoints {
+            target: r.source,
+            indices,
+            additive: false,
+            deselect: false,
+        },
+        EditCmd::DeleteSelectedPoints,
+    ] {
+        handle_edit_cmd(&mut s, &mut a, &mut vec![], c).unwrap();
+    }
+    r.revision = s.clouds[&r.source].revision;
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    let full = a.fusion_preview.clone().unwrap();
+    assert!(
+        (full.evidence[1] - full.frames as f32).abs() < 1e-3,
+        "{:?}",
+        full.evidence
+    );
+    r.raster = 1.5;
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    let cut = a.fusion_preview.clone().unwrap();
+    assert!(cut.cloud.positions.len() < cut.full);
+    for (actual, expected) in cut.evidence.into_iter().zip(full.evidence) {
+        assert!((actual - expected).abs() < 1e-3);
+    }
+    cmd(&mut s, &mut a, MeshCmd::FusionApply(r));
+    let record = fusion::recipe(&s, a.active_node.unwrap()).unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&record[27..]).unwrap();
+    let saved: [f32; 4] = serde_json::from_value(history["evidence"].clone()).unwrap();
+    assert_eq!(saved, cut.evidence);
+}
+
+#[test]
 fn fusion_evidence_controls_and_source_cut() {
     let (mut s, mut a, mut r) = fixture(4);
     let mut weights = vec![];
@@ -183,6 +322,21 @@ fn fusion_evidence_controls_and_source_cut() {
     let p = a.fusion_preview.as_ref().unwrap();
     assert!(p.cloud.positions.iter().all(|v| v[0] < 1.5));
     assert!(p.cloud.positions.iter().any(|v| v[0] < -4.));
+}
+
+#[test]
+fn fusion_preserves_reference_role() {
+    let (mut s, mut a, r) = fixture(4);
+    let marker = DetectedMarker {
+        position_mm: [2., 3., 4.], image_uv: [0.; 2], normal: [0., 0., 1.],
+        curvature: [0.; 3], distance_mm: 300., diameter_mm: 6., visible: true,
+    };
+    Arc::make_mut(s.clouds.get_mut(&r.source).unwrap()).markers.push(marker);
+    s.timelines[&r.source].lock().unwrap().geometry = crate::live::history::geometry(&s.clouds[&r.source]);
+    s.record_marker_roles(r.source, scan_api::MarkerMode::Reference, &[marker], &[scan_api::MarkerRole::Reference]).unwrap();
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    cmd(&mut s, &mut a, MeshCmd::FusionApply(r));
+    assert_eq!(s.marker_roles(a.active_node.unwrap(), &a.markers).1, [scan_api::MarkerRole::Reference]);
 }
 
 #[test]

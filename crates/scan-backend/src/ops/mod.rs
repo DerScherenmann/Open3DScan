@@ -13,6 +13,7 @@ mod features;
 mod goal_stress_tests;
 pub(crate) mod mesh;
 mod metrology;
+mod marker_roles;
 mod originals;
 #[cfg(test)]
 pub(crate) mod metrology_fit_tests;
@@ -26,6 +27,7 @@ mod t2_sensor_stream_tests;
 #[cfg(feature = "experimental-t14")]
 pub mod derived_fusion;
 mod sources;
+mod undo_disk;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,7 +40,8 @@ use scan_slam::Pose3;
 
 pub use mesh::handle_mesh_cmd;
 pub use metrology::handle_metrology_cmd;
-pub use project::handle_project_cmd;
+pub use project::{clean_unused_recovery, handle_project_cmd};
+pub(crate) use project::retire_recovery;
 
 const MAX_UNDO_STEPS: usize = 32;
 
@@ -141,6 +144,7 @@ pub fn handle_edit_cmd(
 
 #[derive(Clone)]
 pub(crate) struct SceneSnapshot {
+    cold: undo_disk::Assets,
     originals: originals::Originals,
     timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     label: String,
@@ -207,6 +211,7 @@ pub struct SceneStore {
     /// is not implemented yet: the mode is stored, persisted and displayed only.
     pub mesh_resolution: ResolutionMode,
     pub next_id: u64,
+    undo_disk: undo_disk::Worker,
     undo_stack: Vec<SceneSnapshot>,
     redo_stack: Vec<SceneSnapshot>,
 }
@@ -326,6 +331,7 @@ impl SceneStore {
         self.volume_poses.remove(&id);
         self.merged_sources.remove(&id);
         self.timelines.remove(&id);
+        self.forget_marker_roles(id);
         // Result-owned rich archives are deleted with their geometry; legacy
         // source-owned scalar records remain readable when a source is removed.
         self.iterations.remove(&id);
@@ -370,6 +376,7 @@ impl SceneStore {
         label: impl Into<String>,
     ) -> SceneSnapshot {
         SceneSnapshot {
+            cold: undo_disk::Assets::default(),
             originals: self.originals.clone(),
             timelines: self.timelines.clone(),
             label: label.into(),
@@ -405,6 +412,7 @@ impl SceneStore {
         }
         self.redo_stack.clear();
         self.sync_history_flags(state);
+        self.poll_undo_disk();
     }
 
     fn clear_smoothing_preview(&mut self, state: &mut AppStateSnapshot) {
@@ -446,6 +454,7 @@ impl SceneStore {
         state.markers = snap.markers;
         self.iterations = snap.iterations;
         self.branch_recipes = snap.branch_recipes;
+        self.sync_marker_roles(state);
         state.mesh_report = snap.mesh_report;
         state.mesh_report_node = snap.mesh_report_node;
         state.precision_history = snap.precision_history;
@@ -470,27 +479,39 @@ impl SceneStore {
     }
 
     pub fn undo(&mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
-            return false;
+        let prev = match undo_disk::pop(&mut self.undo_stack) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return false,
+            Err(e) => {
+                push_log(state, events, LogLevel::Error, format!("Cannot undo: {e}"));
+                return false;
+            }
         };
         let label = prev.label.clone();
         let current = self.capture_snapshot(state, label.clone());
         self.redo_stack.push(current);
         self.restore_snapshot(prev, state, events);
         self.sync_history_flags(state);
+        self.poll_undo_disk();
         push_log(state, events, LogLevel::Info, format!("Undid: {label}"));
         true
     }
 
     pub fn redo(&mut self, state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
-            return false;
+        let next = match undo_disk::pop(&mut self.redo_stack) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return false,
+            Err(e) => {
+                push_log(state, events, LogLevel::Error, format!("Cannot redo: {e}"));
+                return false;
+            }
         };
         let label = next.label.clone();
         let current = self.capture_snapshot(state, label.clone());
         self.undo_stack.push(current);
         self.restore_snapshot(next, state, events);
         self.sync_history_flags(state);
+        self.poll_undo_disk();
         push_log(state, events, LogLevel::Info, format!("Redid: {label}"));
         true
     }
@@ -694,6 +715,7 @@ pub(crate) fn apply_pose_to_node(
         if state.active_node == Some(target) && !buf.markers.is_empty() {
             state.markers = buf.markers.clone();
         }
+        store.transform_marker_roles(target, pose);
         events.push(BackendEvent::NodeUpdated(target));
         return Ok(());
     }
@@ -723,7 +745,7 @@ mod tests {
     use super::*;
     use scan_api::{CoordAlignAction, DetectedMarker, SceneNode};
 
-    fn make_cloud_node(
+    pub(super) fn make_cloud_node(
         store: &mut SceneStore,
         state: &mut AppStateSnapshot,
         name: &str,

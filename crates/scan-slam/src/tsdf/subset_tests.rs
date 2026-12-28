@@ -12,6 +12,7 @@ fn subset_for_support_sparse_index_and_exact_voxels() {
         obs_frames: 7,
         view_mask: 0x135,
         synthetic: true,
+        reserved: 0,
     };
     full.frame_counter = 123;
     full.insert_voxel([-8, -8, -8], measured);
@@ -97,6 +98,7 @@ fn subset_for_support_matches_masked_full_mesh_and_preserves_source() {
                                 last_seen: 37,
                                 view_mask: 0x55,
                                 synthetic: false,
+                                reserved: 0,
                             },
                         );
                     }

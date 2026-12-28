@@ -240,6 +240,18 @@ pub(super) fn handle_align_cmd(
             if pairs.len() < 3 {
                 return Err("Pick at least 3 corresponding marker/point pairs".into());
             }
+            // Split-screen picks carry only CAD coordinates, not marker IDs.
+            for id in [reference, moving] {
+                if let Some(cloud) = store.clouds.get(&id) && store.has_marker_roles(id) {
+                    let (_, roles) = store.marker_roles(id, &cloud.markers);
+                    let blocked: std::collections::HashSet<_> = cloud.markers.iter().zip(roles)
+                        .filter(|(_, role)| *role != scan_api::MarkerRole::Object)
+                        .map(|(m, _)| super::sources::point_key(m.position_mm)).collect();
+                    if pairs.iter().any(|&(r,m)| blocked.contains(&super::sources::point_key(if id == reference {r} else {m}))) {
+                        return Err("Only object markers can be used for alignment".into());
+                    }
+                }
+            }
             let ref_pts_pair: Vec<[f64; 3]> = pairs
                 .iter()
                 .map(|(r, _)| [r[0] as f64, r[1] as f64, r[2] as f64])
@@ -324,6 +336,9 @@ pub(super) fn handle_align_cmd(
             type MergeCloud = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>);
             let mut scan_data: Vec<MergeCloud> = Vec::with_capacity(sources.len());
             let mut merged_markers: Vec<DetectedMarker> = Vec::new();
+            use scan_api::MarkerRole::{Reference, Local, Object};
+            let mut merged_roles = Vec::new();
+            let mut tagged = false;
             let mut min_spacing = f32::INFINITY;
             let mut retained = Vec::new();
             // Node IDs and volume pointers can differ across branches and reloads.
@@ -394,15 +409,25 @@ pub(super) fn handle_align_cmd(
                     }
                 }
                 retained.extend(entries);
-                for m in &cloud.markers {
-                    let dup = merged_markers.iter().any(|existing| {
+                tagged |= store.has_marker_roles(id);
+                let (_, roles) = store.marker_roles(id, &cloud.markers);
+                for (m, role) in cloud.markers.iter().zip(roles) {
+                    let dup = merged_markers.iter().position(|existing| {
                         let dx = existing.position_mm[0] - m.position_mm[0];
                         let dy = existing.position_mm[1] - m.position_mm[1];
                         let dz = existing.position_mm[2] - m.position_mm[2];
                         dx * dx + dy * dy + dz * dz < 9.0
                     });
-                    if !dup {
+                    if let Some(i) = dup {
+                        // A coincident object pick cannot promote a fixture.
+                        merged_roles[i] = match (merged_roles[i], role) {
+                            (Reference, _) | (_, Reference) => Reference,
+                            (Local, _) | (_, Local) => Local,
+                            _ => Object,
+                        };
+                    } else {
                         merged_markers.push(*m);
+                        merged_roles.push(role);
                     }
                 }
                 scan_data.push((pts, nrms, cols));
@@ -498,6 +523,10 @@ pub(super) fn handle_align_cmd(
                     unique.push(entry);
                 }
             }
+            if tagged {
+                let mode = if merged_roles.contains(&Reference) { scan_api::MarkerMode::Hybrid } else { scan_api::MarkerMode::Local };
+                store.record_marker_roles(SceneNodeId(store.next_id), mode, &merged_markers, &merged_roles)?;
+            }
             let merged_id = store.alloc_id();
             store.merged_sources.insert(merged_id, Arc::new(unique));
             store.clouds.insert(
@@ -532,6 +561,9 @@ pub(super) fn handle_align_cmd(
                 transform: identity_mat4(),
             });
             state.active_node = Some(merged_id);
+            state.markers = store.clouds[&merged_id].markers.clone();
+            state.device.detected_markers = state.markers.len();
+            store.sync_marker_roles(state);
             store.retain_original(state, merged_id, false);
             state.device.total_points = state
                 .scene
@@ -582,16 +614,10 @@ fn extract_cloud_for_align(
     } else {
         multiscan::estimate_normals(&pts, 4.0)
     };
-    let markers: Vec<[f64; 3]> = cloud
-        .markers
-        .iter()
-        .map(|m| {
-            [
-                m.position_mm[0] as f64,
-                m.position_mm[1] as f64,
-                m.position_mm[2] as f64,
-            ]
-        })
+    let (_, roles) = store.marker_roles(id, &cloud.markers);
+    let markers: Vec<[f64; 3]> = cloud.markers.iter().zip(roles)
+        .filter(|(_, role)| *role == scan_api::MarkerRole::Object)
+        .map(|(m, _)| m.position_mm.map(f64::from))
         .collect();
     Ok((pts, nrms, markers))
 }

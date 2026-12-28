@@ -24,6 +24,15 @@ pub enum Design {
     Graphite,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsdMode {
+    Auto,
+    Fixed,
+    Disabled,
+}
+
+pub const SSD_GIB_RANGE: std::ops::RangeInclusive<u64> = 1..=65_536;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub render: DeviceChoice,
@@ -35,6 +44,8 @@ pub struct Preferences {
     pub floating_tools: bool,
     pub performance: u8,
     pub capture: CaptureProfile,
+    pub ssd_mode: SsdMode,
+    pub ssd_gib: u64,
     pub controls: Controls,
 }
 
@@ -50,12 +61,22 @@ impl Default for Preferences {
             floating_tools: false,
             performance: 0,
             capture: CaptureProfile::HighEnd,
+            ssd_mode: SsdMode::Fixed,
+            ssd_gib: 16,
             controls: Controls::default(),
         }
     }
 }
 
 impl Preferences {
+    pub(crate) fn ssd_limit_mib(&self) -> Option<u64> {
+        match self.ssd_mode {
+            SsdMode::Auto => None,
+            SsdMode::Fixed => Some(self.ssd_gib * 1024),
+            SsdMode::Disabled => Some(0),
+        }
+    }
+
     pub fn text<'a>(&self, de: &'a str, en: &'a str) -> &'a str {
         match self.language {
             Language::Deutsch => de,
@@ -95,6 +116,12 @@ impl Preferences {
                 }
                 ("floating_tools", "true") => prefs.floating_tools = true,
                 ("compact", v) => prefs.compact = v == "true",
+                ("ssd_mode", v) => prefs.ssd_mode = match v {
+                    "auto" => SsdMode::Auto,
+                    "disabled" => SsdMode::Disabled,
+                    _ => SsdMode::Fixed,
+                },
+                ("ssd_gib", v) => prefs.ssd_gib = v.parse().unwrap_or(prefs.ssd_gib),
                 ("capture", v) => prefs.capture = match v {
                     "classic" => CaptureProfile::Classic,
                     "laser-plus" => CaptureProfile::LaserPlus,
@@ -110,6 +137,7 @@ impl Preferences {
         if self.render == DeviceChoice::Cpu {
             self.render = DeviceChoice::Auto;
         }
+        self.ssd_gib = self.ssd_gib.clamp(*SSD_GIB_RANGE.start(), *SSD_GIB_RANGE.end());
         self.scale = if self.scale.is_nan() {
             1.0
         } else {
@@ -126,7 +154,7 @@ impl Preferences {
             Design::Graphite => "graphite",
         };
         format!(
-            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nfloating_tools={}\nperformance={}\ncapture={}\n{}",
+            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nfloating_tools={}\nperformance={}\ncapture={}\nssd_mode={}\nssd_gib={}\n{}",
             device_name(&prefs.render),
             device_name(&prefs.compute),
             prefs.text("de", "en"),
@@ -139,6 +167,12 @@ impl Preferences {
                 CaptureProfile::LaserPlus => "laser-plus",
                 CaptureProfile::HighEnd => "high-end",
             },
+            match prefs.ssd_mode {
+                SsdMode::Auto => "auto",
+                SsdMode::Fixed => "fixed",
+                SsdMode::Disabled => "disabled",
+            },
+            prefs.ssd_gib,
             prefs.controls.serialize(),
         )
     }
@@ -206,6 +240,29 @@ fn parse_device(value: &str) -> DeviceChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssd_modes_and_fixed_limit_survive_preferences_roundtrip() {
+        for mode in ["auto", "fixed", "disabled"] {
+            let prefs = Preferences::parse(&format!("ssd_mode={mode}\nssd_gib=37"));
+            let saved = prefs.serialize();
+            assert!(saved.lines().any(|line| line == format!("ssd_mode={mode}")));
+            assert!(saved.lines().any(|line| line == "ssd_gib=37"));
+            assert_eq!(Preferences::parse(&saved), prefs);
+        }
+    }
+
+    #[test]
+    fn ssd_startup_limits_are_bounded_and_in_mib() {
+        assert_eq!(Preferences::parse("language=en").ssd_limit_mib(), Some(16 * 1024));
+        assert_eq!(Preferences::parse("ssd_mode=auto").ssd_limit_mib(), None);
+        assert_eq!(Preferences::parse("ssd_mode=invalid").ssd_limit_mib(), Some(16 * 1024));
+        assert_eq!(Preferences::parse("ssd_mode=disabled").ssd_limit_mib(), Some(0));
+        for (value, gib) in [("invalid", 16), ("0", 1), ("37", 37), ("65537", 65_536)] {
+            let prefs = Preferences::parse(&format!("ssd_mode=fixed\nssd_gib={value}"));
+            assert_eq!(prefs.ssd_limit_mib(), Some(gib * 1024));
+        }
+    }
 
     #[test]
     fn controls_survive_preferences_roundtrip() {
@@ -286,6 +343,8 @@ mod tests {
             floating_tools: true,
             performance: 4,
             capture: CaptureProfile::Classic,
+            ssd_mode: SsdMode::Fixed,
+            ssd_gib: 65_536,
             controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),
         };
         prefs.save_to(&path).unwrap();
@@ -293,6 +352,7 @@ mod tests {
         fs::hard_link(&path, &old).unwrap();
         let first = prefs.clone();
         prefs.design = Design::Contrast;
+        prefs.ssd_mode = SsdMode::Disabled;
         prefs.compute = prefs.render.clone();
         prefs.save_to(&path).unwrap();
         assert_eq!(Preferences::load_from(&path), prefs);

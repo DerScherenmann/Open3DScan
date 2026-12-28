@@ -48,5 +48,6 @@ pub fn current_preview_profile() -> scan_api::preview_profile::Profile {
 
 pub use live::LiveScannerBackend;
 pub use mock::MockScannerBackend;
+pub use ops::clean_unused_recovery;
 pub use scan_api::*;
 pub use worker::WorkerBackend;
