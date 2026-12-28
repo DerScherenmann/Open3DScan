@@ -789,6 +789,16 @@ impl LiveScannerBackend {
         if let Err(e) = self.try_activate_discovered(dev) { self.report_error(e); }
     }
 
+    pub(super) fn finish_idle_fan(&mut self) {
+        if self.session.is_none() && self.recorder.is_none()
+            && !self.emitter_shutdown_unconfirmed && !self.state.device.laser_enabled
+            && let Some(fan) = self.quiet_fan.take()
+            && let Err(e) = fan.close_idle()
+        {
+            eprintln!("Raptor idle shutdown: {e}");
+        }
+    }
+
     fn restore_fan(&mut self) -> Result<(), String> {
         scan_driver::raptor_fan::QuietFan::release(&mut self.quiet_fan, false)
             .map_err(|e| format!("Raptor cooling: {e}"))
@@ -7001,6 +7011,9 @@ mod scheduling_tests {
         let id = found[0].info.id.clone();
         b.update_discovery(found, true);
         assert!(b.set_quiet_fan(&ScannerId("stale".into()), true).is_err());
+        // A passive Raptor selection can request quiet without starting capture.
+        assert!(b.set_quiet_fan(&id, true).unwrap_err().contains("Missing IR1"));
+        assert!(b.session.is_none());
         for state in [ScanSessionState::Scanning, ScanSessionState::Paused] {
             b.state.device.session_state = state;
             assert!(b.set_quiet_fan(&id, true).unwrap_err().contains("Stop scanning"));

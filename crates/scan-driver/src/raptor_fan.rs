@@ -123,6 +123,7 @@ fn idle(c: &OrbbecXuClient<'_>) -> io::Result<()> {
 struct Lease {
     xu: XuHandle,
     restored: AtomicBool,
+    leave_idle: AtomicBool,
 }
 
 impl Lease {
@@ -137,15 +138,24 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.leave_idle.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = self.restore() {
             eprintln!("Raptor cooling restore failed: {e}");
         }
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Stop {
+    Restore,
+    CloseIdle,
+}
+
 pub struct QuietFan {
     lease: Arc<Lease>,
-    stop: mpsc::Sender<()>,
+    stop: mpsc::Sender<Stop>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
 }
 
@@ -155,7 +165,8 @@ impl QuietFan {
         if slot.is_some() {
             return Err(io::Error::other("Restore the existing fan lease first"));
         }
-        if !raptor(dev) || dev.firmware_version != "1.5.9" {
+        // Passive discovery has no version. Verify on the pinned FD below, not at launch.
+        if !raptor(dev) || !matches!(dev.firmware_version.as_str(), "" | "—" | "1.5.9") {
             return Err(io::Error::other("Unsupported Raptor firmware"));
         }
         let ir = dev
@@ -165,22 +176,25 @@ impl QuietFan {
         verify_ir(dev, &xu)?;
         let c = OrbbecXuClient::new(&xu);
         if !c.get_struct(PROP_VERSION_INFO)?.starts_with(b"1.5.9\0") {
-            return Err(io::Error::other("Raptor changed"));
+            return Err(io::Error::other("Fan control requires Raptor firmware 1.5.9"));
         }
         idle(&c)?;
-        confirm(NORMAL, c.get_int(FAN))?;
-        Self::activate(xu, slot)
+        let mode = c.get_int(FAN)?;
+        if mode != QUIET {
+            confirm(NORMAL, Ok(mode))?;
+        }
+        Self::activate(xu, slot, mode == QUIET)
     }
 
-    fn activate(xu: XuHandle, slot: &mut Option<Self>) -> io::Result<()> {
+    fn activate(xu: XuHandle, slot: &mut Option<Self>, already_quiet: bool) -> io::Result<()> {
         let (stop, rx) = mpsc::channel();
         // A failed SET/readback may already have changed the hardware.
         let fan = slot.insert(Self {
-            lease: Arc::new(Lease { xu, restored: AtomicBool::new(false) }),
+            lease: Arc::new(Lease { xu, restored: AtomicBool::new(false), leave_idle: AtomicBool::new(false) }),
             stop,
             worker: None,
         });
-        if let Err(start) = fan.enable_and_monitor(rx) {
+        if let Err(start) = fan.enable_and_monitor(rx, already_quiet) {
             if let Err(restore) = Self::release(slot, false) {
                 return Err(io::Error::other(format!("{start}; restore failed: {restore}")));
             }
@@ -189,24 +203,35 @@ impl QuietFan {
         Ok(())
     }
 
-    fn enable_and_monitor(&mut self, rx: mpsc::Receiver<()>) -> io::Result<()> {
+    fn enable_and_monitor(&mut self, rx: mpsc::Receiver<Stop>, already_quiet: bool) -> io::Result<()> {
         let lease = Arc::clone(&self.lease);
-        set(&OrbbecXuClient::new(&lease.xu), QUIET)?;
+        if !already_quiet {
+            set(&OrbbecXuClient::new(&lease.xu), QUIET)?;
+        }
         let worker = thread::Builder::new()
             .name("raptor-idle".into())
             .spawn(move || {
                 let c = OrbbecXuClient::new(&lease.xu);
                 let result = (|| {
-                    while let Err(mpsc::RecvTimeoutError::Timeout) =
-                        rx.recv_timeout(Duration::from_secs(2))
-                    {
+                    loop {
+                        match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok(Stop::CloseIdle) => {
+                                confirm(QUIET, c.get_int(FAN))?;
+                                idle(&c)?;
+                                lease.leave_idle.store(true, Ordering::Release);
+                                return Ok(());
+                            }
+                            Ok(Stop::Restore) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
                         confirm(QUIET, c.get_int(FAN))?;
                         idle(&c)?;
                     }
-                    Ok(())
                 })();
                 // Return the restore failure to the UI; Drop is a fallback on unwinding.
-                lease.restore()?;
+                if !lease.leave_idle.load(Ordering::Acquire) {
+                    lease.restore()?;
+                }
                 result
             })?;
         self.worker = Some(worker);
@@ -233,11 +258,23 @@ impl QuietFan {
     }
 
     pub fn restore(&mut self) -> io::Result<()> {
+        self.finish(Stop::Restore)
+    }
+
+    /// Only a confirmed, manually selected idle mode survives normal app exit.
+    pub fn close_idle(mut self) -> io::Result<()> {
+        self.finish(Stop::CloseIdle)
+    }
+
+    fn finish(&mut self, reason: Stop) -> io::Result<()> {
         if let Some(worker) = self.worker.take() {
-            let _ = self.stop.send(());
+            let _ = self.stop.send(reason);
             worker
                 .join()
                 .map_err(|_| io::Error::other("Raptor cooling worker failed"))??;
+            if self.lease.leave_idle.load(Ordering::Acquire) {
+                return Ok(());
+            }
         }
         self.lease.restore()
     }
@@ -255,13 +292,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_ui_stops_monitor_without_requesting_normal_mode() {
+        let (stop, rx) = mpsc::channel();
+        let lease = Arc::new(Lease {
+            xu: XuHandle::open(Path::new("/dev/null")).unwrap(),
+            restored: AtomicBool::new(false),
+            leave_idle: AtomicBool::new(false),
+        });
+        let observed = lease.clone();
+        let worker = thread::spawn(move || {
+            assert_eq!(rx.recv().unwrap(), Stop::CloseIdle);
+            observed.leave_idle.store(true, Ordering::Release);
+            Ok(())
+        });
+        let fan = QuietFan { lease: lease.clone(), stop, worker: Some(worker) };
+        fan.close_idle().unwrap();
+        assert!(!lease.restored.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&lease), 1);
+    }
+
+    #[test]
     fn activation_and_rollback_failure_keep_selection_locked_until_disconnect() {
         let path = std::env::temp_dir().join(format!("fan-start-{}", std::process::id()));
         fs::File::create_new(&path).unwrap();
         let xu = XuHandle::open(&path).unwrap();
         fs::remove_file(path).unwrap();
         let mut slot = None;
-        let err = QuietFan::activate(xu, &mut slot).unwrap_err();
+        let err = QuietFan::activate(xu, &mut slot, false).unwrap_err();
         assert!(err.to_string().contains("restore failed"));
         let fan = slot.as_ref().unwrap();
         assert!(!fan.restored() && !fan.finished());
@@ -281,7 +338,7 @@ mod tests {
         let xu = XuHandle::open(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(xu.device_number().is_err());
-        let lease = Arc::new(Lease { xu, restored: AtomicBool::new(false) });
+        let lease = Arc::new(Lease { xu, restored: AtomicBool::new(false), leave_idle: AtomicBool::new(false) });
         let worker_lease = Arc::clone(&lease);
         let mut fan = QuietFan {
             lease,

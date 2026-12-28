@@ -588,15 +588,15 @@ impl ScanPanel {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
                 }
                 if ready && dev.connected && dev.driver_id == "creality-raptor"
-                    && (dev.quiet_fan || dev.firmware_version == "1.5.9")
+                    && (dev.quiet_fan || matches!(dev.firmware_version.as_str(), "" | "—" | "1.5.9"))
                     && let Some(scanner) = &dev.active_scanner_id
                 {
                     let label = if dev.quiet_fan { tr(de, "Lüfter ein", "Enable fan") }
                         else { tr(de, "Lüfter aus", "Quiet fan") };
                     let enabled = ctx.snap.active_job.is_none() && !ctx.snap.recording_raw && !dev.laser_enabled;
                     if ui.add_enabled(enabled, egui::Button::new(label).corner_radius(8.))
-                        .on_hover_text(tr(de, "Nur im Leerlauf. Vor dem Scan und beim Beenden wird Modus 2 wiederhergestellt.",
-                            "Idle only. Restore mode 2 before scanning and on exit."))
+                        .on_hover_text(tr(de, "Im Leerlauf bleibt der ausgeschaltete Lüfter beim Schließen aus. Danach keine Temperaturüberwachung. Open3DScan schaltet die Kühlung vor dem Scan ein.",
+                            "In idle mode the fan stays off on exit. Temperature monitoring ends. Open3DScan enables cooling before scanning."))
                         .clicked()
                     {
                         ctx.commands.push(UiCommand::Capture(CaptureCmd::SetQuietFan {
@@ -2287,7 +2287,8 @@ mod profile_sync_tests {
             snap.device.connected = true;
             snap.device.waiting_for_stereo = waiting;
             snap.device.driver_id = "creality-raptor".into();
-            snap.device.firmware_version = "1.5.9".into();
+            // Passive discovery has no firmware result until the first explicit action.
+            snap.device.firmware_version = if button == "Lüfter aus" { "—" } else { "1.5.9" }.into();
             snap.device.quiet_fan = button == "Lüfter ein";
             snap.device.active_scanner_id = Some(scan_api::ScannerId("test".into()));
             if button.starts_with("Starttaste deaktivieren") {
