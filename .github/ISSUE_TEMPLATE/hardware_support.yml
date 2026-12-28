@@ -1,0 +1,94 @@
+name: Hardware Support / Scanner Trace
+description: Submit read-only USB/V4L2/HID discovery output to add or verify support for a 3D scanner.
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Open3DScan only verifies hardware profiles after testing on real devices. Read-only discovery traces help move untested profiles from `verified = false` to `verified = true` or add new `ScannerDriver` implementations.
+
+        **Safety rules:**
+        - Run **read-only** discovery commands only (`lsusb -v`, `v4l2-ctl`, `scan-cli survey`, `scan-cli info`).
+        - Do **not** run firmware update, EEPROM write, or DFU commands.
+        - Do **not** attach proprietary DLLs, decompiled code, shaders, or vendor installers.
+
+  - type: dropdown
+    id: scanner
+    attributes:
+      label: Scanner Model
+      options:
+        - CR-Scan Raptor (1st Gen, 2bc5:06a8) [verified]
+        - CR-Scan Raptor Pro (2bc5:0c03) [untested]
+        - CR-Scan Raptor X (2bc5:0c00) [untested]
+        - CR-Scan Raptor Pro Max (2bc5:0c11) [untested]
+        - CR-Scan Raptor Pika (2bc5:0c0b) [untested]
+        - CR-Scan Otter (2bc5:06da) [untested]
+        - CR-Scan Otter Lite (2bc5:0c04 / 0c09) [untested]
+        - CR-Scan Ferret / Ferret Pro (2bc5:069c / 06a1) [untested]
+        - Creality Sermoon S1 (2bc5:0c06) [untested]
+        - Creality Sermoon X1 (2bc5:0c05) [untested]
+        - Creality Sermoon P1 / P1S (2bc5:0c08 / 0c0d) [untested]
+        - Creality M1 Ultra (2bc5:0c10) [untested]
+        - Other non-Orbbec / unlisted scanner
+    validations:
+      required: true
+
+  - type: input
+    id: vid_pid
+    attributes:
+      label: USB Vendor:Product ID (VID:PID)
+      description: From `lsusb` output.
+      placeholder: e.g. 2bc5:0c03
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware / Hardware Version (if known)
+      placeholder: e.g. from `cargo run -p scan-cli -- info`
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host Environment
+      placeholder: |
+        - OS / Distro:
+        - Kernel (`uname -r`):
+        - USB port (USB 2.0 / 3.0 / direct / hub):
+        - Open3DScan version / commit:
+    validations:
+      required: true
+
+  - type: textarea
+    id: survey_output
+    attributes:
+      label: "`scan-cli survey` / `scan-cli info` Output"
+      description: Paste output from `cargo run -p scan-cli -- survey` and (if supported) `info`.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: usb_v4l2
+    attributes:
+      label: "`lsusb -v` & `v4l2-ctl` Output"
+      description: Paste descriptors for the scanner device (redact serial numbers if you prefer). Use `<details>` or attach as a `.txt` / `.md` file if very long.
+      render: shell
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Observed Behavior & Willingness to Test
+      description: Note what worked (discovery, video nodes, IMU, XU queries), what failed, and whether you can test follow-up PRs on this hardware.
+
+  - type: checkboxes
+    id: safety_checks
+    attributes:
+      label: Clean-Room & Safety Confirmation
+      options:
+        - label: Output is from read-only inspection only (no firmware/EEPROM/DFU writes performed).
+          required: true
+        - label: No proprietary source code, DLLs, shaders, or vendor installers are included.
+          required: true

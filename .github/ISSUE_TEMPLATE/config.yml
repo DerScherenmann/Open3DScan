@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Hardware & USB/V4L2 Topology
+    url: https://github.com/DerScherenmann/Open3DScan/blob/main/docs/hardware/raptor-usb-v4l2.md
+    about: Linux USB, V4L2, and HID topology documentation for the CR-Scan Raptor.
+  - name: Device Profiles & Work-Mode Discovery
+    url: https://github.com/DerScherenmann/Open3DScan/blob/main/docs/protocol/orbbec-device-profiles.md
+    about: Documentation for adding or verifying scanner profiles in crates/scan-driver/profiles/.
