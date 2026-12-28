@@ -54,7 +54,13 @@ fn cold_blocks_are_private_and_lossless() {
     drop(source);
     assert!(crate::ssd::reserve(1).is_none());
     drop(branch);
-    assert!(crate::ssd::reserve(limit).is_some());
+    // is_mapped() observes publication, not the writer dropping its last Arc.
+    // Require the full quota back, but allow that batch to finish unwinding.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::ssd::reserve(limit).is_none() {
+        assert!(std::time::Instant::now() < deadline, "cold batch retained SSD quota");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     std::fs::remove_dir(dir).unwrap();
 }
 
