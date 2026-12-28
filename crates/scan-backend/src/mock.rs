@@ -12,7 +12,7 @@ use scan_api::{
     AppStateSnapshot, BackendEvent, CameraPreviewFrame, CaptureCmd, DetectedMarker, DeviceStatus,
     LaserLineSegment, LogEntry, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera, ScanMode,
     ScanSessionState, ScannerBackend, SceneCmd, SceneNode, SceneNodeId, SceneNodeKind,
-    TrackingHealth, TrackingMode, UiCommand,
+    TrackingHealth, TrackingMode, UiCommand, MarkerMode, MarkerRole,
 };
 use scan_slam::evaluate_distance_z;
 
@@ -25,6 +25,8 @@ use super::ops::{
 pub struct MockScannerBackend {
     state: AppStateSnapshot,
     events: Vec<BackendEvent>,
+    initial_demo: Option<SceneNodeId>,
+    marker_setup: super::live::scan_markers::MarkerSetup,
     store: SceneStore,
     ir1_preview: CameraPreviewFrame,
     ir2_preview: CameraPreviewFrame,
@@ -77,6 +79,8 @@ impl MockScannerBackend {
                 ..Default::default()
             },
             events: Vec::new(),
+            initial_demo: None,
+            marker_setup: Default::default(),
             store: SceneStore::new(),
             ir1_preview: make_laser_preview(320, 200, 0.0),
             ir2_preview: make_laser_preview(320, 200, 0.4),
@@ -97,11 +101,29 @@ impl MockScannerBackend {
         d.active_scanner_id = Some(info.id.clone());
         super::live::apply_initial_profile(&mut backend.state, &mut backend.events, &info);
         backend.state.available_scanners.push(info);
-        backend.seed_demo_scene();
+        backend.seed_demo_scene().expect("initial local demo scene");
+        backend.initial_demo = backend.state.active_node;
         backend
     }
 
-    fn seed_demo_scene(&mut self) {
+    fn begin_demo_scan(&mut self) -> Result<(), String> {
+        if self.state.device.session_state != ScanSessionState::Ready { return Ok(()); }
+        let mode = self.state.marker_mode;
+        if mode != MarkerMode::Local && self.state.device.tracking_mode != TrackingMode::Marker {
+            return Err("Select marker tracking first".into());
+        }
+        // The pre-seeded demo is the first local session, never a reusable
+        // destination. Subsequent scans each own a new cloud.
+        if mode != MarkerMode::Local || self.state.project_epoch != 0
+            || self.initial_demo.is_none() || self.initial_demo != self.state.active_node
+        {
+            self.seed_demo_scene()?;
+        }
+        self.initial_demo = None;
+        Ok(())
+    }
+
+    fn seed_demo_scene(&mut self) -> Result<(), String> {
         // Seed a synthetic scanned hemisphere + floor ring (~4,800 points, 80 mm radius)
         let cloud_id = self.store.alloc_id();
         let mut positions = Vec::new();
@@ -129,7 +151,23 @@ impl MockScannerBackend {
         }
 
         let count = positions.len();
-        let demo_markers = make_demo_markers(275.0);
+        let mode = self.state.marker_mode;
+        let mut demo_markers = if mode == MarkerMode::Local { Vec::new() } else { self.marker_setup.mock_references() };
+        let mut roles = vec![MarkerRole::Reference; demo_markers.len()];
+        if mode != MarkerMode::Reference {
+            let mut local = make_demo_markers(275.0);
+            if mode == MarkerMode::Hybrid {
+                // Simulate an object above the empty turntable.
+                for marker in &mut local { marker.position_mm[1] += 100.; }
+            }
+            demo_markers.extend(local);
+            roles.resize(demo_markers.len(), if mode == MarkerMode::Local { MarkerRole::Object } else { MarkerRole::Local });
+        }
+        if mode != MarkerMode::Local {
+            self.store.record_marker_roles(cloud_id, mode, &demo_markers, &roles)?;
+        }
+        self.state.scan_marker_mode = mode;
+        self.state.marker_roles = roles;
         self.store.clouds.insert(
             cloud_id,
             Arc::new(PointCloudBuffer {
@@ -148,7 +186,7 @@ impl MockScannerBackend {
         self.state.device.total_points = count;
         self.state.scene.push(SceneNode {
             id: cloud_id,
-            name: "Scan_01_BlueLaser".into(),
+            name: format!("Scan_{:02}_BlueLaser", self.state.scene.len() + 1),
             kind: SceneNodeKind::PointCloud,
             visible: true,
             locked: false,
@@ -161,6 +199,7 @@ impl MockScannerBackend {
         self.state.markers = demo_markers;
         self.state.device.detected_markers = self.state.markers.len();
         self.store.retain_original(&mut self.state, cloud_id, true);
+        Ok(())
     }
 
     /// Drive the real AE controller from a synthetic scene-brightness signal so the
@@ -205,7 +244,9 @@ impl ScannerBackend for MockScannerBackend {
             let telem = evaluate_distance_z(&samples);
             self.state.device.working_distance_mm = telem.median_mm;
             self.state.device.distance_histogram = telem.histogram;
-            self.state.markers = make_demo_markers(center_z);
+            for (i, marker) in self.state.markers.iter_mut().enumerate() {
+                marker.distance_mm = (center_z + (i as f32 - 4.5) * 14.).clamp(110., 480.);
+            }
             self.state.device.detected_markers = self.state.markers.len();
             self.state.device.tracking_health = if center_z < 145.0 || center_z > 410.0 {
                 TrackingHealth::Lost
@@ -227,6 +268,7 @@ impl ScannerBackend for MockScannerBackend {
 
     fn snapshot(&self) -> AppStateSnapshot {
         let mut s = self.state.clone();
+        self.store.sync_marker_roles(&mut s);
         for (&node, log) in &self.store.timelines {
             if let Ok(t) = log.lock() && t.cursor > 0 {
                 s.timelines.push(scan_api::ScanTimeline {
@@ -242,6 +284,7 @@ impl ScannerBackend for MockScannerBackend {
     }
 
     fn send(&mut self, cmd: UiCommand) -> Result<(), String> {
+        super::live::scan_markers::guard_marker_command(&self.state, &cmd, false)?;
         match cmd {
             UiCommand::Capture(c) => match c {
                 CaptureCmd::RefreshPresence | CaptureCmd::RefreshDevice => {
@@ -383,6 +426,7 @@ impl ScannerBackend for MockScannerBackend {
                     return Err("Timeline requires a recorded live marker scan".into());
                 }
                 CaptureCmd::StartScan => {
+                    self.begin_demo_scan()?;
                     self.state.device.session_state = ScanSessionState::Scanning;
                     self.state.device.laser_enabled =
                         self.state.device.scan_mode == ScanMode::BlueLaser7Line;
@@ -404,6 +448,7 @@ impl ScannerBackend for MockScannerBackend {
                         self.state.device.session_state = ScanSessionState::Paused;
                         self.state.device.laser_enabled = false;
                     } else {
+                        self.begin_demo_scan()?;
                         self.state.device.session_state = ScanSessionState::Scanning;
                         self.state.device.laser_enabled =
                             self.state.device.scan_mode == ScanMode::BlueLaser7Line;
@@ -447,36 +492,35 @@ impl ScannerBackend for MockScannerBackend {
                         "Board calibration wizard started (mock)",
                     );
                 }
+                CaptureCmd::SetMarkerMode(mode) => self.marker_setup.set_mode(&mut self.state, mode)?,
+                CaptureCmd::SetMarkerRole { epoch, node, expected, indices, role } => {
+                    self.store.set_marker_role(&mut self.state, &mut self.events,
+                        epoch, node, &expected, indices, role)?;
+                }
                 CaptureCmd::SaveGlobalMarkers(path) => {
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        format!("Saved mock global markers -> {}", path.display()),
-                    );
+                    self.store.save_marker_setup(&self.state, &path)?;
+                    push_log(&mut self.state, &mut self.events, LogLevel::Info,
+                        format!("Saved global markers -> {}", path.display()));
                 }
                 CaptureCmd::LoadGlobalMarkers(path) => {
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        format!("Loaded mock global markers <- {}", path.display()),
-                    );
+                    self.marker_setup.load(&mut self.state, &path)?;
+                    push_log(&mut self.state, &mut self.events, LogLevel::Info,
+                        format!("Loaded global markers <- {}", path.display()));
                 }
                 CaptureCmd::ClearGlobalMarkers => {
-                    self.state.markers.clear();
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        "Cleared mock global marker map",
-                    );
+                    self.marker_setup.clear(&mut self.state);
+                    push_log(&mut self.state, &mut self.events, LogLevel::Info, "Cleared marker setup");
                 }
                 CaptureCmd::SetIdleButtonsSuspended(_) | CaptureCmd::ListenForStart(_)
                 | CaptureCmd::CancelStartListener => {}
             },
             UiCommand::Scene(s) => match s {
-                SceneCmd::SelectNode(id) => self.state.active_node = id,
+                SceneCmd::SelectNode(id) => {
+                    self.state.active_node = id;
+                    if self.state.device.session_state == ScanSessionState::Ready {
+                        self.store.select_scan_markers(&mut self.state);
+                    }
+                }
                 SceneCmd::SelectArchivedVariant(selection) => {
                     self.store.select_archived_variant(&mut self.state, selection)?;
                 }

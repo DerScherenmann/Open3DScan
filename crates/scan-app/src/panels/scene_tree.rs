@@ -255,9 +255,16 @@ impl SceneTreePanel {
             }
 
             ui.add_space(4.0);
+            let height = ui.available_height() * 0.4;
+            let limit = if scan.is_some() {
+                height.clamp(48.0, 280.0)
+            } else {
+                height.clamp(172.0, 360.0)
+            };
             egui::ScrollArea::vertical()
                 .id_salt("scene_tree_scroll")
-                .max_height((ui.available_height() * 0.4).clamp(172.0, 360.0))
+                .min_scrolled_height(48.0)
+                .max_height(limit)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (kind, title) in [

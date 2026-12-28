@@ -3,6 +3,8 @@
 
 mod hybrid;
 mod quality;
+#[cfg(test)]
+mod turntable;
 pub use hybrid::HybridReference;
 pub use quality::MarkerQuality;
 use crate::math::{
@@ -946,6 +948,8 @@ pub struct GlobalMarkerMap {
     /// replace a healthy lock.
     rms_ema: Option<f64>,
     excluded_world: Vec<[f64; 3]>,
+    growth_disabled: bool,
+    references: Vec<bool>,
     pending: Vec<PendingMarker>,
     bundle_keyframes: Vec<MarkerKeyframe>,
 }
@@ -963,6 +967,7 @@ impl GlobalMarkerMap {
         self.view_dirs_world.clear();
         self.diameters_world.clear();
         self.obs_counts.clear();
+        self.references.clear();
         self.trust.clear();
         self.evidence.clear();
         self.frame_pairs.clear();
@@ -1024,6 +1029,7 @@ impl GlobalMarkerMap {
         }
         self.frame_pairs.clear();
         self.evidence.resize_with(self.len(), quality::Evidence::default);
+        self.references.resize(self.len(), false);
         for &i in dead.iter().rev() {
             self.evidence.remove(i);
             self.markers_world.remove(i);
@@ -1031,6 +1037,7 @@ impl GlobalMarkerMap {
             self.view_dirs_world.remove(i);
             self.diameters_world.remove(i);
             self.obs_counts.remove(i);
+            self.references.remove(i);
             self.trust.remove(i);
         }
         for kf in &mut self.bundle_keyframes {
@@ -1214,6 +1221,26 @@ impl GlobalMarkerMap {
         self.markers_world.is_empty()
     }
 
+    /// Provenance, independent of both frozen coordinates and relocalization trust.
+    pub fn is_reference(&self, index: usize) -> bool {
+        self.references.get(index).copied().unwrap_or(false)
+    }
+
+    pub fn set_reference(&mut self, index: usize, value: bool) {
+        if index < self.len() {
+            self.references.resize(self.len(), false);
+            self.references[index] = value;
+        }
+    }
+
+    /// Disable both bootstrap and incremental registration without disabling localization.
+    pub fn set_growth_enabled(&mut self, enabled: bool) {
+        self.growth_disabled = !enabled;
+        if !enabled {
+            self.clear_pending();
+        }
+    }
+
     pub fn clear_pending(&mut self) {
         self.pending.clear();
     }
@@ -1251,6 +1278,7 @@ impl GlobalMarkerMap {
         self.view_dirs_world.push(normal);
         self.diameters_world.push(diameter);
         self.obs_counts.push(u32::MAX);
+        self.set_reference(self.len() - 1, true);
         self.trust.push(1.0);
     }
 
@@ -1259,24 +1287,36 @@ impl GlobalMarkerMap {
     pub fn load_from_file(path: &std::path::Path) -> std::io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let mut map = Self::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+        for (i, line) in text.lines().enumerate() {
+            let row = line.split('#').next().unwrap_or_default().trim();
+            if row.is_empty() {
                 continue;
             }
-            let vals: Vec<f64> = trimmed
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f64>().ok())
-                .collect();
-            if vals.len() >= 3 {
-                let n = if vals.len() >= 6 {
-                    normalize([vals[3], vals[4], vals[5]])
-                } else {
-                    [0.0, 0.0, -1.0]
-                };
-                let d = vals.get(6).copied().filter(|v| *v > 0.5).unwrap_or(6.0);
-                map.insert_frozen([vals[0], vals[1], vals[2]], n, d);
+            let invalid = || std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid global marker on line {}", i + 1),
+            );
+            let vals = row.split_whitespace()
+                .map(str::parse::<f64>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid())?;
+            if !matches!(vals.len(), 3 | 6 | 7) || !vals.iter().all(|v| v.is_finite()) {
+                return Err(invalid());
             }
+            let position = [vals[0], vals[1], vals[2]];
+            let normal = if vals.len() >= 6 {
+                [vals[3], vals[4], vals[5]]
+            } else {
+                [0.0, 0.0, -1.0]
+            };
+            let diameter = vals.get(6).copied().unwrap_or(6.0);
+            let length = norm(normal);
+            if !length.is_finite() || length < 1e-6 || diameter <= 0.5
+                || !norm(position).is_finite() || map.markers_world.contains(&position)
+            {
+                return Err(invalid());
+            }
+            map.insert_frozen(position, normalize(normal), diameter);
         }
         if map.is_empty() {
             return Err(std::io::Error::new(
@@ -2054,7 +2094,7 @@ impl GlobalMarkerMap {
         if self.markers_world.is_empty() {
             // Without anchors we cannot transform observations into the excluded
             // markers' world frame. Only reset may establish a new frame.
-            if !self.excluded_world.is_empty() {
+            if self.growth_disabled || !self.excluded_world.is_empty() {
                 self.pending.clear();
                 return None;
             }
@@ -2143,6 +2183,7 @@ impl GlobalMarkerMap {
                 })
                 .collect();
             self.obs_counts.resize(self.len(), 5);
+            self.references = vec![false; self.len()];
             self.trust = vec![1.0; self.len()];
             self.rms_ema = None;
             let seed_obs: Vec<(usize, [f64; 3])> = self
@@ -2222,8 +2263,9 @@ impl GlobalMarkerMap {
         // Allow registering new markers while panning into new areas (no >50% known-ratio gate)
         // as long as local tracking is tight and `required` known markers remain locked.
         let old_len = self.len();
+        let validated = tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required;
         let newly_added =
-            if tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required {
+            if validated && !self.growth_disabled {
                 self.register_new_markers(
                     obs_cam,
                     obs_diameters_mm,
@@ -2238,7 +2280,7 @@ impl GlobalMarkerMap {
         if newly_added > 0 {
             matched_indices.extend(old_len..self.len());
         }
-        if tracked_locally && rms_mm <= inlier_tol_mm.min(0.75) && matched_known >= required {
+        if validated {
             self.update_marker_trust(&pose, &matched_indices);
             self.observe_geometry(obs_cam, obs_diameters_mm, &pose, &matched_indices, inlier_tol_mm);
             let kf_obs: Vec<(usize, [f64; 3])> = obs_cam
@@ -2384,6 +2426,7 @@ impl GlobalMarkerMap {
                 self.view_dirs_world.push(view_dir);
                 self.diameters_world.push(next.diam_mm);
                 self.obs_counts.push(next.count);
+                self.references.resize(self.len(), false);
                 self.trust.push(1.0);
                 added += 1;
             } else if self.pending.len() < 256 {
@@ -2426,7 +2469,7 @@ impl GlobalMarkerMap {
 mod tests {
     use super::*;
 
-    const FIXTURE: [[f64; 3]; 5] = [
+    pub(super) const FIXTURE: [[f64; 3]; 5] = [
         [0.0, 0.0, 300.0],
         [40.0, 0.0, 310.0],
         [0.0, 55.0, 300.0],

@@ -13,6 +13,7 @@ mod features;
 mod goal_stress_tests;
 pub(crate) mod mesh;
 mod metrology;
+mod marker_roles;
 mod originals;
 #[cfg(test)]
 pub(crate) mod metrology_fit_tests;
@@ -330,6 +331,7 @@ impl SceneStore {
         self.volume_poses.remove(&id);
         self.merged_sources.remove(&id);
         self.timelines.remove(&id);
+        self.forget_marker_roles(id);
         // Result-owned rich archives are deleted with their geometry; legacy
         // source-owned scalar records remain readable when a source is removed.
         self.iterations.remove(&id);
@@ -452,6 +454,7 @@ impl SceneStore {
         state.markers = snap.markers;
         self.iterations = snap.iterations;
         self.branch_recipes = snap.branch_recipes;
+        self.sync_marker_roles(state);
         state.mesh_report = snap.mesh_report;
         state.mesh_report_node = snap.mesh_report_node;
         state.precision_history = snap.precision_history;
@@ -712,6 +715,7 @@ pub(crate) fn apply_pose_to_node(
         if state.active_node == Some(target) && !buf.markers.is_empty() {
             state.markers = buf.markers.clone();
         }
+        store.transform_marker_roles(target, pose);
         events.push(BackendEvent::NodeUpdated(target));
         return Ok(());
     }
@@ -741,7 +745,7 @@ mod tests {
     use super::*;
     use scan_api::{CoordAlignAction, DetectedMarker, SceneNode};
 
-    fn make_cloud_node(
+    pub(super) fn make_cloud_node(
         store: &mut SceneStore,
         state: &mut AppStateSnapshot,
         name: &str,

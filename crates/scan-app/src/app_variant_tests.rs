@@ -767,7 +767,15 @@ fn export_suppresses_marker_overlays_without_changing_preference() {
 }
 
 #[test]
-fn scan_marker_delete_is_scan_only() {
+fn scan_marker_commands_are_scan_only() {
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetMarkerMode(scan_api::MarkerMode::Local))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetMarkerRole {
+        node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
+        role: scan_api::MarkerRole::Object,
+    })));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::LoadGlobalMarkers("map".into()))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SaveGlobalMarkers("map".into()))));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)));
     assert!(transport(&UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
         node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
     })));

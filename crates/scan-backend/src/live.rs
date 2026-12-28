@@ -8,7 +8,7 @@
 //!   (when supported by the driver's capabilities).
 
 pub(crate) mod history;
-mod scan_markers;
+pub(crate) mod scan_markers;
 pub(crate) mod recovery;
 #[cfg(test)]
 mod history_tests;
@@ -25,7 +25,7 @@ use scan_api::{
     DetectedMarker, LaserLineSegment, LogLevel, MeshBuffer, PointCloudBuffer, PreviewCamera,
     ScanMode, ScanSessionState, ScannerBackend, ScannerButtonAction, ScannerCameraPose, ScannerId,
     SceneCmd, SceneNode, SceneNodeId, SceneNodeKind, TrackingHealth, TrackingMode, UiCommand,
-    MarkerDistanceAdvice, MeshCmd, TrackingIssue,
+    MarkerDistanceAdvice, MeshCmd, TrackingIssue, MarkerMode, MarkerRole,
 };
 use scan_cal::ScannerCalibration;
 use scan_cal::board::DetectedBlob;
@@ -179,8 +179,10 @@ pub struct LiveScannerBackend {
     idle_buttons_suspended: bool,
     session: Option<Box<dyn ScannerSession>>,
     calibration: Option<ScannerCalibration>,
+    marker_setup: scan_markers::MarkerSetup,
     marker_map: GlobalMarkerMap,
     marker_curvatures_cad: Vec<[f32; 3]>,
+    /// Fixed frame for a template or continuation, not a growth policy.
     marker_map_preloaded: bool,
     /// `elapsed_secs` of the most recent IR1 wrap detection; a marker map seeded AFTER
     /// this instant may have been built from wrapped frames.
@@ -275,6 +277,7 @@ pub struct LiveScannerBackend {
     adaptive_result_saved: bool,
     scan_used_adaptive: bool,
     final_surface: Option<(SceneNodeId, std::sync::mpsc::Receiver<FinalSurface>)>,
+    deferred_fatal_surface: Option<(u64, SceneNodeId)>,
     ir1_preview: Option<CameraPreviewFrame>,
     ir2_preview: Option<CameraPreviewFrame>,
     rgb_preview: Option<CameraPreviewFrame>,
@@ -366,6 +369,7 @@ impl LiveScannerBackend {
             idle_buttons_suspended: false,
             session: None,
             calibration: None,
+            marker_setup: Default::default(),
             marker_map: GlobalMarkerMap::new(),
             marker_curvatures_cad: Vec::new(),
             marker_map_preloaded: false,
@@ -446,6 +450,7 @@ impl LiveScannerBackend {
             adaptive_result_saved: false,
             scan_used_adaptive: false,
             final_surface: None,
+            deferred_fatal_surface: None,
             ir1_preview: None,
             ir2_preview: None,
             rgb_preview: None,
@@ -903,10 +908,22 @@ impl LiveScannerBackend {
             .map(|sp| sp.eye_mm)
             .unwrap_or([0.0, 0.0, -275.0]);
         self.state.markers.clear();
+        // Restored landmarks form a frozen prefix. Their manually assigned
+        // roles survive continuation; newly learned landmarks follow the mode.
+        let default_role = match self.state.scan_marker_mode {
+            MarkerMode::Local => MarkerRole::Object,
+            MarkerMode::Hybrid => MarkerRole::Local,
+            MarkerMode::Reference => MarkerRole::Reference,
+        };
+        if !self.resuming { self.state.marker_roles.clear(); }
+        self.state.marker_roles.resize(self.marker_map.len(), default_role);
         self.state
             .markers
             .reserve(self.marker_map.markers_world.len());
         for (i, m) in self.marker_map.markers_world.iter().enumerate() {
+            if self.marker_map.is_reference(i) {
+                self.state.marker_roles[i] = MarkerRole::Reference;
+            }
             let local = [m[0] - origin[0], -(m[1] - origin[1]), -(m[2] - origin[2])];
             let gw = mat3_mul_vec(&world_rot, local);
             let pos = [gw[0] as f32, gw[1] as f32, gw[2] as f32];
@@ -946,7 +963,7 @@ impl LiveScannerBackend {
     }
 
     /// Persist current `state.markers` onto the active scan's stored `PointCloudBuffer`.
-    /// Called only on low-frequency lifecycle transitions (stop / load markers), never per-tick,
+    /// Called only on low-frequency lifecycle transitions (stop / final surface), never per-tick,
     /// because `Arc::make_mut` would deep-clone the entire point cloud while UI holds a snapshot.
     fn sync_markers_to_active_cloud(&mut self) {
         if let Some(scan_id) = self.active_scan_node
@@ -1144,6 +1161,11 @@ impl LiveScannerBackend {
             return Ok(());
         }
 
+        if resume.is_none() && self.state.marker_mode != MarkerMode::Local
+            && (self.state.device.tracking_mode != TrackingMode::Marker || self.state.reference_count < 4)
+        {
+            return Err("Select marker tracking and load a marker setup first".into());
+        }
         let dev = self.probe_selected()?;
         let voxel_mm = match self.state.device.live_resolution {
             ResolutionMode::Fixed { voxel_mm } => voxel_mm,
@@ -1257,10 +1279,6 @@ impl LiveScannerBackend {
         self.closed_transport = (0, 0, 0, 0);
         self.state.device.ir1_missing_estimate = 0;
         self.map_seeded_at = None;
-        if !self.marker_map_preloaded {
-            self.marker_map.reset();
-            self.marker_curvatures_cad.clear();
-        }
         self.visible_marker_indices.clear();
         self.observed_marker_holes.clear();
         self.current_marker_pose = None;
@@ -1300,7 +1318,7 @@ impl LiveScannerBackend {
         self.gravity_rot = Pose3::identity().r;
         self.gravity_locked = false;
         self.latest_accel_cad = None;
-        self.scan_start_rot = self.marker_map_preloaded.then_some(Pose3::identity().r);
+        self.scan_start_rot = None;
         self.consecutive_reg_failures = 0;
         self.frames_without_distance = 0;
         self.world_origin_mm = if matches!(mode, ScanMode::NirStructuredLight | ScanMode::NirBinned)
@@ -1312,6 +1330,7 @@ impl LiveScannerBackend {
             Some(profile.quirks.world_origin_mm)
         };
 
+        self.deferred_fatal_surface = None;
         if let Some(p)=resume {
             let id=p.id;
             self.resume_setup(p);
@@ -1331,9 +1350,7 @@ impl LiveScannerBackend {
         }
         self.state.device.total_points = 0;
         self.state.device.detected_markers = 0;
-        if !self.marker_map_preloaded {
-            self.state.markers.clear();
-        }
+        self.begin_marker_scan();
 
         let scan_id = self.store.alloc_id();
         self.store.clouds.insert(
@@ -1548,7 +1565,7 @@ impl LiveScannerBackend {
         }
     }
 
-    fn clear_stream_preview_state(&mut self) {
+    fn clear_stream_preview_state(&mut self) -> Result<(), String> {
         self.clear_tracking_aids();
         self.finish_resume();
         self.state.device.waiting_for_stereo = false;
@@ -1563,15 +1580,41 @@ impl LiveScannerBackend {
         self.state.device.distance_histogram = [0.0; 16];
         self.state.device.detected_markers = 0;
         self.visible_marker_indices.clear();
+        if self.marker_map.is_empty() && self.active_scan_node.is_some() {
+            // Preview detections have no established world pose.
+            self.state.markers.clear();
+            self.state.marker_roles.clear();
+        }
         self.sync_persistent_markers_to_state();
+        // Preview clouds can already contain unsealed markers. Never expose them
+        // as legacy Object markers if the role recipe cannot be committed.
+        let mut result = Ok(());
+        if let Some(id) = self.active_scan_node
+            && !self.state.markers.is_empty()
+            && self.store.clouds.contains_key(&id)
+            && let Err(e) = self.store.record_marker_roles(
+                id, self.state.scan_marker_mode, &self.state.markers, &self.state.marker_roles,
+            )
+        {
+            self.marker_map.reset(); // normal fitting must not republish the rejected map
+            self.marker_map_preloaded = false;
+            self.state.markers.clear();
+            self.state.marker_roles.clear();
+            result = Err(format!("{e}; scan geometry retained without tracking markers"));
+        }
         self.sync_markers_to_active_cloud();
         if self.resuming {
+            if self.active_scan_node.is_none() {
+                // No integrated frames: discard the attempt's uncommitted additions.
+                self.store.select_scan_markers(&mut self.state);
+            }
             self.resuming=false;
             self.marker_map_preloaded=false;
             self.marker_map.reset();
         }
         self.state.laser_lines.clear();
         self.laser_profile.clear();
+        result
     }
 
     /// Toggle active scanning / emitters on physical Raptor Start/Pause button press.
@@ -2015,6 +2058,12 @@ impl LiveScannerBackend {
     }
 
     fn send_inner(&mut self, cmd: UiCommand) -> Result<(), String> {
+        scan_markers::guard_marker_command(
+            &self.state, &cmd,
+            self.session.is_some() || self.recorder.is_some() || self.resuming
+                || self.pending_resume.is_some() || self.final_surface.is_some()
+                || self.capture_finish.is_some() || self.emitter_shutdown_unconfirmed,
+        )?;
         if matches!(cmd, UiCommand::Mesh(MeshCmd::CancelJob)) {
             return self.mesh_jobs.cancel().then_some(()).ok_or_else(|| "No mesh job running".into());
         }
@@ -2025,7 +2074,7 @@ impl LiveScannerBackend {
                 | SceneCmd::SetSelectionTool(_) | SceneCmd::SetShadingMode(_))) {
             return Err("A mesh job is already running".into());
         }
-        if self.resuming && matches!(cmd, UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(_) | CaptureCmd::ClearGlobalMarkers | CaptureCmd::SetTrackingMode(_))) {
+        if self.resuming && matches!(cmd, UiCommand::Capture(CaptureCmd::SetTrackingMode(_))) {
             return Err("Markerbezug beim Fortsetzen gesperrt".into());
         }
         if (self.resuming || self.final_surface.is_some()) && matches!(cmd,UiCommand::Edit(_) | UiCommand::Scene(SceneCmd::Undo | SceneCmd::Redo | SceneCmd::DeleteNode(_))) {
@@ -2272,12 +2321,23 @@ impl LiveScannerBackend {
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,
                 CaptureCmd::ToggleScan => self.toggle_physical_start_pause(),
-                CaptureCmd::StopScan if self.session.is_none() && self.recorder.is_none()
-                    && !self.emitter_shutdown_unconfirmed
-                    && self.active_scan_node.is_some_and(|id|self.store.timelines.contains_key(&id))
-                    && matches!(self.state.device.session_state,ScanSessionState::Ready|ScanSessionState::Disconnected) => { self.idle_hid = None; }
                 CaptureCmd::StopScan => {
                     self.idle_hid = None;
+                    let finishing_scan = self.session.is_some() || self.resuming
+                        || matches!(self.state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused);
+                    if !finishing_scan {
+                        // Fatal fixed-grid capture already sealed its markers. Only
+                        // drain its outstanding extraction once, never reseal on idle Stop.
+                        if let Some((epoch, id)) = self.deferred_fatal_surface.take()
+                            && epoch == self.state.project_epoch && self.active_scan_node == Some(id)
+                            && self.store.clouds.contains_key(&id)
+                        {
+                            self.publish_surface();
+                        }
+                        if self.recorder.is_none() && !self.emitter_shutdown_unconfirmed {
+                            return Ok(());
+                        }
+                    }
                     if self.session.is_some() || self.recorder.is_some() {
                         self.recovery.mark_dirty();
                     }
@@ -2295,9 +2355,14 @@ impl LiveScannerBackend {
                         sess.set_record_sink(None);
                     }
                     if let Err(e) = self.finish_recording(self.async_capture_finish) { result = Err(e); }
-                    self.finish_resume();
-                    self.publish_surface();
-                    self.clear_stream_preview_state();
+                    if finishing_scan {
+                        self.finish_resume();
+                        self.publish_surface();
+                        if let Err(e) = self.clear_stream_preview_state() {
+                            self.report_error(e.clone());
+                            result = result.and(Err(e));
+                        }
+                    }
                     self.state.device.detail_active = false;
                     self.state.device.session_state = if self.device.is_some() {
                         ScanSessionState::Ready
@@ -2350,66 +2415,24 @@ impl LiveScannerBackend {
                         "Board calibration ready",
                     );
                 }
+                CaptureCmd::SetMarkerMode(mode) => self.marker_setup.set_mode(&mut self.state, mode)?,
+                CaptureCmd::SetMarkerRole { epoch, node, expected, indices, role } => {
+                    self.store.set_marker_role(&mut self.state, &mut self.events,
+                        epoch, node, &expected, indices, role)?;
+                }
                 CaptureCmd::SaveGlobalMarkers(path) => {
-                    if self.marker_map.is_empty() {
-                        return Err("No scanned markers in GlobalMarkerMap to save".into());
-                    }
-                    self.marker_map
-                        .save_to_file(&path)
-                        .map_err(|e| format!("Save global markers failed: {e}"))?;
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        format!(
-                            "Saved {} global markers -> {}",
-                            self.marker_map.len(),
-                            path.display()
-                        ),
-                    );
+                    self.store.save_marker_setup(&self.state, &path)?;
+                    push_log(&mut self.state, &mut self.events, LogLevel::Info,
+                        format!("Saved global markers -> {}", path.display()));
                 }
                 CaptureCmd::LoadGlobalMarkers(path) => {
-                    let loaded = GlobalMarkerMap::load_from_file(&path)
-                        .map_err(|e| format!("Load global markers failed: {e}"))?;
-                    let count = loaded.len();
-                    self.marker_map = loaded;
-                    self.clear_tracking_aids();
-                    self.marker_curvatures_cad = vec![[0.0; 3]; count];
-                    self.marker_map_preloaded = true;
-                    self.visible_marker_indices.clear();
-                    self.current_marker_pose = None;
-                    self.registration.clear_pose();
-                    if self.world_origin_mm.is_none() {
-                        self.world_origin_mm = Some([66.8, 0.0, 275.0]);
-                    }
-                    self.sync_persistent_markers_to_state();
-                    self.sync_markers_to_active_cloud();
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        format!("Loaded {count} frozen global markers <- {}", path.display()),
-                    );
+                    self.marker_setup.load(&mut self.state, &path)?;
+                    push_log(&mut self.state, &mut self.events, LogLevel::Info,
+                        format!("Loaded global markers <- {}", path.display()));
                 }
                 CaptureCmd::ClearGlobalMarkers => {
-                    self.clear_tracking_aids();
-                    let prev_count = self.marker_map.len();
-                    self.marker_map.reset();
-                    self.marker_curvatures_cad.clear();
-                    self.marker_map_preloaded = false;
-                    self.visible_marker_indices.clear();
-                    self.observed_marker_holes.clear();
-                    self.current_marker_pose = None;
-                    self.reloc.reset();
-                    self.registration.clear_pose();
-                    self.sync_persistent_markers_to_state();
-                    self.sync_markers_to_active_cloud();
-                    push_log(
-                        &mut self.state,
-                        &mut self.events,
-                        LogLevel::Info,
-                        format!("Cleared global marker map ({prev_count} markers removed)"),
-                    );
+                    self.marker_setup.clear(&mut self.state);
+                    push_log(&mut self.state, &mut self.events, LogLevel::Info, "Cleared marker setup");
                 }
                 CaptureCmd::SetIdleButtonsSuspended(suspended) => {
                     self.idle_buttons_suspended = suspended;
@@ -2419,7 +2442,12 @@ impl LiveScannerBackend {
                 }
             },
             UiCommand::Scene(s) => match s {
-                SceneCmd::SelectNode(id) => self.state.active_node = id,
+                SceneCmd::SelectNode(id) => {
+                    self.state.active_node = id;
+                    if self.session.is_none() && self.final_surface.is_none() {
+                        self.store.select_scan_markers(&mut self.state);
+                    }
+                }
                 SceneCmd::SelectArchivedVariant(selection) => {
                     self.store.select_archived_variant(&mut self.state, selection)?;
                 }
@@ -2663,7 +2691,7 @@ impl LiveScannerBackend {
                     deviation_mm: None,
                     quality: (!update.quality.is_empty()).then_some(update.quality),
                     selected: Vec::new(),
-                    markers: self.state.markers.clone(),
+                    markers: if self.session.is_none() { slot.markers.clone() } else { self.state.markers.clone() },
                     point_spacing_mm: update.point_spacing_mm,
                     unchanged_prefix_len: update.unchanged_prefix_len,
                     revision: next_revision,
@@ -2709,10 +2737,17 @@ impl LiveScannerBackend {
                             node,
                             cells,
                         });
+                    if self.session.is_none() {
+                        // Selection can change between Stop and the worker reply.
+                        self.state.markers = self.store.clouds[&id].markers.clone();
+                    }
                     self.apply_surface(mesh);
                     if self.session.is_none() {
                         self.recovery.mark_dirty();
                         self.sync_scan_journal(id);
+                        if self.state.active_node != Some(id) {
+                            self.store.select_scan_markers(&mut self.state);
+                        }
                     }
                 }
             }
@@ -2751,6 +2786,11 @@ impl LiveScannerBackend {
         self.finish_resume();
         if self.scan_used_adaptive || self.active_scan_node.is_some_and(|id|self.store.timelines.contains_key(&id)) {
             self.publish_surface();
+        } else if let Some(id) = self.active_scan_node {
+            self.deferred_fatal_surface = Some((self.state.project_epoch, id));
+        }
+        if let Err(e) = self.clear_stream_preview_state() {
+            self.report_error(e);
         }
         self.state.device.detail_active = false;
         self.state.device.session_state = ScanSessionState::Ready;
@@ -3269,7 +3309,6 @@ impl LiveScannerBackend {
             {
                 self.emitter_shutdown_unconfirmed = true;
                 self.capture_failure = Some(error.clone());
-                self.clear_stream_preview_state();
                 self.finalize_failed_capture();
                 self.report_error(error);
                 return;
@@ -5356,7 +5395,6 @@ impl ScannerBackend for LiveScannerBackend {
                 let _ = self.finish_recording(self.async_capture_finish);
                 self.session = None;
                 self.finalize_failed_capture();
-                self.clear_stream_preview_state();
                 if !self.emitter_shutdown_unconfirmed { self.state.device.laser_enabled = false; }
                 self.state.device.tracking_health = TrackingHealth::Lost;
                 push_log(&mut self.state, &mut self.events, LogLevel::Error, error);
@@ -5388,7 +5426,19 @@ impl ScannerBackend for LiveScannerBackend {
         let mut s=self.state.clone();
         s.device.idle_start_enabled = self.idle_hid.is_some();
         s.active_job = self.mesh_jobs.active_job();
-        let assessed = if self.session.is_some() || self.map_matches(&s.markers) { self.marker_map.len() } else { 0 };
+        if self.session.is_none() && !self.resuming {
+            if self.final_surface.is_some() && self.active_scan_node != s.active_node {
+                self.store.select_scan_markers(&mut s);
+            } else {
+                self.store.sync_marker_roles(&mut s);
+            }
+        } else {
+            s.marker_roles.resize(s.markers.len(), MarkerRole::Object);
+        }
+        let assessed = if self.session.is_some() || (self.active_scan_node.is_some()
+            && self.active_scan_node == s.active_node && self.map_matches(&s.markers)) {
+            self.marker_map.len()
+        } else { 0 };
         s.device.marker_assessments = (0..assessed).map(|i| {
             let q = self.marker_map.marker_quality(i);
             scan_api::MarkerAssessment {
@@ -5616,7 +5666,7 @@ mod capture_rc_tests {
         b.toggle_physical_start_pause();
         assert_eq!(b.state.device.session_state, ScanSessionState::Scanning);
         b.wait_for_stereo(140_000);
-        b.clear_stream_preview_state();
+        b.clear_stream_preview_state().unwrap();
         assert!(!b.state.device.waiting_for_stereo);
     }
 
@@ -5636,6 +5686,39 @@ mod capture_rc_tests {
         b.tick(0.01);
         assert!(b.final_surface.is_some());
         assert!(pause.send(FinalSurface::default()).is_err());
+    }
+
+    #[test]
+    fn stop_role_capacity_failure_keeps_surface_without_unclassified_markers() {
+        let mut b = LiveScannerBackend::offline();
+        let id = b.store.alloc_id();
+        b.active_scan_node = Some(id);
+        b.state.active_node = Some(id);
+        b.state.scan_marker_mode = MarkerMode::Hybrid;
+        b.marker_map.insert_frozen([0., 0., 300.], [0., 0., -1.], 6.);
+        b.sync_persistent_markers_to_state();
+        b.store.clouds.insert(id, Arc::new(PointCloudBuffer {
+            positions: vec![[1., 2., 3.]], markers: b.state.markers.clone(), ..Default::default()
+        }));
+        b.store.branch_recipes.resize(4096, Arc::from([]));
+        b.session = Some(Box::new(FakeSession { sink: Default::default(), disconnected: false }));
+        b.state.device.session_state = ScanSessionState::Scanning;
+        let result = b.send(UiCommand::Capture(CaptureCmd::StopScan));
+        assert_eq!(b.store.clouds[&id].positions, [[1., 2., 3.]]);
+        assert!(b.store.clouds[&id].markers.is_empty());
+        assert!(b.snapshot().markers.is_empty());
+        assert!(result.unwrap_err().contains("No space for scan marker roles"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mesh = scan_slam::tsdf::TsdfMesh {
+            vertices: vec![[4., 5., 6.]], ..Default::default()
+        };
+        tx.send(FinalSurface { mesh, ..Default::default() }).unwrap();
+        b.final_surface = Some((id, rx));
+        b.poll_final_surface();
+        assert_eq!(b.store.clouds[&id].positions, [[4., 5., 6.]]);
+        assert!(b.store.clouds[&id].markers.is_empty());
+        assert!(b.snapshot().markers.is_empty());
     }
 
     #[test]
@@ -5663,6 +5746,8 @@ mod capture_rc_tests {
         assert!(b.fusion.share_volume().is_some()); // Wait behind the fixed-grid extraction.
         b.poll_final_surface();
         assert!(!b.store.clouds[&id].positions.is_empty());
+        b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+        assert!(b.final_surface.is_none());
     }
 
     #[test]
@@ -7448,7 +7533,7 @@ mod scheduling_tests {
         let flags: Vec<bool> = backend.state.markers.iter().map(|m| m.visible).collect();
         assert_eq!(flags, vec![true, false, true, false]);
 
-        backend.clear_stream_preview_state();
+        backend.clear_stream_preview_state().unwrap();
         let flags_after: Vec<bool> = backend.state.markers.iter().map(|m| m.visible).collect();
         assert_eq!(flags_after, vec![false, false, false, false]);
     }

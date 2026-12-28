@@ -1,7 +1,7 @@
 use super::*;
 use crate::interaction::ViewportInteraction;
 use egui::{Event, PointerButton, Pos2};
-use scan_api::{AppStateSnapshot, DetectedMarker, ScannerBackend};
+use scan_api::{AppStateSnapshot, DetectedMarker, MarkerMode, MarkerRole, ScannerBackend};
 
 struct Harness {
     backend: scan_backend::MockScannerBackend,
@@ -14,6 +14,7 @@ struct Harness {
     labels: std::collections::HashMap<String, Pos2>,
     center: Pos2,
     tool: Tool,
+    de: bool,
 }
 
 impl Harness {
@@ -35,10 +36,12 @@ impl Harness {
                 visible: true,
             })
             .collect();
+        snap.marker_roles = vec![MarkerRole::Object; snap.markers.len()];
         let mut h = Self {
             snap,
             backend,
             tool,
+            de: false,
             panel: Default::default(),
             view: crate::viewport::ViewportWidget::new(None),
             interaction: Default::default(),
@@ -74,7 +77,8 @@ impl Harness {
                             interaction: &mut self.interaction,
                         },
                         self.tool,
-                        false,
+                        self.de,
+                        &mut Default::default(),
                         &mut Default::default(),
                     );
                 });
@@ -136,6 +140,168 @@ impl Harness {
             .unwrap_or_else(|| panic!("missing {prefix}: {:?}", self.labels.keys()))
             .1
     }
+}
+
+#[test]
+fn scan_marker_modes_need_a_template() {
+    for (tool, de, reference) in [
+        (Tool::ScanDiagnostics, false, "Reference only"),
+        (Tool::CaptureMode, true, "Nur Referenz"),
+    ] {
+        let mut h = Harness::new(tool);
+        h.de = de;
+        h.panel.jump_to = Some(Tool::MarkerMap);
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        h.label(tr(de, "Vorlagenmarker: 0", "Template markers: 0"));
+        h.click(h.label(reference));
+        h.click(h.label("Hybrid"));
+        assert!(h.commands.is_empty());
+    }
+}
+
+#[test]
+fn scan_marker_modes_change_only_the_next_scan_when_idle() {
+    let mut h = Harness::new(Tool::ScanDiagnostics);
+    h.snap.reference_count = 12;
+    h.snap.scan_marker_mode = MarkerMode::Reference;
+    h.frame(vec![]);
+    h.label("Template markers: 12");
+    h.label("Current scan: Reference only");
+    for (label, mode) in [
+        ("Reference only", MarkerMode::Reference),
+        ("Hybrid", MarkerMode::Hybrid),
+        ("Local", MarkerMode::Local),
+    ] {
+        h.click(h.labels[label]);
+        assert!(
+            matches!(h.commands.as_slice(), [UiCommand::Capture(CaptureCmd::SetMarkerMode(m))] if *m == mode)
+        );
+        h.commands.clear();
+        h.snap.marker_mode = mode;
+        h.frame(vec![]);
+        h.label("Current scan: Reference only");
+    }
+    for state in [
+        ScanSessionState::Scanning,
+        ScanSessionState::Paused,
+        ScanSessionState::Ready,
+    ] {
+        h.snap.device.session_state = state;
+        h.snap.recording_raw = state == ScanSessionState::Ready;
+        h.frame(vec![]);
+        h.click(h.labels["Hybrid"]);
+        assert!(h.commands.is_empty());
+    }
+}
+
+#[test]
+fn scan_marker_alignment_is_bound_to_the_reviewed_local_selection() {
+    for (tool, de, from, role) in [
+        (
+            Tool::CaptureMode,
+            false,
+            MarkerRole::Local,
+            MarkerRole::Object,
+        ),
+        (
+            Tool::ScanDiagnostics,
+            true,
+            MarkerRole::Object,
+            MarkerRole::Local,
+        ),
+    ] {
+        let mut h = Harness::new(tool);
+        h.de = de;
+        h.snap.scan_marker_mode = MarkerMode::Hybrid;
+        h.snap.marker_roles.fill(from);
+        h.snap.marker_roles[29] = MarkerRole::Reference;
+        h.frame(vec![]);
+        h.click(h.center);
+        h.click(h.label("#31 "));
+        let action = tr(de, "Nur Tracking", "Use for alignment");
+        h.label(tr(
+            de,
+            "#31   Ohne Bewertung · Objekt",
+            "#31   Not rated · Local",
+        ));
+        h.click(h.label("#30 "));
+        h.label(tr(
+            de,
+            "#30   Ohne Bewertung · Referenz",
+            "#30   Not rated · Reference",
+        ));
+        h.click(h.labels[action]);
+        assert!(h.commands.is_empty());
+        h.click(h.label("#30 "));
+        h.click(h.labels[action]);
+        assert!(
+            matches!(h.commands.as_slice(), [UiCommand::Capture(CaptureCmd::SetMarkerRole {
+            node, epoch: 99, expected, indices, role: r,
+        })] if Some(*node) == h.snap.active_node && *expected == h.snap.markers && indices == &[30,31] && *r == role)
+        );
+        h.commands.clear();
+        let pos = h.labels[action];
+        h.pointer(pos, true);
+        h.snap.marker_roles[31] = role;
+        h.pointer(pos, false);
+        assert!(h.commands.is_empty());
+    }
+}
+
+#[test]
+fn scan_marker_role_requires_stop_but_not_four_remaining_markers() {
+    let mut h = Harness::new(Tool::ScanDiagnostics);
+    h.snap.markers.truncate(4);
+    h.snap.marker_roles.truncate(4);
+    for state in [ScanSessionState::Paused, ScanSessionState::Ready] {
+        h.snap.device.session_state = state;
+        h.frame(vec![]);
+        h.click(h.label("#1 "));
+        h.click(h.labels["Tracking only"]);
+        assert_eq!(h.commands.is_empty(), state == ScanSessionState::Paused);
+    }
+}
+
+#[test]
+fn scan_marker_save_map_requires_a_separate_local_scan() {
+    let mut h = Harness::new(Tool::CaptureMode);
+    h.snap.scan_marker_mode = MarkerMode::Hybrid;
+    h.snap.marker_roles[0] = MarkerRole::Reference;
+    h.panel.jump_to = Some(Tool::MarkerMap);
+    for _ in 0..8 {
+        h.frame(vec![]);
+    }
+    h.click(h.labels["Save Map"]);
+    assert!(h.commands.is_empty());
+    h.snap.scan_marker_mode = MarkerMode::Local;
+    h.snap.marker_roles.fill(MarkerRole::Object);
+    h.frame(vec![]);
+    h.click(h.labels["Save Map"]);
+    assert!(matches!(
+        h.commands.as_slice(),
+        [UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(_))]
+    ));
+}
+
+#[test]
+fn scan_marker_reference_removal_is_scan_only_and_requires_confirmation() {
+    let mut h = Harness::new(Tool::ScanDiagnostics);
+    h.snap.scan_marker_mode = MarkerMode::Reference;
+    h.snap.marker_roles.fill(MarkerRole::Reference);
+    h.snap.reference_count = 32;
+    h.frame(vec![]);
+    h.click(h.label("#1 "));
+    h.click(h.labels["Use for alignment"]);
+    h.click(h.labels["Tracking only"]);
+    h.click(h.label("Delete markers"));
+    h.label("Suppress references in this scan only. The template is unchanged.");
+    assert!(h.commands.is_empty());
+    h.click(h.label("Confirm deletion"));
+    assert!(
+        matches!(h.commands.as_slice(), [UiCommand::Capture(CaptureCmd::DeleteScanMarkers { indices, .. })] if indices == &[0])
+    );
 }
 
 #[test]

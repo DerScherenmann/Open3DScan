@@ -8,12 +8,14 @@ struct Target {
     revision: Option<u64>,
     cursor: Option<usize>,
     session: ScanSessionState,
+    mode: scan_api::MarkerMode,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Selection {
     target: Option<Target>,
     expected: Vec<DetectedMarker>,
+    roles: Vec<scan_api::MarkerRole>,
     pub generation: u64,
     pub indices: Vec<usize>,
     pub confirming: bool,
@@ -46,8 +48,12 @@ impl Selection {
                     .find(|t| t.node == n.id)
                     .map(|t| t.cursor),
                 session: snap.device.session_state,
+                mode: snap.scan_marker_mode,
             });
-        if self.target != target || (target.is_some() && self.expected != snap.markers) {
+        if self.target != target
+            || (target.is_some()
+                && (self.expected != snap.markers || self.roles != snap.marker_roles))
+        {
             *self = Self {
                 target,
                 generation: self.generation.wrapping_add(1),
@@ -55,6 +61,7 @@ impl Selection {
             };
             if self.target.is_some() {
                 self.expected.clone_from(&snap.markers);
+                self.roles.clone_from(&snap.marker_roles);
             }
         }
     }
