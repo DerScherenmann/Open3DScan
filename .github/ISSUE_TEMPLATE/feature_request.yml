@@ -1,0 +1,57 @@
+name: Feature Request
+description: Propose a new feature, workflow, or improvement for Open3DScan.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Crate
+      description: Which part of Open3DScan would this feature affect?
+      multiple: true
+      options:
+        - scan-app (Desktop UI / workspaces / viewport)
+        - scan-cli (Headless CLI)
+        - scan-driver (Scanner driver / device profiles)
+        - scan-compute (Vulkan/CPU compute / shaders)
+        - scan-cal (Calibration / triangulation)
+        - scan-slam (Tracking / TSDF / meshing / metrology)
+        - scan-geom (Offline C++20 geometry / CAD)
+        - scan-io (Project storage / export formats)
+        - scan-setup (udev / packaging / installer)
+        - Documentation
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the scanning, editing, metrology, or Linux workflow gap you are trying to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe what you would like Open3DScan to do. Include UI, CLI, or file format details if relevant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Architectural Alignment
+      description: Help us scope the change against repository design principles (leave unchecked if unsure).
+      options:
+        - label: Works on Linux without CUDA (Vulkan Compute / CPU only).
+          required: false
+        - label: Keeps real-time scanning in Rust (offline batch ops only in C++20 `scan-geom`).
+          required: false
+        - label: Keeps scene acquisition controls scoped to the Scan workspace (if UI-related).
+          required: false

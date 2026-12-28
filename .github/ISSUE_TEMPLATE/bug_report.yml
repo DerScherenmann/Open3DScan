@@ -1,0 +1,126 @@
+name: Bug Report
+description: Report a bug, crash, rendering glitch, or hardware issue in Open3DScan.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in Open3DScan. Please fill in as much detail as you can so it can be reproduced cleanly.
+
+        **Safety & clean-room reminder:** Do not upload proprietary vendor source code, DLLs, installers, or raw EEPROM/firmware dumps.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area / Crate
+      description: Select the component(s) that best match the issue.
+      multiple: true
+      options:
+        - scan-app (Desktop GUI / viewport)
+        - scan-cli (Headless CLI)
+        - scan-backend (Live/Worker/Mock backend)
+        - scan-driver (USB/V4L2/XU/HID driver & profiles)
+        - scan-compute (Vulkan/CPU depth & shaders)
+        - scan-cal (Calibration / CBR1 / triangulation)
+        - scan-slam (Tracking / ICP / TSDF / Surface Nets / metrology)
+        - scan-geom (C++20 offline mesh repair/smoothing)
+        - scan-io (.raptor-raw / PLY / STL / OBJ / DXF)
+        - scan-setup (udev / Polkit helper & packaging)
+        - scan-api (Shared traits & types)
+        - Build / Packaging / CI
+        - Documentation
+    validations:
+      required: true
+
+  - type: dropdown
+    id: run_mode
+    attributes:
+      label: Run Mode
+      options:
+        - "scan-app --mock (no scanner)"
+        - "scan-app --live (connected scanner)"
+        - "scan-cli (hardware command)"
+        - "scan-cli (offline processing / replay)"
+        - Build / install / setup wizard
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scanner
+    attributes:
+      label: Scanner Model
+      description: Choose "None / Mock" if no physical scanner was involved.
+      options:
+        - None / Mock
+        - CR-Scan Raptor (1st Gen, 2bc5:06a8) [verified]
+        - CR-Scan Raptor Pro (2bc5:0c03) [untested]
+        - CR-Scan Raptor X (2bc5:0c00) [untested]
+        - CR-Scan Raptor Pro Max (2bc5:0c11) [untested]
+        - CR-Scan Raptor Pika (2bc5:0c0b) [untested]
+        - CR-Scan Otter (2bc5:06da) [untested]
+        - CR-Scan Otter Lite (2bc5:0c04 / 0c09) [untested]
+        - CR-Scan Ferret / Ferret Pro (2bc5:069c / 06a1) [untested]
+        - Creality Sermoon S1 (2bc5:0c06) [untested]
+        - Creality Sermoon X1 (2bc5:0c05) [untested]
+        - Creality Sermoon P1 / P1S (2bc5:0c08 / 0c0d) [untested]
+        - Creality M1 Ultra (2bc5:0c10) [untested]
+        - Other (specify in description)
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: A clear summary of the bug and what you expected to happen instead.
+      placeholder: Expected... but actually...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Include the exact CLI command or UI actions needed to trigger the bug.
+      value: |
+        1. Run `...`
+        2. Go to / click `...`
+        3. Observe `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/distro, kernel version, GPU & Vulkan driver, Open3DScan version or commit SHA, and how you installed/built it.
+      placeholder: |
+        - Open3DScan version / commit: v0.11.0 (or git rev)
+        - OS / Distro: e.g. Fedora 41 / Ubuntu 24.04 / Bazzite
+        - Kernel: `uname -r`
+        - GPU & Vulkan driver: e.g. AMD Radeon 780M (Mesa RADV 24.x)
+        - USB controller / connection: e.g. direct USB 3.0 port (no hub)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Output
+      description: Relevant terminal output, backtrace, or `scan-cli survey` output. This will be formatted as code.
+      render: shell
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Context
+      description: Screenshots, `.raptor-raw` link (do not attach huge files), or workarounds.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I checked that this issue does not already exist.
+          required: false
+        - label: Attached logs/files do not contain proprietary vendor code, DLLs, or installers.
+          required: true
