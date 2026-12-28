@@ -2224,6 +2224,7 @@ name = "scan-backend"
 version = "0.11.0"
 dependencies = [
  "flate2",
+ "libc",
  "pollster",
  "scan-api",
  "scan-cal",
@@ -2290,6 +2291,8 @@ dependencies = [
 name = "scan-slam"
 version = "0.11.0"
 dependencies = [
+ "libc",
+ "memmap2",
  "rustc-hash 2.1.4",
  "scan-cal",
 ]

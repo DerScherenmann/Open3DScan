@@ -31,6 +31,23 @@ pub enum UiCommand {
 /// Hardware discovery, scan modes, laser/LED parameters, and capture session controls.
 #[derive(Debug, Clone)]
 pub enum CaptureCmd {
+    SetMarkerMode(crate::MarkerMode),
+    /// Change the registration eligibility of scan-local markers only.
+    SetMarkerRole {
+        epoch: u64,
+        node: SceneNodeId,
+        expected: Vec<crate::DetectedMarker>,
+        indices: Vec<usize>,
+        role: crate::MarkerRole,
+    },
+    /// Remove selected tracking references, not geometry. Reject stale index lists
+    /// if the project, active scan or ordered marker snapshot changed.
+    DeleteScanMarkers {
+        epoch: u64,
+        node: SceneNodeId,
+        expected: Vec<super::types::DetectedMarker>,
+        indices: Vec<usize>,
+    },
     /// Query passive device presence without opening the scanner.
     RefreshPresence,
     RefreshDevice,
@@ -65,6 +82,8 @@ pub enum CaptureCmd {
     SetManualResolution(f32),
     SetButtonConfig(ButtonMappingConfig),
     ListenForStart(ScannerId),
+    /// Explicit, session-local idle cooling request. Never persisted.
+    SetQuietFan { scanner: ScannerId, quiet: bool },
     CancelStartListener,
     StartScan,
     /// Resume the chosen retained marker scan, never a new node.
@@ -395,6 +414,8 @@ pub enum MetrologyCmd {
 #[derive(Debug, Clone)]
 pub enum ProjectCmd {
     NewProject,
+    /// Explicitly confirmed discard. Never apply to a different project generation.
+    DiscardProject { epoch: u64 },
     OpenProject(PathBuf),
     SaveProject(PathBuf),
     /// Activate a new working node from the read-only source child of `node`.

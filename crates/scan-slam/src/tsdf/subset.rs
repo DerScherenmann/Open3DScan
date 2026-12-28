@@ -17,15 +17,15 @@ impl TsdfVolume {
             let dst = out
                 .chunks
                 .entry(key)
-                .or_insert_with(|| Box::new([Voxel::default(); CHUNK_VOXELS]));
-            for (to, from) in dst.iter_mut().zip(chunk.iter()) {
+                .or_insert_with(Chunk::empty);
+            for (index, from) in chunk.iter().enumerate() {
                 if from.weight <= 0.0 {
                     continue;
                 }
-                if to.weight <= 0.0 {
-                    *to = *from;
+                if dst[index].weight <= 0.0 {
+                    dst.write(self.frame_counter)[index] = *from;
                     out.voxel_count += 1;
-                } else if to != from {
+                } else if &dst[index] != from {
                     return Err("Conflicting observations in regions of the same scan");
                 }
             }
@@ -106,7 +106,7 @@ impl TsdfVolume {
             let Some(source) = self.chunks.get(&ck) else {
                 continue;
             };
-            let mut chunk = Box::new([Voxel::default(); CHUNK_VOXELS]);
+            let mut chunk = [Voxel::default(); CHUNK_VOXELS];
             let mut count = 0;
             for (word, mut mask) in bits.into_iter().enumerate() {
                 while mask != 0 {
@@ -120,7 +120,7 @@ impl TsdfVolume {
             }
             if count > 0 {
                 out.voxel_count += count;
-                out.chunks.insert(ck, chunk);
+                out.chunks.insert(ck, Chunk::new(chunk));
                 out.dirty_chunks.insert(ck);
             }
         }

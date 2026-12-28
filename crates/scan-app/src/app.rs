@@ -58,6 +58,10 @@ fn transport(cmd: &UiCommand) -> bool {
         CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::PauseScan
         | CaptureCmd::ToggleScan | CaptureCmd::StopScan | CaptureCmd::SeekScan { .. }
         | CaptureCmd::ToggleRawRecording(_) | CaptureCmd::ListenForStart(_)
+        | CaptureCmd::SetQuietFan { .. }
+        | CaptureCmd::DeleteScanMarkers { .. } | CaptureCmd::SetMarkerRole { .. }
+        | CaptureCmd::SetMarkerMode(_) | CaptureCmd::SaveGlobalMarkers(_)
+        | CaptureCmd::LoadGlobalMarkers(_) | CaptureCmd::ClearGlobalMarkers
     ))
 }
 
@@ -74,6 +78,7 @@ enum ProjectDialogMode {
 }
 
 struct ProjectDialog {
+    recovery: Vec<PathBuf>,
     mode: ProjectDialogMode,
     path: String,
     epoch: u64,
@@ -300,6 +305,7 @@ impl RaptorStudioApp {
             return;
         }
         self.finish_operation(snap, commands, false);
+        self.interaction.scan_markers = Default::default();
         self.stage = next;
         if next == WorkflowStage::Scan {
             self.select_scan_section(ribbon::catalog::Tool::CaptureMode);
@@ -373,6 +379,9 @@ impl RaptorStudioApp {
                     A::Grid => self.viewport.show_grid = !self.viewport.show_grid,
                     A::Hud => self.show_camera_hud = !self.show_camera_hud,
                     A::Console => self.show_console = !self.show_console,
+                    A::Cancel if self.stage == WorkflowStage::Scan && self.interaction.scan_markers.confirming => {
+                        self.interaction.scan_markers.confirming = false;
+                    }
                     A::Cancel => {
                         self.finish_operation(snap, commands, true);
                         if self.interaction.single_pick_mode != SinglePickMode::None {
@@ -389,8 +398,8 @@ impl RaptorStudioApp {
                     {
                         self.viewport.request_delete = true;
                     }
-                    A::Undo if snap.can_undo => commands.push(UiCommand::Scene(SceneCmd::Undo)),
-                    A::Redo | A::RedoAlt if snap.can_redo => {
+                    A::Undo if snap.can_undo && !capture_active(snap) => commands.push(UiCommand::Scene(SceneCmd::Undo)),
+                    A::Redo | A::RedoAlt if snap.can_redo && !capture_active(snap) => {
                         commands.push(UiCommand::Scene(SceneCmd::Redo));
                     }
                     _ => {}
@@ -428,6 +437,18 @@ impl RaptorStudioApp {
             return;
         }
         self.project_dialog = Some(ProjectDialog {
+            recovery: if mode == ProjectDialogMode::Open {
+                let mut entries: Vec<_> = scan_slam::ssd::recovery_directory()
+                    .and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten()
+                    .filter_map(|entry| {
+                        let entry = entry.ok()?;
+                        let path = entry.path();
+                        if !matches!(path.extension()?.to_str()?, "o3dp" | "o3dt") || !entry.file_type().ok()?.is_file() { return None; }
+                        Some((entry.metadata().ok()?.modified().ok()?, path))
+                    }).collect();
+                entries.sort_unstable_by(|a,b| b.cmp(a));
+                entries.into_iter().map(|(_,path)| path).collect()
+            } else { Vec::new() },
             suggested_full_path: default_path.clone(),
             suggested_compact_path: {
                 let mut path = PathBuf::from(&default_path);
@@ -487,6 +508,21 @@ impl RaptorStudioApp {
                     }
                 } else {
                     ui.label(tr("Gespeichertes .raptor-proj-Projekt öffnen.", "Open a saved .raptor-proj project."));
+                    if !dlg.recovery.is_empty() {
+                        ui.separator();
+                        ui.strong(tr("Wiederherstellung · Neueste zuerst", "Recovery · Newest first"));
+                        ui.small(tr("Sicherung auswählen und als neues Projekt speichern.", "Choose a backup, then save as a new project."));
+                        egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                            for path in &dlg.recovery {
+                                let kind = if path.extension().is_some_and(|s| s == "o3dt") { tr("Scan", "Scan") } else { tr("Projekt", "Project") };
+                                let label = format!("{kind} · {}", path.file_name().unwrap_or_default().to_string_lossy());
+                                if ui.selectable_label(std::path::Path::new(&dlg.path) == path, label).on_hover_text(path.display().to_string()).clicked() {
+                                    dlg.path = path.display().to_string();
+                                    dlg.path_edited = true;
+                                }
+                            }
+                        });
+                    }
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -580,15 +616,16 @@ impl eframe::App for RaptorStudioApp {
         if capture_active(&snap) {
             self.set_stage(WorkflowStage::Scan, &snap, &mut commands);
         }
+        let export_dialog = self.export_panel.dialog_open();
         self.export_panel.poll_dialog(ui.ctx(), &snap, &mut commands);
         self.sync_operation(&snap, &mut commands);
-        let allow_settings = !self.preset_modal() && !capture_active(&snap)
+        let allow_settings = !export_dialog && !self.preset_modal() && !capture_active(&snap)
             && self.project_dialog.is_none();
         if !allow_settings { self.settings.open = false; }
         if allow_settings && !self.settings.open && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
             self.settings.begin();
         }
-        if !self.settings.open && !self.preset_modal() && self.project_dialog.is_none() {
+        if !export_dialog && !self.settings.open && !self.preset_modal() && self.project_dialog.is_none() {
             self.handle_shortcuts(ui.ctx(), &snap, selected_points, &mut commands, &mut fit_node);
         }
 
@@ -842,11 +879,8 @@ impl eframe::App for RaptorStudioApp {
                 } else if self.benchmark_panel.open {
                     self.benchmark_panel.show_sidebar(ui, &snap, de);
                 } else if self.stage == WorkflowStage::Scan {
-                    if !capture_active(&snap) {
-                        ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui(ui, &mut pctx, de));
-                    }
                     let mut profile = self.settings.saved.capture;
-                    self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile);
+                    self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile, &mut self.scene_tree);
                     if profile != self.settings.saved.capture && allow_settings && !self.settings.open
                         && let Err(error) = self.settings.save_capture(profile)
                     {
@@ -901,6 +935,7 @@ impl eframe::App for RaptorStudioApp {
         }
 
         // 6. Full-Bleed Center 3D Vulkan Viewport
+        self.viewport.export_preview = self.stage == WorkflowStage::Export;
         self.viewport.german = self.settings.saved.language == crate::preferences::Language::Deutsch;
         let tool = self.inspected_tool();
         self.viewport.whole_cloud_tool = matches!(tool, Some(FusionCloud | Generate | Reconstruct | SmoothFusion));
@@ -965,7 +1000,7 @@ impl eframe::App for RaptorStudioApp {
         self.settings.show(ui.ctx(), &snap, &mut commands);
         if self.stage != WorkflowStage::Scan || self.settings.open || self.wizard.open {
             commands.retain(|c| !matches!(c, UiCommand::Capture(CaptureCmd::ListenForStart(_))));
-            if snap.device.idle_start_seconds > 0 {
+            if snap.device.idle_start_enabled {
                 commands.push(UiCommand::Capture(CaptureCmd::CancelStartListener));
             }
         }
@@ -1061,6 +1096,7 @@ fn native_project_file_dialog(save: bool, current: &str) -> Option<String> {
         zenity.arg(format!("--filename={}", current.trim()));
     }
     zenity.arg("--file-filter=Raptor Project (*.raptor-proj) | *.raptor-proj");
+    if !save { zenity.arg("--file-filter=Open3DScan Recovery | *.o3dp *.o3dt"); }
     zenity.arg("--file-filter=All files | *");
     if let Ok(out) = zenity.output()
         && out.status.success()
@@ -1082,7 +1118,7 @@ fn native_project_file_dialog(save: bool, current: &str) -> Option<String> {
     } else {
         current.trim()
     });
-    kdialog.arg("*.raptor-proj|Raptor Project");
+    kdialog.arg(if save { "*.raptor-proj|Raptor Project" } else { "*.raptor-proj *.o3dp *.o3dt|Open3DScan" });
     if let Ok(out) = kdialog.output()
         && out.status.success()
     {

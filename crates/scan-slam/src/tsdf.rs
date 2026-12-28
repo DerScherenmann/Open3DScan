@@ -1,9 +1,12 @@
 //! Sparse Voxel-Hash TSDF volume fusion and Surface Nets triangle mesh extraction.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub mod adaptive_topology;
 mod cloud_support;
+mod cold;
+use cold::Chunk;
 mod composite;
 pub mod live_adaptive;
 #[cfg(test)]
@@ -15,6 +18,8 @@ mod subset;
 #[cfg(test)]
 #[path = "tsdf/subset_tests.rs"]
 mod subset_tests;
+#[cfg(test)]
+mod cow_tests;
 mod persistence;
 
 /// Counts voxel contributions, not rejected points or frames.
@@ -281,6 +286,7 @@ impl Default for FusionWeighting {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
 struct Voxel {
     sdf: f32,
     weight: f32,
@@ -289,15 +295,17 @@ struct Voxel {
     rgb: [f32; 3],
     /// Integration frame counter when this voxel was last updated.
     last_seen: u32,
-    /// Number of distinct integration frames that have observed this voxel.
-    obs_frames: u16,
     /// Bitmask over 26 quantized view directions (3^3 sign buckets minus the zero vector).
     /// Bit i is set when a point observed from bucket i contributed to this voxel, so
     /// `view_mask.count_ones()` measures multi-view coverage (grazing single-view voxels
     /// stay near 1, well-covered voxels approach 8+).
     view_mask: u32,
+    /// Number of distinct integration frames that have observed this voxel.
+    obs_frames: u16,
     /// True when populated by synthetic marker-hole bridging rather than a real scan observation.
     synthetic: bool,
+    // Explicit tail byte: cold storage writes the entire repr(C) object.
+    reserved: u8,
 }
 
 /// Quantize a unit view direction into one of 26 buckets (`-`/`0`/`+` per axis, excluding
@@ -520,7 +528,8 @@ pub struct TsdfVolume {
     pub voxel_size_mm: f32,
     pub trunc_dist_mm: f32,
     frame_counter: u32,
-    chunks: HashMap<[i32; 3], Box<[Voxel; CHUNK_VOXELS]>>,
+    // Continuations own their index and dirty set, but share untouched voxel arrays.
+    chunks: HashMap<[i32; 3], Chunk>,
     voxel_count: usize,
     dirty_chunks: HashSet<[i32; 3]>,
 }
@@ -592,8 +601,8 @@ impl TsdfVolume {
         let chunk = self
             .chunks
             .entry(ck)
-            .or_insert_with(|| Box::new([Voxel::default(); CHUNK_VOXELS]));
-        let slot = &mut chunk[idx];
+            .or_insert_with(Chunk::empty);
+        let slot = &mut chunk.write(self.frame_counter)[idx];
         if slot.weight == 0.0 {
             self.voxel_count += 1;
         }
@@ -697,7 +706,7 @@ impl TsdfVolume {
             if let Some(chunk) = self.chunks.get_mut(&ck)
                 && chunk[idx].weight > 0.0
             {
-                chunk[idx] = Voxel::default();
+                chunk.write(self.frame_counter)[idx] = Voxel::default();
                 touched_chunks.insert(ck);
             }
         }
@@ -816,6 +825,7 @@ impl TsdfVolume {
                 }
             }
         }
+        self.spill_idle();
         true
     }
 
@@ -1122,6 +1132,7 @@ impl TsdfVolume {
                 }
             }
         }
+        self.spill_idle();
         Ok(())
     }
 
@@ -1251,6 +1262,7 @@ impl TsdfVolume {
             }
             self.mark_voxel_dirty(key);
         }
+        self.spill_idle();
     }
 
     /// Extract a clean triangle mesh from the zero-crossing iso-surface using Surface Nets.
@@ -1808,7 +1820,7 @@ impl TsdfVolume {
                             let iy = by + ly as i32;
                             let yz_off = z_off | (ly << CHUNK_SHIFT);
                             for lx in lx0..=lx1 {
-                                let vox = &mut chunk[yz_off | lx];
+                                let vox = &chunk[yz_off | lx];
                                 if !vox.synthetic {
                                     continue;
                                 }
@@ -1833,7 +1845,7 @@ impl TsdfVolume {
                                 if vox.weight > 0.0 {
                                     cleared_positive += 1;
                                 }
-                                *vox = Voxel::default();
+                                chunk.write(self.frame_counter)[yz_off | lx] = Voxel::default();
                                 cleared_keys.push([ix, iy, iz]);
                             }
                         }
@@ -2173,6 +2185,7 @@ impl TsdfVolume {
                                 obs_frames: 0,
                                 view_mask: 0,
                                 synthetic: true,
+                                reserved: 0,
                             },
                         );
                         self.mark_voxel_dirty(key);
@@ -3029,7 +3042,7 @@ mod saturation_tests {
             vol.voxel_count,
             vol.chunks
                 .values()
-                .flatten()
+                .flat_map(|chunk| chunk.iter())
                 .filter(|voxel| voxel.weight > 0.0)
                 .count()
         );
@@ -3087,7 +3100,7 @@ mod saturation_tests {
         let positive = vol
             .chunks
             .values()
-            .flatten()
+            .flat_map(|chunk| chunk.iter())
             .filter(|voxel| voxel.weight > 0.0)
             .count();
         assert_eq!(vol.voxel_count, positive);
@@ -3106,7 +3119,7 @@ mod saturation_tests {
             vol.voxel_count,
             vol.chunks
                 .values()
-                .flatten()
+                .flat_map(|chunk| chunk.iter())
                 .filter(|voxel| voxel.weight > 0.0)
                 .count()
         );
@@ -3514,6 +3527,7 @@ mod saturation_tests {
                 obs_frames: 2,
                 view_mask: 0,
                 synthetic: true,
+                reserved: 0,
             },
         );
 

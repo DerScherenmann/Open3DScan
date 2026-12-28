@@ -553,6 +553,7 @@ impl OrbbecSession {
             .dev_path
             .clone();
         let xu = XuHandle::open(&ir1_path)?;
+        crate::raptor_fan::before_capture(dev, &xu, spec.xu_unit_id)?;
         let client = OrbbecXuClient::with_unit(&xu, spec.xu_unit_id);
         let (imu_tx, imu_rx) = mpsc::sync_channel(2048);
         // Keep the camera packet queue tightly bounded (~240 ms max at 50 fps) so slow

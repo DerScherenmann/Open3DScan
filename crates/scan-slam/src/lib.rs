@@ -8,6 +8,7 @@ pub mod math;
 pub mod metrology;
 pub mod multiscan;
 pub mod reloc;
+pub mod ssd;
 pub mod texture_track;
 pub mod tracker;
 pub mod tsdf;
