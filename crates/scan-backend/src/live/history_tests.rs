@@ -40,6 +40,239 @@ fn marker_scan() -> (LiveScannerBackend, SceneNodeId) {
     (b, id)
 }
 
+#[test]
+fn global_setup_roundtrip_does_not_replace_selected_cloud() {
+    let (mut b, id) = marker_scan();
+    let original = b.store.clouds[&id].clone();
+    let path = std::env::temp_dir().join(format!("setup-{}.markers", std::process::id()));
+    b.send_inner(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(path.clone()))).unwrap();
+    b.active_scan_node = Some(id);
+    b.send_inner(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(path.clone()))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(Arc::ptr_eq(&original, &b.store.clouds[&id]));
+    assert_eq!(b.snapshot().markers, original.markers);
+    assert_eq!(b.snapshot().reference_count, 6);
+    assert_eq!(b.snapshot().marker_mode, MarkerMode::Hybrid);
+    b.send_inner(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)).unwrap();
+    assert_eq!(b.snapshot().reference_count, 0);
+    assert_eq!(b.snapshot().marker_mode, MarkerMode::Local);
+    assert!(Arc::ptr_eq(&original, &b.store.clouds[&id]));
+    assert_eq!(b.snapshot().markers, original.markers);
+}
+
+#[test]
+fn global_setup_requires_a_template_and_an_idle_scanner() {
+    for backend in [&mut marker_scan().0 as &mut dyn ScannerBackend, &mut crate::MockScannerBackend::new()] {
+        assert!(backend.send(UiCommand::Capture(CaptureCmd::SetMarkerMode(scan_api::MarkerMode::Hybrid))).is_err());
+        assert!(backend.send(UiCommand::Capture(CaptureCmd::SetMarkerMode(scan_api::MarkerMode::Reference))).is_err());
+    }
+    let (mut b, _) = marker_scan();
+    b.state.device.session_state = ScanSessionState::Paused;
+    assert!(b.send_inner(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)).is_err());
+}
+
+fn grow_map(b: &mut LiveScannerBackend) {
+    let mut obs = b.marker_map.markers_world.clone();
+    obs.push([190., -27., 300.]);
+    for _ in 0..8 {
+        b.marker_map.track_local_with_prior(&obs, None, Some(Pose3::identity()), None,
+            1., 1., 4, 8.).unwrap();
+    }
+    b.sync_persistent_markers_to_state();
+}
+
+#[test]
+fn global_setup_is_fresh_per_scan_and_never_adopts_scan_a_additions() {
+    use scan_api::MarkerRole::*;
+    let (mut b, id) = marker_scan();
+    let path = std::env::temp_dir().join(format!("fresh-{}.markers", std::process::id()));
+    b.send_inner(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(path.clone()))).unwrap();
+    b.send_inner(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(path.clone()))).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let original = b.state.markers.clone();
+    b.begin_marker_scan();
+    assert!(b.gravity_locked);
+    assert!(b.map_matches(&original));
+    grow_map(&mut b);
+    assert_eq!(b.state.marker_roles, [Reference, Reference, Reference, Reference, Reference, Reference, Local]);
+    b.active_scan_node = Some(id);
+    b.clear_stream_preview_state().unwrap();
+    assert_eq!(b.snapshot().scan_marker_mode, MarkerMode::Hybrid);
+    assert!(b.send_inner(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(path.clone()))).is_err());
+    assert!(!path.exists());
+    b.send_inner(delete(&b, vec![1])).unwrap();
+    b.send_inner(UiCommand::Capture(CaptureCmd::SetMarkerMode(MarkerMode::Reference))).unwrap();
+    b.begin_marker_scan();
+    assert!(b.map_matches(&original));
+    grow_map(&mut b);
+    assert_eq!(b.state.marker_roles, [Reference; 6]);
+    b.send_inner(UiCommand::Capture(CaptureCmd::SetMarkerMode(MarkerMode::Local))).unwrap();
+    b.begin_marker_scan();
+    assert!(b.marker_map.is_empty() && b.state.markers.is_empty());
+    assert_eq!(b.state.reference_count, 6);
+}
+
+
+#[test]
+fn global_setup_continue_uses_selected_roles_after_history_and_reopen() {
+    use scan_api::MarkerRole::*;
+    let (mut b, id) = marker_scan();
+    let roles = [Reference, Reference, Reference, Reference, Local, Local];
+    b.store.record_marker_roles(id, MarkerMode::Hybrid, &b.state.markers, &roles).unwrap();
+    let cmd = CaptureCmd::SetMarkerRole { epoch: b.state.project_epoch, node: id,
+        expected: b.state.markers.clone(), indices: vec![4], role: Object };
+    b.send_inner(UiCommand::Capture(cmd)).unwrap();
+    b.send_inner(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+    assert_eq!(b.snapshot().marker_roles, roles);
+    b.send_inner(UiCommand::Scene(SceneCmd::Redo)).unwrap();
+    let path = std::env::temp_dir().join(format!("hybrid-{}.raptor-proj", std::process::id()));
+    b.send_inner(UiCommand::Project(ProjectCmd::SaveProject(path.clone()))).unwrap();
+    b.send_inner(UiCommand::Project(ProjectCmd::OpenProject(path.clone()))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let epoch = b.state.project_epoch;
+    b.seek_scan(id, epoch, 3).unwrap();
+    assert_eq!(b.snapshot().marker_roles, [Reference, Reference, Object, Local]);
+    b.seek_scan(id, epoch, 4).unwrap();
+    let p = b.prepare_resume(id, epoch).unwrap();
+    b.resume_setup(p);
+    assert_eq!(b.state.marker_mode, MarkerMode::Local);
+    assert_eq!(b.state.scan_marker_mode, MarkerMode::Hybrid);
+    assert!(b.marker_map.is_reference(0));
+    assert!(!b.marker_map.is_reference(4));
+    grow_map(&mut b);
+    assert_eq!(b.state.marker_roles, [Reference, Reference, Reference, Reference, Object, Local, Local]);
+    b.clear_stream_preview_state().unwrap();
+    assert_eq!(b.snapshot().markers, b.store.clouds[&id].markers, "empty attempt must not replace the source");
+}
+
+#[test]
+fn global_setup_selection_never_borrows_identical_cloud_quality_or_exclusions() {
+    let (mut b, id) = marker_scan();
+    let other = b.store.alloc_id();
+    let mut node = b.state.scene[0].clone();
+    node.id = other;
+    b.state.scene.push(node);
+    b.store.clouds.insert(other, b.store.clouds[&id].clone());
+    b.active_scan_node = Some(id);
+    b.world_origin_mm = Some([0.; 3]);
+    for m in &b.state.markers {
+        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), [0.,0.,-1.], 6.);
+    }
+    b.send_inner(UiCommand::Scene(SceneCmd::SelectNode(Some(other)))).unwrap();
+    assert!(b.snapshot().device.marker_assessments.is_empty());
+    b.send_inner(delete(&b, vec![1])).unwrap();
+    assert_eq!(b.marker_map.len(), 6);
+    b.send_inner(UiCommand::Scene(SceneCmd::SelectNode(Some(id)))).unwrap();
+    assert_eq!(b.snapshot().markers, b.store.clouds[&id].markers);
+    assert_eq!(b.snapshot().device.marker_assessments.len(), 6);
+}
+
+#[test]
+fn global_setup_mock_preserves_previous_scan_and_saves_hybrid_roles() {
+    use scan_api::MarkerRole::*;
+    let mut b = crate::MockScannerBackend::new();
+    let old = b.snapshot();
+    let path = std::env::temp_dir().join(format!("mock-{}.markers", std::process::id()));
+    b.send(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(path.clone()))).unwrap();
+    b.send(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(path.clone()))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    b.send(UiCommand::Capture(CaptureCmd::StartScan)).unwrap();
+    b.tick(0.1);
+    let active = b.snapshot();
+    assert_eq!(active.scan_marker_mode, MarkerMode::Hybrid);
+    assert_eq!(active.marker_roles.len(), active.markers.len());
+    assert_eq!(active.marker_roles.iter().filter(|&&r| r == Reference).count(), old.markers.len());
+    assert!(active.marker_roles.contains(&Local));
+    b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+    let stopped = b.snapshot();
+    assert_ne!(stopped.active_node, old.active_node);
+    assert_eq!(stopped.marker_roles, active.marker_roles);
+    assert_eq!(b.point_cloud_buffer(old.active_node.unwrap()).unwrap().markers, old.markers);
+    b.send(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)).unwrap();
+    b.send(UiCommand::Capture(CaptureCmd::StartScan)).unwrap();
+    let local = b.snapshot();
+    assert_eq!(local.scan_marker_mode, MarkerMode::Local);
+    assert_eq!(local.marker_roles, vec![Object; local.markers.len()]);
+    b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+    b.send(UiCommand::Capture(CaptureCmd::StartScan)).unwrap();
+    assert_ne!(b.snapshot().active_node, local.active_node);
+}
+
+#[test]
+fn global_setup_reference_continue_ignores_different_hybrid_template() {
+    let (mut b, id) = marker_scan();
+    let path = std::env::temp_dir().join(format!("other-{}.markers", std::process::id()));
+    std::fs::write(&path, "0 0 300\n50 0 300\n20 60 300\n10 40 310\n").unwrap();
+    b.send_inner(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(path.clone()))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    b.store.record_marker_roles(id, MarkerMode::Reference, &b.state.markers, &[MarkerRole::Reference; 6]).unwrap();
+    let p = b.prepare_resume(id, b.state.project_epoch).unwrap();
+    b.resume_setup(p);
+    grow_map(&mut b);
+    assert!(b.map_matches(&b.store.clouds[&id].markers));
+    assert_eq!(b.state.marker_roles, [MarkerRole::Reference; 6]);
+    b.clear_stream_preview_state().unwrap();
+    b.begin_marker_scan();
+    assert_eq!(b.state.scan_marker_mode, MarkerMode::Hybrid);
+    assert_eq!(b.marker_map.len(), 4);
+}
+
+#[test]
+fn global_setup_balanced_copy_keeps_roles() {
+    let (mut b, id) = marker_scan();
+    let roles = [MarkerRole::Reference; 6];
+    b.store.record_marker_roles(id, MarkerMode::Reference, &b.state.markers, &roles).unwrap();
+    b.balance_scan(id, b.state.project_epoch, 6, 3).unwrap();
+    assert_ne!(b.state.active_node, Some(id));
+    assert_eq!(b.snapshot().marker_roles, roles);
+}
+
+#[test]
+fn idle_stop_without_timeline_preserves_manual_roles_and_geometry() {
+    let (mut b, id) = marker_scan();
+    b.store.timelines.remove(&id);
+    b.active_scan_node = Some(id);
+    b.world_origin_mm = Some([0.; 3]);
+    for m in &b.state.markers {
+        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), [0., 0., -1.], 6.);
+    }
+    b.send(UiCommand::Capture(CaptureCmd::SetMarkerRole {
+        epoch: b.state.project_epoch, node: id, expected: b.state.markers.clone(),
+        indices: vec![1], role: MarkerRole::Local,
+    })).unwrap();
+    let cloud = b.store.clouds[&id].clone();
+    for _ in 0..2 {
+        b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+        assert_eq!(b.snapshot().marker_roles[1], MarkerRole::Local);
+        assert!(Arc::ptr_eq(&cloud, &b.store.clouds[&id]));
+        assert!(b.final_surface.is_none());
+    }
+}
+
+#[test]
+fn global_setup_preview_only_markers_are_not_reusable() {
+    let (mut b, id) = marker_scan();
+    b.active_scan_node = Some(id);
+    assert!(b.marker_map.is_empty());
+    b.clear_stream_preview_state().unwrap();
+    assert!(b.store.clouds[&id].markers.is_empty());
+}
+
+#[test]
+fn global_setup_rejects_duplicate_or_incomplete_fixtures_without_replacement() {
+    let (mut b, _) = marker_scan();
+    let path = std::env::temp_dir().join(format!("bad-{}.markers", std::process::id()));
+    b.send_inner(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(path.clone()))).unwrap();
+    let load = UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(path.clone()));
+    b.send_inner(load.clone()).unwrap();
+    for input in ["1 2 3\n", "0 1 2\n0 1 2\n0 1 2\n0 1 2\n"] {
+        std::fs::write(&path, input).unwrap();
+        assert!(b.send_inner(load.clone()).is_err());
+        assert_eq!(b.snapshot().reference_count, 6);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 fn delete(b: &LiveScannerBackend, indices: Vec<usize>) -> UiCommand {
     UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
         node: b.state.active_node.unwrap(), epoch: b.state.project_epoch,
@@ -211,7 +444,7 @@ fn finish(b: &mut LiveScannerBackend) {
     b.state.device.session_state = ScanSessionState::Ready;
     b.finish_resume();
     b.publish_surface();
-    b.clear_stream_preview_state();
+    b.clear_stream_preview_state().unwrap();
     b.fusion.share_volume().unwrap();
     b.poll_fusion_updates();
     b.poll_final_surface();

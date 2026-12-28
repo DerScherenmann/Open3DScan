@@ -351,6 +351,7 @@ impl ScannerBackend for WorkerBackend {
             ));
         }
         let label = match &c {
+            UiCommand::Capture(CaptureCmd::SetMarkerRole { .. }) => Some("Markerrolle ändern"),
             UiCommand::Capture(CaptureCmd::DeleteScanMarkers { .. }) => Some("Scanmarker löschen"),
             UiCommand::Capture(CaptureCmd::SeekScan { .. }) => Some("Messstand rekonstruieren"),
             UiCommand::Capture(CaptureCmd::BalanceScan { .. }) => Some("Messdichte ausgleichen"),

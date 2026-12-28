@@ -475,7 +475,7 @@ impl ScanPanel {
                     card(ui, |ui| self.measurements(ui, ctx, de, t));
                 }
                 if diagnostics {
-                    card(ui, |ui| self.marker_list(ui, ctx, de));
+                    card(ui, |ui| { self.marker_list(ui, ctx, de); });
                     ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
                     return;
                 }
@@ -1895,20 +1895,28 @@ impl ScanPanel {
                     tr(de, "Verworfen", "Rejected"), dev.hybrid_vetoes,
                     tr(de, "Überbrückt", "Bridged"), dev.hybrid_bridges));
             }
-            self.marker_list(ui, ctx, de);
+            let idle = self.marker_list(ui, ctx, de);
+            let snap = ctx.snap;
+            let save = idle && snap.scan_marker_mode == scan_api::MarkerMode::Local
+                && snap.markers.len() >= 4 && ctx.interaction.scan_markers.selectable();
+            ui.small(tr(de,
+                "Vorlage: leeren Drehteller separat lokal scannen, stoppen und speichern. Laden wählt Hybrid.",
+                "Template: scan the empty turntable separately in Local mode, stop and save. Loading selects Hybrid."));
             ui.add(
                 egui::TextEdit::singleline(&mut self.markers_path)
                     .desired_width(ui.available_width()),
             );
             ui.add_space(4.0);
-            ui.columns(3, |cols| {
-                if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), true).clicked() {
+            let template_id = ("template", snap.project_epoch, ctx.interaction.scan_markers.generation,
+                snap.reference_count, &self.markers_path);
+            ui.push_id(template_id, |ui| ui.columns(3, |cols| {
+                if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), save).clicked() {
                     ctx.commands
                         .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
                             PathBuf::from(&self.markers_path),
                         )));
                 }
-                if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), !locked(dev))
+                if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), idle)
                     .clicked()
                 {
                     ctx.commands
@@ -1916,18 +1924,18 @@ impl ScanPanel {
                             PathBuf::from(&self.markers_path),
                         )));
                 }
-                if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), !locked(dev))
+                if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), idle && snap.reference_count > 0)
                     .on_hover_text(tr(
                         de,
-                        "Alle geladenen und gescannten Referenzmarker löschen",
-                        "Clear all loaded / scanned reference markers from memory",
+                        "Vorlage für neue Scans entfernen. Die Datei bleibt erhalten.",
+                        "Unload the template for new scans. Keep the saved file.",
                     ))
                     .clicked()
                 {
                     ctx.commands
                         .push(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers));
                 }
-            });
+            }));
         });
     }
 }

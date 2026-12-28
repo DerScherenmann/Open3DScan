@@ -2,6 +2,12 @@
 
 Use offline Cargo commands from the repository root when dependencies are cached. Run `cargo check --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets` and the feature-specific application tests `cargo test -p scan-app --features experimental-t14`. Report excluded lints and ignored tests separately. Do not mix filtered child-process summaries into the workspace total.
 
+## Turntable acceptance
+
+- Load a plate while a stopped local cloud is selected. Compare that cloud before and after load, failed load, mode switch and clear. No point, marker, exclusion or continuation eligibility may change.
+- Compare Reference and Hybrid with repeated observations of extra stickers, then partial occlusion. Verify fixed plate coordinates and a clean start for a second scan. Do not count stationary background reflections as object correspondences.
+- Flip a part between scans. Construct a fixture where plate correspondences outnumber object correspondences and imply the wrong transform. Only explicitly eligible object markers should align the two hybrid scans. Check insufficient overlap, manual role changes, Undo/Redo, deletion, project round-trip, seek and Continue with another setup loaded.
+
 ## Scan marker review and export
 
 - Use two clouds with overlapping marker indices, one with a nonidentity transform. In Scan, click a marker, check that its row becomes visible and selected, then select a second row and check the corresponding 3D highlight. Repeat in Diagnostics and in both languages. Orbiting must not pick. Check hidden nodes and the timeline preview separately.

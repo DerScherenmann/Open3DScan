@@ -1,5 +1,17 @@
 # Workspace boundaries
 
+### Turntable and scan-local markers
+
+Capture the empty rotating plate in Local mode and save its marker map. Load that file as a reusable setup. Keep the workpiece fixed relative to the rotating plate during one acquisition. Do not include markers on a stationary table in the setup. The setup selector is for **new** acquisitions, not for modifying an existing scan.
+
+- **Local** starts independently. Legacy scans keep their existing alignment behavior.
+- **Reference** uses the known setup without learning additional landmarks.
+- **Hybrid** starts from the same setup and can learn additional tracking markers on the workpiece. Start with enough known markers in view to locate the scanner. Show the stickers and plate together before moving to a view that hides the plate. This is separate from geometry-assisted tracking.
+
+After turning the workpiece over, start a **new scan**. Continue only when the workpiece has not moved relative to the setup. Plate markers cannot establish how the part was flipped. In both scans mark only unchanged stickers attached to the part as Object for marker alignment. New hybrid landmarks are tracking-only by default: a reflection is not evidence of an object marker. If there are insufficient common object markers, use geometry or manual correspondences instead. Suppressing a reference for one scan must not rewrite the saved plate.
+
+Full projects and project checkpoints retain marker roles. A standalone `.o3dt` crash journal stores footprints, not their roles: recovered landmarks are treated as tracking references, not object correspondences. Prefer a full project checkpoint when available.
+
 ### Scan marker review
 
 Pick a marker on the active cloud in Scan or select its row in the marker list (also available in Diagnostics). Selection does not change tracking. Stop before confirming deletion: a paused scanner still tracks. Keep four or more references. Undo/Redo edits the scan, not the physical scene. Save the full project for continuation. `MARKEX01` branch records bind exclusions to a node and timeline calibration; the original frames remain unchanged. Deletion does not retroactively correct poses or repair an already fused surface.

@@ -111,6 +111,8 @@ impl GlobalMarkerMap {
             obs_counts: self.obs_counts.clone(),
             trust: self.trust.clone(),
             excluded_world: self.excluded_world.clone(),
+            growth_disabled: self.growth_disabled,
+            references: self.references.clone(),
             ..Self::default()
         };
         let mut candidates: Vec<_> = (0..self.len())

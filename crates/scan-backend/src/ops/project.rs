@@ -96,7 +96,16 @@ pub(super) fn recipe_owner(bytes: &[u8]) -> Option<SceneNodeId> {
 fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let mut bindings = std::collections::HashMap::new();
+    let mut role_owners = std::collections::HashSet::new();
     for r in recipes {
+        if super::marker_roles::is_recipe(r) {
+            super::marker_roles::validate(r)?;
+            let id = super::marker_roles::owner(r).ok_or("Missing marker role owner")?;
+            if !role_owners.insert(id) {
+                return Err("Duplicate marker role owner".into());
+            }
+            continue;
+        }
         if !r.starts_with(b"[\"laser-result/1\"") {
             continue;
         }
@@ -109,6 +118,9 @@ fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), 
         }
     }
     for node in nodes {
+        if node.kind == ProjectNodeKind::PointCloud {
+            role_owners.remove(&SceneNodeId(node.id));
+        }
         for it in &node.iterations {
             if it.algorithm.starts_with(HUBER)
                 && (node.kind != ProjectNodeKind::Mesh
@@ -118,6 +130,9 @@ fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), 
                 return Err("Missing or mismatched laser recipe".into());
             }
         }
+    }
+    if !role_owners.is_empty() {
+        return Err("Orphan marker role history".into());
     }
     if !bindings.is_empty() {
         return Err("Orphan laser recipe".into());
@@ -804,15 +819,18 @@ fn project_command(
             super::metrology::refresh(store, state);
             capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
             absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
+            // Eligibility is current cloud data, not disposable reconstruction history.
+            let compact_roles = || store.branch_recipes.iter()
+                .filter(|r| super::marker_roles::is_recipe(r)).cloned().collect::<Vec<_>>();
             if let ProjectCmd::EstimateProject { request, .. } = cmd {
                 // Compact files are standalone, even for an untouched branch.
                 let archives: Vec<_> = proj.nodes.iter_mut().map(|n| std::mem::take(&mut n.iterations)).collect();
                 let compact_metadata = scan_io::project::ProjectCaptureMetadata {
-                    cylinders: std::mem::take(&mut capture_metadata.cylinders), ..Default::default()
+                    cylinders: with_branches(&compact_roles(), capture_metadata.cylinders.clone())?, ..Default::default()
                 };
                 let compact_bytes = serialized_size(&proj, &compact_metadata)?
                     .checked_add(compact_points).ok_or("Project size overflow")?;
-                capture_metadata.cylinders = with_branches(&store.branch_recipes, compact_metadata.cylinders)?;
+                capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
                 for (n, iterations) in proj.nodes.iter_mut().zip(archives) {
                     n.iterations = iterations;
                 }
@@ -823,6 +841,7 @@ fn project_command(
                 return Ok(());
             }
             if compact {
+                capture_metadata.cylinders = with_branches(&compact_roles(), capture_metadata.cylinders)?;
                 for node in &mut proj.nodes { node.iterations.clear(); }
             } else {
                 capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
@@ -1176,6 +1195,7 @@ fn project_command(
                 .sum();
             store.color_keyframes = metadata.color_keyframes;
             store.branch_recipes = branches;
+            store.sync_marker_roles(state);
             super::fusion::cancel(store,state);
             store.capture_dependencies = metadata
                 .dependencies

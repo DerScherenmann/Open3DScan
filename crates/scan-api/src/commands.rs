@@ -31,6 +31,15 @@ pub enum UiCommand {
 /// Hardware discovery, scan modes, laser/LED parameters, and capture session controls.
 #[derive(Debug, Clone)]
 pub enum CaptureCmd {
+    SetMarkerMode(crate::MarkerMode),
+    /// Change the registration eligibility of scan-local markers only.
+    SetMarkerRole {
+        epoch: u64,
+        node: SceneNodeId,
+        expected: Vec<crate::DetectedMarker>,
+        indices: Vec<usize>,
+        role: crate::MarkerRole,
+    },
     /// Remove selected tracking references, not geometry. Reject stale index lists
     /// if the project, active scan or ordered marker snapshot changed.
     DeleteScanMarkers {
