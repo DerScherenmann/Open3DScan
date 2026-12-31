@@ -19,6 +19,10 @@ Schon in der Basis: Studio, fortsetzbare Messhistorie, SSD-Auslagerung und Wiede
 | Messqualität | Werkzeuge für Tiefenstützung, Strahl- und Linienvergleich, Unsicherheit, Flächentreue, Abdeckung, Trackinglücken und Wiederholbarkeit. CLI-Beispiele und Auswertungsskripte arbeiten offline. | Versuchscode ist nicht automatisch der Standardpfad. Mehr Punkte oder glattere Netze belegen keine höhere Genauigkeit. [Validierung](fusion-validation-0.12.md) · [Testmatrix](workflow-matrix-0.12.md) · [Benchmark](benchmark-0.12.md) |
 | Treiber | Ergänzte Temperatur-, IMU-, Empfangs- und Fehlerdiagnostik, RAW-Integritätsprüfungen, experimenteller direkter Stereoempfänger mit PTS-Paarung und IR2-JPEG-Blockübertrag. | V4L2 bleibt Standard. IR2-Blockübertrag repariert keine beschädigten IR1-RLE-Daten. 10-Bit- und Linienexperimente nicht mit regulärem Betrieb gleichsetzen. Temperaturaufzeichnung ist keine thermische Korrektur. [Übertragung](../protocol/orbbec-rle-frame.md) · [IMU](../protocol/raptor-imu-timing.md) · [Temperatur](../protocol/raptor-thermal-precision.md) |
 
+## Bildversatz und Messkette
+
+[IR2-Bildversatz: Fehlerbild, Gegenprobe, RAW-Replay und Grenzen der Korrektur](raptor-bildversatz-0.12.md) erklärt auch, wie sich beschädigte IR1-Daten von regulären 10-Bit-Werten unterscheiden und warum eine neue Fusion keine falsche Bildzuordnung repariert.
+
 ## Offene Arbeiten vor der Freigabe
 
 1. **Hardware-Sicherheit:** Abschaltung, Fehler beim Start, Abbruch, Timeout, Verlust der Steuerverbindung, Rückgabe der USB-Schnittstellen und erneuter Start müssen unabhängig verifiziert werden. Bis dahin keine Standardaktivierung des Direktpfads. Keine Firmware- oder EEPROM-Aktualisierung ist Teil dieses PRs.

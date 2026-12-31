@@ -31,6 +31,33 @@ fn frame(n: usize, lead: bool) -> Vec<u8> {
 }
 
 #[test]
+fn non_byte_aligned_carry_restores_exact_pixels() {
+    // Synthetic DC category 7, amplitude +64, EOB: 19 bits, then five pad bits.
+    let mut first = frame(BLOCKS, false);
+    first.truncate(first.len() - 5);
+    first.extend_from_slice(&[0x78, 0, 0x1f, 255, 217]);
+    // -64 cancels the carried DC after exactly one block. The last flat
+    // block belongs to the next image. Total entropy = BLOCKS * 12 + 7 bits.
+    let mut second = frame(BLOCKS, false);
+    second[HEADER] = 0x77;
+    second[HEADER + 1] = 0xe0;
+    second.insert(second.len() - 5, 1);
+
+    let mut decoder = Decoder::default();
+    decoder.decode(&first, 100000).unwrap();
+    let independent = crate::rle::decode_mjpg_gray(&second, 1920, 1200).unwrap();
+    assert_eq!(independent[0], 104);
+    let pixels = decoder.decode(&second, 120005).unwrap();
+    assert_eq!(decoder.pending_blocks(), 1);
+    // Quantizer 3: +64 * 3 / 8 = 24 gray levels above neutral.
+    assert_eq!(pixels.len(), 1920 * 1200);
+    for (i, &v) in pixels.iter().enumerate() {
+        let bright = i / 1920 < 8 && i % 1920 < 8;
+        assert_eq!(v, if bright { 152 } else { 128 }, "pixel {i}");
+    }
+}
+
+#[test]
 fn cumulative_surplus_beyond_three_and_clock_wrap() {
     let mut d = Decoder::default();
     let mut pts = u32::MAX - 10000;
