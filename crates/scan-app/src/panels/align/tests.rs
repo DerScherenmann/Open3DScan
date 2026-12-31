@@ -9,6 +9,23 @@ use crate::app::ribbon::catalog::Tool;
 use serde_json::json;
 
 #[test]
+fn legacy_preset_keys_dispatch_new_floor_and_axis_actions() {
+    for (mode, expected) in [
+        ("floor", CoordAlignAction::PlaceOnXyPlane),
+        ("axis", CoordAlignAction::CenterOnZAxis),
+    ] {
+        with_target(|ctx| {
+            let mut panel = AlignPanel::default();
+            let preset = json!({"mode":mode, "place_on_xz":false, "center_xz":false});
+            assert!(panel.restore(Tool::Coordinates, &preset));
+            assert!(panel.apply_operation(ctx, Tool::Coordinates));
+            assert!(matches!(ctx.commands.as_slice(),
+                [UiCommand::Edit(EditCmd::AlignToCoordSystem { action, .. })] if *action == expected));
+        });
+    }
+}
+
+#[test]
 fn coordinate_presets_are_independent_and_atomic() {
     let mut panel = AlignPanel::default();
     let base = panel.parameters(Tool::Base);
@@ -86,6 +103,23 @@ fn with_target(f: impl FnOnce(&mut PanelCtx<'_>)) {
 }
 
 #[test]
+fn auto_registration_explains_sample_gate_and_manual_fallback() {
+    with_target(|ctx| {
+        let mut panel = AlignPanel::default();
+        for (de, hint) in [(true, "Punktpaare"), (false, "point pairs")] {
+            let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+                panel.operation_ui(ui, ctx, Tool::Register, de);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(hint)
+                    && t.galley.text().contains("15 %") && t.galley.text().contains("5 mm"))));
+            assert!(ctx.commands.is_empty());
+        }
+    });
+}
+
+#[test]
 fn merge_requires_explicit_opt_in_for_hidden_parent() {
     with_target(|ctx| {
         let mut snap = ctx.snap.clone();
@@ -94,8 +128,21 @@ fn merge_requires_explicit_opt_in_for_hidden_parent() {
         parent.name = "Parent".into();
         parent.visible = false;
         snap.scene.insert(0, parent);
+        snap.cuts.push(scan_api::CutHistory {
+            target: SceneNodeId(5), revision: 3,
+            steps: vec![scan_api::FloorCut {
+                registration: Some(std::sync::Arc::new(scan_api::RegistrationFit {
+                    needs_review:true, reference:SceneNodeId(8), method:scan_api::AlignMethod::AutoFeature,
+                    rotation:[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]], translation_mm:[0.;3],
+                })),
+                orientation:Some(CoordAlignAction::Transform{rot_deg:[0.;3],translate_mm:[0.;3]}),
+                filter:None, original_ids:None, plane_normal:[0.,0.,1.],plane_d:0.,distance_mm:0.1,
+                remove_below:false,enabled:true,
+            }],
+        });
         for n in &snap.scene {
             snap.cloud_sources.push(scan_api::CloudSourceInfo {
+                retained_fields: 1,
                 node: n.id,
                 revision: 3,
                 kind: scan_api::CloudSourceKind::Original,
@@ -141,6 +188,8 @@ fn merge_requires_explicit_opt_in_for_hidden_parent() {
         frame(vec![]);
         let mut click = |name: &str| {
             let labels = frame(vec![]);
+            let warning = labels.iter().any(|(t,_)| t.contains("Registrierung prüfen: #5"));
+            assert_eq!(warning, name == "2 Scans vereinen");
             let pos = labels
                 .iter()
                 .find(|(t, _)| t.contains(name))
@@ -198,6 +247,33 @@ fn roi_multi_drops_hidden_parent_from_pair_and_keeps_visible_region() {
 }
 
 #[test]
+fn transform_shows_native_axes_and_turns_x_toward_y_about_z() {
+    with_target(|ctx| {
+        let mut panel = AlignPanel::default();
+        let values = json!({"rot_deg":[0,0,90],"translate_mm":[1,2,3]});
+        assert!(panel.restore(Tool::Transform, &values));
+        for (de, label) in [
+            (true, "+X rechts · +Y nach hinten · +Z oben"),
+            (false, "+X right · +Y away · +Z up"),
+        ] {
+            let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+                panel.operation_ui(ui, ctx, Tool::Transform, de);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::epaint::Shape::Text(t) if t.galley.text() == label)));
+            let (_, m) = ctx.interaction.preview_transform.unwrap();
+            // Pivot (5,5,5), asymmetric offset (2,1,4), then translation.
+            for (i, expected) in [5., 9., 12.].into_iter().enumerate() {
+                let value = 7. * m[0][i] + 6. * m[1][i] + 9. * m[2][i] + m[3][i];
+                assert!((value - expected).abs() < 1e-5);
+            }
+        }
+        assert!(ctx.commands.is_empty());
+    });
+}
+
+#[test]
 fn transform_previews_without_edits_until_applied() {
     with_target(|ctx| {
         let mut panel = AlignPanel::default();
@@ -244,6 +320,9 @@ fn base_requires_three_non_collinear_points_and_clears_picking() {
         assert!(ctx.commands.is_empty());
         ctx.interaction.coord_pick_points[2].pos_mm = [0., 0., 1.];
         assert!(panel.apply_operation(ctx, Tool::Base));
+        assert!(matches!(ctx.commands.as_slice(), [UiCommand::Edit(EditCmd::AlignToCoordSystem {
+            action: CoordAlignAction::PlaneToXy { flip_up: false, .. }, ..
+        })]));
         assert_eq!(ctx.commands.len(), 1);
         assert!(ctx.interaction.coord_pick_points.is_empty());
         assert_eq!(ctx.interaction.single_pick_mode, SinglePickMode::None);
@@ -275,9 +354,9 @@ fn opening_any_alignment_inspector_never_edits_geometry() {
         assert!(matches!(
             ctx.commands.as_slice(),
             [UiCommand::Edit(EditCmd::AlignToCoordSystem {
-                action: CoordAlignAction::AutoPca {
-                    place_on_xz: true,
-                    center_xz: true
+                action: CoordAlignAction::AutoPcaXy {
+                    place_on_xy: true,
+                    center_xy: true
                 },
                 ..
             })]

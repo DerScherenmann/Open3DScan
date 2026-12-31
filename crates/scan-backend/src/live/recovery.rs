@@ -61,7 +61,7 @@ impl Recovery {
             UiCommand::Edit(e)
                 if !matches!(
                     e,
-                    EditCmd::SelectPoints { .. }
+                    EditCmd::SelectBody { .. } | EditCmd::SelectPoints { .. }
                         | EditCmd::ClearSelection { .. }
                         | EditCmd::InvertSelection { .. }
                         | EditCmd::PreviewCleanup { .. }

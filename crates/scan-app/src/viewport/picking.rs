@@ -66,7 +66,6 @@ pub fn pick_marker(
     cursor: Pos2,
     max_radius_px: f32,
 ) -> Option<(usize, [f32; 3])> {
-    let eye = camera.eye();
     let r2 = max_radius_px * max_radius_px;
     let mut best: Option<(f32, f32, usize, [f32; 3])> = None;
     for (idx, m) in markers.iter().enumerate() {
@@ -74,10 +73,7 @@ pub fn pick_marker(
         if let Some(sp) = project_to_screen(camera, rect, aspect, wp) {
             let d2_px = sp.distance_sq(cursor);
             if d2_px <= r2 {
-                let dx = wp[0] - eye[0];
-                let dy = wp[1] - eye[1];
-                let dz = wp[2] - eye[2];
-                let depth2 = dx * dx + dy * dy + dz * dz;
+                let depth2 = camera.pick_depth_squared(wp);
                 let better = match best {
                     None => true,
                     Some((best_d2, best_depth2, _, _)) => {
@@ -104,20 +100,29 @@ pub fn pick_surface_point(
     cursor: Pos2,
     max_radius_px: f32,
 ) -> Option<[f32; 3]> {
-    let eye = camera.eye();
+    pick_surface_index(camera, rect, aspect, model, positions, cursor, max_radius_px)
+        .map(|i| positions[i])
+}
+
+pub(super) fn pick_surface_index(
+    camera: &OrbitCamera,
+    rect: Rect,
+    aspect: f32,
+    model: [[f32; 4]; 4],
+    positions: &[[f32; 3]],
+    cursor: Pos2,
+    max_radius_px: f32,
+) -> Option<usize> {
     let r2 = max_radius_px * max_radius_px;
-    let mut best: Option<(f32, [f32; 3])> = None;
-    for &p in positions {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, &p) in positions.iter().enumerate() {
         let wp = transform_point(model, p);
         if let Some(sp) = project_to_screen(camera, rect, aspect, wp) {
             let d2_px = sp.distance_sq(cursor);
             if d2_px <= r2 {
-                let dx = wp[0] - eye[0];
-                let dy = wp[1] - eye[1];
-                let dz = wp[2] - eye[2];
-                let depth2 = dx * dx + dy * dy + dz * dz;
+                let depth2 = camera.pick_depth_squared(wp);
                 if best.is_none_or(|(bd, _)| depth2 < bd) {
-                    best = Some((depth2, p));
+                    best = Some((depth2, i));
                 }
             }
         }

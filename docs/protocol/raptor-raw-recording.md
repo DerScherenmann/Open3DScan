@@ -81,12 +81,39 @@ so detaching the sink cannot split them. Queue overflow during the batch still
 fails the recording and prevents a clean seal. HID already has host receipt time
 in its record header and original device sample times in the payload.
 
+Experimental direct IR only: schema 2 (32 bytes) starts `[2, stream, 0, 0]`
+for streams 1/2. Sequence counts assembled frames per eye from zero, including
+decoder rejects. Both i64 slots and the image timestamp carry monotonic host EOF
+receipt in microseconds; transport flags must be zero. Bytes 28–31 hold raw
+wrapping UVC PTS (u32 LE), not exposure or host time. Archive each assembled
+original with timing and optional kind 12 rejection before pairing. Only match
+equal PTS in the same epoch. Live pair availability uses the later receipt;
+never overwrite the individual receipts in RAW. Sequence alone cannot detect
+USB losses before assembly; check framing, handoff drops and PTS gaps separately.
+
 Every safely bounded V4L2 buffer, including empty and `V4L2_BUF_FLAG_ERROR` buffers,
 is now offered to the raw sink before rejection. Payloads extending outside an
 mmap are fatal and never dereferenced or silently truncated. A received payload
 is delivered even if the following QBUF fails. Short IR1 RLE fragments are no
 longer silently omitted from rejection telemetry. Decoded-preview queue overflow
 does not remove an original already submitted to the independent raw sink.
+
+### IR1 interval estimate (live driver, not a RAW field)
+
+`v4l2_us` is `timeval.tv_sec * 1_000_000 + tv_usec`; `receipt_us` is
+host `CLOCK_MONOTONIC` after dequeue. Decode diagnostics include both and the
+original flags. Compare deltas within a clock, not the two absolute readings
+without checking clock type/source. Neither establishes device exposure time.
+
+The IR1 worker uses the `VIDIOC_S_PARM` reply (`timeperframe = n/d` **seconds
+per frame**), falling back to `1/requested_fps` if either component is zero.
+For successive decoded IR1 images it estimates missed intervals as
+`max(0, round(delta_v4l2_us * d / (1_000_000 * n)) - 1)`. A nonpositive or
+backwards timestamp clears the baseline. This is not a measured exposure count:
+negotiated and delivered rates may differ. Rejected buffers never advance the
+baseline; a trailing [short-buffer burst](orbbec-rle-frame.md) without a next
+valid image cannot yield a gap estimate. The negotiated fraction is not in
+kind 13. A failed RAW queue is a separate recording fault.
 
 ## Async writer and initial-context requirements
 

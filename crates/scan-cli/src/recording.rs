@@ -8,14 +8,19 @@ use std::{
 use scan_api::{ScanMode, TrackingMode};
 use scan_cal::orbbec_flash::{nir_stereo_calibration, parse_laser_flash_blob};
 use scan_compute::compute::{ComputeProfile, DepthPipeline};
-use scan_driver::sync::StereoSynchronizer;
+use scan_driver::sync::{StereoPair, StereoSynchronizer};
+use scan_driver::transport::raptor_bulk::ir2::Decoder;
 use scan_driver::{ScannerRegistry, SessionConfig, SessionPacket};
 use scan_io::raw_recording::{CaptureConfig, RawReader, RawRecord, RawRecorder, StreamKind};
+use scan_io::raw_recording::{CaptureTiming, FrameGapRecord, SessionEventRecord, SessionPhase};
 use scan_slam::{GlobalMarkerMap, MarkerHole, TsdfVolume, live::LiveRegistration};
 
 #[cfg(test)]
 #[path = "recording_tests.rs"]
 mod tests;
+
+#[path = "line_geometry.rs"]
+mod line_geometry;
 
 /// Cardan angles (deg) of a rotation matrix, for trace diagnostics only.
 fn euler_deg(r: &[[f64; 3]; 3]) -> (f64, f64, f64) {
@@ -31,7 +36,10 @@ fn euler_deg(r: &[[f64; 3]; 3]) -> (f64, f64, f64) {
     (yaw, pitch, roll)
 }
 
-fn recording_config_payload(cfg: &SessionConfig) -> Vec<u8> {
+fn recording_config_payload(
+    cfg: &SessionConfig,
+    geometry: Option<scan_driver::traits::PrecisionGeometry>,
+) -> Vec<u8> {
     let mode = match cfg.scan_mode {
         ScanMode::BlueLaser7Line => 0,
         ScanMode::NirStructuredLight => 1,
@@ -45,6 +53,9 @@ fn recording_config_payload(cfg: &SessionConfig) -> Vec<u8> {
         format!("\nrequested_session_config={cfg:?}\ncontrol_readback=unavailable_in_cli\n")
             .as_bytes(),
     );
+    if cfg.scan_mode == ScanMode::BlueLaser7Line && let Some(g) = geometry {
+        payload.extend_from_slice(format!("laser_geometry={}\n", g.raw_tag()).as_bytes());
+    }
     payload
 }
 
@@ -111,10 +122,22 @@ pub fn record(args: &[String]) -> Result<(), String> {
         start_armed: false,
     };
 
+    let selected = if mode == ScanMode::BlueLaser7Line {
+        scan_cal::cal_store::selected_override(&dev.info.driver_id, &dev.info.id.0)?
+    } else {
+        None
+    };
     let mut session = driver
         .start_session(&dev, cfg.clone())
         .map_err(|e| e.to_string())?;
-    let (cal, cal_records) = driver.load_calibration(&dev, mode)?;
+    let (factory, cal_records) = driver.load_calibration(&dev, mode)?;
+    let cal = match selected {
+        Some((id, calibration)) => {
+            eprintln!("Recording with CBR1 {id}");
+            calibration.apply_to_factory(&factory)
+        }
+        None => factory,
+    };
 
     let recorder = RawRecorder::create(Path::new(path)).map_err(|e| e.to_string())?;
     let sink = recorder.sink();
@@ -157,7 +180,7 @@ pub fn record(args: &[String]) -> Result<(), String> {
         fourcc: 0,
         sequence: 0,
         timestamp_us: scan_driver::monotonic_us(),
-        payload: recording_config_payload(&cfg),
+        payload: recording_config_payload(&cfg, session.precision_geometry()),
     })
     .map_err(|e| e.to_string())?;
 
@@ -208,25 +231,239 @@ pub fn record(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn process(args: &[String]) -> Result<(), String> {
-    let mut positional: Vec<&String> = Vec::new();
-    let mut trace_path: Option<&String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--trace" {
-            i += 1;
-            trace_path = args.get(i);
-        } else {
-            positional.push(&args[i]);
+// Direct capture writes [image, schema-2 timing] as one batch. Look ahead
+// one record without consuming the next legacy image or a session boundary.
+fn replay_records<R: std::io::Read>(
+    mut reader: RawReader<R>,
+) -> impl Iterator<Item = Result<(RawRecord, Option<u32>), String>> {
+    let mut records = std::iter::from_fn(move || reader.next_record().transpose()).peekable();
+    std::iter::from_fn(move || {
+        let rec = match records.next()? {
+            Ok(rec) => rec,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let direct =
+            |r: &RawRecord| r.kind == StreamKind::CaptureTiming && r.payload.first() == Some(&2);
+        if direct(&rec) {
+            return Some(Err("orphan direct CaptureTiming".into()));
         }
-        i += 1;
+        if matches!(rec.kind, StreamKind::Ir1 | StreamKind::Ir2)
+            && let Some(Ok(meta)) = records.next_if(|item| matches!(item, Ok(meta) if direct(meta)))
+        {
+            let clock = match CaptureTiming::decode(&meta.payload) {
+                Ok(clock) => clock,
+                Err(e) => return Some(Err(e.to_string())),
+            };
+            if (clock.stream, clock.sequence, clock.host_receipt_us)
+                != (rec.kind, rec.sequence, rec.timestamp_us)
+                || (meta.sequence, meta.timestamp_us) != (rec.sequence, rec.timestamp_us)
+            {
+                return Some(Err("direct CaptureTiming does not match image".into()));
+            }
+            return Some(Ok((rec, clock.uvc_pts)));
+        }
+        Some(Ok((rec, None)))
+    })
+}
+
+#[derive(Default)]
+struct DirectReplay {
+    right: Decoder,
+    pending: std::collections::VecDeque<(u32, SessionPacket, Option<Vec<u8>>)>,
+    paused: bool,
+    resume_at: Option<i64>,
+    discarded: usize,
+}
+
+impl DirectReplay {
+    fn decode(&mut self, rec: &RawRecord, pts: u32) -> Result<Vec<u8>, String> {
+        if rec.kind == StreamKind::Ir2 {
+            self.right.decode(&rec.payload, pts)
+        } else {
+            scan_driver::rle::extract_gray8_from_rle(&rec.payload, 1920, 1200)
+        }
     }
-    if positional.len() != 2 {
-        return Err("process <INPUT.raptor-raw> <OUTPUT.ply> [--trace PATH.csv]".into());
+
+    fn boundary(&mut self, phase: SessionPhase, time: i64) {
+        // A pause stops integration, not the camera or its entropy stream.
+        self.discarded += self.pending.len();
+        self.pending.clear();
+        self.paused = phase != SessionPhase::Resume;
+        self.resume_at = (!self.paused).then_some(time);
     }
-    let args = (positional[0], positional[1]);
-    let mut reader = RawReader::open(BufReader::new(
-        File::open(args.0).map_err(|e| e.to_string())?,
+
+    #[cfg(test)]
+    fn pair(&mut self, pts: u32, packet: SessionPacket) -> Option<StereoPair> {
+        self.pair_with_low(pts, packet, None).map(|p| p.0)
+    }
+
+    fn pair_with_low(
+        &mut self,
+        pts: u32,
+        packet: SessionPacket,
+        low: Option<Vec<u8>>,
+    ) -> Option<(StereoPair, Option<Vec<u8>>)> {
+        if self.paused {
+            return None;
+        }
+        let Some(index) = self.pending.iter().position(|(key, ..)| *key == pts) else {
+            // Evict in arrival order, including across u32 PTS rollover.
+            if self.pending.len() == 16 {
+                self.pending.pop_front();
+                self.discarded += 1;
+            }
+            self.pending.push_back((pts, packet, low));
+            return None;
+        };
+        let (_, other, other_low) = self.pending.remove(index)?;
+        let (mut ir1, mut ir2, low) = if matches!(packet, SessionPacket::Ir1 { .. }) {
+            (packet, other, low)
+        } else {
+            (other, packet, other_low)
+        };
+        let (
+            SessionPacket::Ir1 {
+                timestamp_us: l, ..
+            },
+            SessionPacket::Ir2 {
+                timestamp_us: r, ..
+            },
+        ) = (&mut ir1, &mut ir2)
+        else {
+            self.discarded += 2;
+            return None;
+        };
+        let available = (*l).max(*r);
+        if self.resume_at.is_some_and(|start| available < start) {
+            self.discarded += 2;
+            return None;
+        }
+        *l = available;
+        *r = available;
+        Some((StereoPair { ir1, ir2 }, low))
+    }
+}
+
+fn ir_packet(rec: &RawRecord, gray: Vec<u8>, is_laser_mode: bool) -> SessionPacket {
+    let (w, h) = (rec.width as u32, rec.height as u32);
+    if rec.kind == StreamKind::Ir1 {
+        SessionPacket::Ir1 {
+            sequence: rec.sequence,
+            timestamp_us: rec.timestamp_us,
+            width: w,
+            height: h,
+            gray8: gray,
+            is_laser_frame: is_laser_mode,
+        }
+    } else {
+        SessionPacket::Ir2 {
+            sequence: rec.sequence,
+            timestamp_us: rec.timestamp_us,
+            width: w,
+            height: h,
+            gray8: gray,
+        }
+    }
+}
+
+// A control reply can be archived after its first affected stereo pair.
+// Only recordings with a thermal header need a full indexing pass.
+fn thermal_history(path: &str) -> Result<scan_cal::raptor_temperature::History, String> {
+    use scan_cal::raptor_temperature::{CURRENT, History, UPDATE};
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut reader = RawReader::open(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut history = History::default();
+    let mut sample = None;
+    while let Some(r) = reader.next_record().map_err(|e| e.to_string())? {
+        match (r.kind, r.sequence) {
+            (StreamKind::CalibBlob, CURRENT) => sample = Some(r.payload),
+            (StreamKind::CalibBlob, scan_cal::capture::ACTIVE_CALIBRATION_RECORD_ID) => {
+                let Some(s) = &sample else { break };
+                history.start(s, scan_cal::capture::decode_active_calibration(&r.payload)?)?;
+            }
+            (StreamKind::CalibBlob, UPDATE) => history.push(r.timestamp_us, &r.payload)?,
+            (StreamKind::Ir1 | StreamKind::Ir2, _) if sample.is_none() => break,
+            _ => {}
+        }
+    }
+    Ok(history)
+}
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+enum LaserGeometry {
+    #[default]
+    Legacy,
+    Joint,
+    Lines,
+    Profile,
+}
+
+impl LaserGeometry {
+    fn requires_direct(self) -> bool {
+        matches!(self, Self::Lines | Self::Profile)
+    }
+
+    // Settings updates without a geometry tag keep the recorded session mode.
+    fn update(&mut self, context: &[u8]) -> Result<(), String> {
+        for line in context.split(|&v| v == b'\n') {
+            let next = match line {
+                b"laser_geometry=joint-v1" => Self::Joint,
+                b"laser_geometry=lines-v2" => Self::Lines,
+                b"laser_geometry=profile-v3" => Self::Profile,
+                _ => continue,
+            };
+            if *self != Self::Legacy && *self != next {
+                return Err("conflicting recorded laser_geometry".into());
+            }
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+pub fn process(args: &[String]) -> Result<(), String> {
+    process_impl(args, None)
+}
+
+pub(crate) fn process_raw_benchmark(input: &str, report: &str) -> Result<(), String> {
+    process_impl(&["--compare-lines".into(), input.into()], Some(report))
+}
+
+fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
+    use std::hash::{Hash, Hasher};
+    let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+    let mut profile_delta = line_geometry::Audit::default();
+    let mut timings: [Vec<f64>; 4] = Default::default();
+    let usage = "process <INPUT.raptor-raw> <OUTPUT.ply> [--trace PATH.csv] | process --compare-lines <INPUT.raptor-raw> [PAIRS]";
+    let (input, output, trace_path, limit) = if args.first().is_some_and(|s| s == "--compare-lines")
+    {
+        let limit = match &args[1..] {
+            [_] => None,
+            [_, n] => Some(n.parse::<usize>().ok().filter(|&n| n > 0).ok_or(usage)?),
+            _ => return Err(usage.into()),
+        };
+        (&args[1], None, None, limit)
+    } else {
+        let mut positional = Vec::new();
+        let mut trace = None;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--trace" => trace = Some(iter.next().ok_or(usage)?),
+                "--compare-lines" => return Err(usage.into()),
+                _ => positional.push(arg),
+            }
+        }
+        let [input, output] = positional[..] else {
+            return Err(usage.into());
+        };
+        (input, Some(output), trace, None)
+    };
+    let compare = output.is_none();
+    let mut totals = [(0usize, Duration::ZERO); 4];
+    let mut audit = line_geometry::Audit::default();
+    let thermal = thermal_history(input)?;
+    let reader = RawReader::open(BufReader::new(
+        File::open(input).map_err(|e| e.to_string())?,
     ))
     .map_err(|e| e.to_string())?;
     let mut calibration = None;
@@ -236,6 +473,12 @@ pub fn process(args: &[String]) -> Result<(), String> {
     let mut runtime = None;
     let mut rgb: Option<scan_driver::texture::RgbKeyframe> = None;
     let mut sync = StereoSynchronizer::default();
+    let mut direct = DirectReplay::default();
+    let mut direct_stream = false;
+    // Replay follows the recorded geometry, not the current capture environment.
+    let mut geometry = LaserGeometry::default();
+    let mut refined_pairs = 0usize;
+    let mut reset_pose = false;
     let mut markers = GlobalMarkerMap::new();
     let mut marker_pose = None;
     let mut marker_time = None;
@@ -259,7 +502,14 @@ pub fn process(args: &[String]) -> Result<(), String> {
             .into(),
     );
 
-    while let Some(rec) = reader.next_record().map_err(|e| e.to_string())? {
+    for record in replay_records(reader) {
+        let (mut rec, pts) = record?;
+        if report.is_some() {
+            std::mem::discriminant(&rec.kind).hash(&mut fingerprint);
+            rec.sequence.hash(&mut fingerprint);
+            pts.hash(&mut fingerprint);
+            rec.payload.hash(&mut fingerprint);
+        }
         if complete {
             return Err("records after recording end marker".into());
         }
@@ -278,6 +528,8 @@ pub fn process(args: &[String]) -> Result<(), String> {
                             Some(scan_cal::capture::decode_active_calibration(&rec.payload)?);
                         active_calibration = true;
                     }
+                    scan_cal::raptor_temperature::UPDATE
+                    | scan_cal::raptor_temperature::CURRENT => {}
                     4026 => baseline = Some(rec.payload),
                     4027 => runtime = Some(rec.payload),
                     0 | 0x200000 => {
@@ -308,6 +560,7 @@ pub fn process(args: &[String]) -> Result<(), String> {
                     active_calibration = false;
                     calibration = None;
                 }
+                geometry.update(&context.context)?;
                 config = Some((scan_mode, context.marker_tracking));
                 continue;
             }
@@ -333,16 +586,31 @@ pub fn process(args: &[String]) -> Result<(), String> {
                 });
                 continue;
             }
-            // Metadata are replayed by the IO integrity inspector, never treated
-            // as an IR2 image. Original records remain untouched in the capture.
-            StreamKind::SettingsChanged
-            | StreamKind::SessionEvent
-            | StreamKind::FrameGap
-            | StreamKind::FrameRejected
-            | StreamKind::CaptureTiming => continue,
+            StreamKind::SessionEvent => {
+                let event = SessionEventRecord::decode(&rec.payload).map_err(|e| e.to_string())?;
+                direct.boundary(event.phase, rec.timestamp_us);
+                reset_pose = event.phase == SessionPhase::Resume;
+                continue;
+            }
+            StreamKind::FrameGap => {
+                if FrameGapRecord::decode(&rec.payload)
+                    .is_ok_and(|gap| gap.stream == StreamKind::Ir2)
+                {
+                    direct.right.reset();
+                }
+                continue;
+            }
+            StreamKind::SettingsChanged | StreamKind::FrameRejected | StreamKind::CaptureTiming => {
+                continue;
+            }
             StreamKind::Ir1 | StreamKind::Ir2 => {}
         }
         let (mode, requires_markers) = config.ok_or("recording lacks capture configuration")?;
+        if (compare || geometry.requires_direct())
+            && (pts.is_none() || mode != ScanMode::BlueLaser7Line)
+        {
+            return Err("lines-v2 requires direct seven-line CaptureTiming with PTS".into());
+        }
         let is_laser_mode = matches!(
             mode,
             ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
@@ -361,7 +629,34 @@ pub fn process(args: &[String]) -> Result<(), String> {
         let cal = calibration.as_ref().ok_or(
             "recording lacks embedded calibration; legacy IR1-only files cannot reproduce stereo geometry",
         )?;
-        let gray = if rec.fourcc == u32::from_le_bytes(*b"MJPG") {
+        let mut low = None;
+        let gray = if let Some(pts) = pts {
+            direct_stream = true;
+            if (w, h) != (1920, 1200) || rec.fourcc != u32::from_le_bytes(*b"MJPG") {
+                return Err("unsupported direct Raptor image format".into());
+            }
+            // Decode in camera order before phase filtering or stereo pairing.
+            let decoded = if (compare || geometry != LaserGeometry::Legacy)
+                && mode == ScanMode::BlueLaser7Line
+                && rec.kind == StreamKind::Ir1
+            {
+                scan_driver::rle::extract_gray8_with_low2_from_rle(&rec.payload, 1920, 1200).map(
+                    |(gray, bits)| {
+                        low = Some(bits);
+                        gray
+                    },
+                )
+            } else {
+                direct.decode(&rec, pts)
+            };
+            let Ok(gray) = decoded else {
+                rejected += 1;
+                continue;
+            };
+            gray
+        } else if direct_stream {
+            return Err("missing direct CaptureTiming".into());
+        } else if rec.fourcc == u32::from_le_bytes(*b"MJPG") {
             match scan_driver::rle::decode_mjpg_gray(&rec.payload, w as usize, h as usize) {
                 Ok(g) => g,
                 Err(_) => {
@@ -372,31 +667,25 @@ pub fn process(args: &[String]) -> Result<(), String> {
         } else if rec.fourcc == u32::from_le_bytes(*b"GREY")
             && rec.payload.len() == (w * h) as usize
         {
-            rec.payload
+            std::mem::take(&mut rec.payload)
         } else {
             return Err("unsupported frame format in recording".into());
         };
-        let packet = if rec.kind == StreamKind::Ir1 {
-            SessionPacket::Ir1 {
-                sequence: rec.sequence,
-                timestamp_us: rec.timestamp_us,
-                width: w,
-                height: h,
-                gray8: gray,
-                is_laser_frame: is_laser_mode,
-            }
+        let packet = ir_packet(&rec, gray, is_laser_mode);
+        let pair = if let Some(pts) = pts {
+            direct.pair_with_low(pts, packet, low)
         } else {
-            SessionPacket::Ir2 {
-                sequence: rec.sequence,
-                timestamp_us: rec.timestamp_us,
-                width: w,
-                height: h,
-                gray8: gray,
-            }
+            sync.push(packet).map(|pair| (pair, None))
         };
-        let Some(pair) = sync.push(packet) else {
+        let Some((pair, low)) = pair else {
             continue;
         };
+        if direct_stream && reset_pose {
+            marker_pose = None;
+            marker_time = None;
+            registration.clear_pose();
+            reset_pose = false;
+        }
         pairs += 1;
         let SessionPacket::Ir1 {
             width,
@@ -412,7 +701,7 @@ pub fn process(args: &[String]) -> Result<(), String> {
         let SessionPacket::Ir2 { gray8: right, .. } = pair.ir2 else {
             unreachable!()
         };
-
+        let cal = thermal.at(timestamp_us).unwrap_or(cal);
         let pipe = pipeline.get_or_insert_with(|| {
             let mut profile = ComputeProfile::default();
             profile.markers.use_nir_detector = !is_laser_mode;
@@ -423,8 +712,12 @@ pub fn process(args: &[String]) -> Result<(), String> {
             DepthPipeline::cpu_reference(profile)
         });
 
-        if requires_markers {
-            let obs = pipe.detect_and_triangulate_markers(&left, &right, width, height, Some(cal));
+        let obs = if requires_markers {
+            pipe.detect_and_triangulate_markers(&left, &right, width, height, Some(cal))
+        } else {
+            Default::default()
+        };
+        if requires_markers && !compare {
             obs_count_last = obs.markers_3d.len();
             obs_last = obs.markers_3d.clone();
             let marker_match =
@@ -436,7 +729,76 @@ pub fn process(args: &[String]) -> Result<(), String> {
         if !is_laser_frame && is_laser_mode {
             continue;
         }
-        let pts = pipe.reconstruct_depth(mode, &left, &right, width, height, cal)?;
+        let pts = if let Some(low) = low {
+            let reconstruct = |variant: LaserGeometry| {
+                // The old Joint replay used no masks. In the paired control all
+                // variants get the same observed marker exclusions and Z range.
+                let (m1, m2) = if compare || variant.requires_direct() {
+                    (obs.ir1_blobs.as_slice(), obs.ir2_blobs.as_slice())
+                } else {
+                    (&[][..], &[][..])
+                };
+                let refine = match variant {
+                    LaserGeometry::Legacy => {
+                        return pipe.reconstruct_laser_points_masked(
+                            &left, &right, width, height, m1, m2, cal, 100., 550.,
+                        );
+                    }
+                    LaserGeometry::Joint => DepthPipeline::reconstruct_joint,
+                    LaserGeometry::Lines => DepthPipeline::reconstruct_lines_v2,
+                    LaserGeometry::Profile => DepthPipeline::reconstruct_profile_v3,
+                };
+                refine(
+                    pipe, &left, &right, &low, width, height, None, m1, m2, cal, 100., 550.,
+                )
+            };
+            if compare {
+                // Rotate first position to distribute cache effects across variants.
+                let mut sets: [Vec<_>; 4] = Default::default();
+                for offset in 0..4 {
+                    let i = (refined_pairs + offset) % 4;
+                    let variant = [
+                        LaserGeometry::Legacy,
+                        LaserGeometry::Joint,
+                        LaserGeometry::Lines,
+                        LaserGeometry::Profile,
+                    ][i];
+                    let start = Instant::now();
+                    let points = reconstruct(variant)?;
+                    let elapsed = start.elapsed();
+                    totals[i].1 += elapsed;
+                    totals[i].0 += points.len();
+                    if report.is_some() {
+                        timings[i].push(elapsed.as_secs_f64() * 1000.);
+                    }
+                    sets[i] = points;
+                }
+                audit.record(
+                    [&sets[0], &sets[1], &sets[2]],
+                    line_geometry::Phase::WithinFrame,
+                );
+                if report.is_some() {
+                    profile_delta.record(
+                        [&sets[2], &sets[2], &sets[3]],
+                        line_geometry::Phase::WithinFrame,
+                    );
+                }
+                refined_pairs += 1;
+                if limit == Some(refined_pairs) {
+                    break;
+                }
+                continue;
+            }
+            refined_pairs += 1;
+            reconstruct(geometry)?
+                .into_iter()
+                .map(|p| p.point_mm)
+                .collect()
+        } else if compare || geometry.requires_direct() {
+            return Err("lines-v2 requires IR1 low bits".into());
+        } else {
+            pipe.reconstruct_depth(mode, &left, &right, width, height, cal)?
+        };
         last_pts_count = pts.len();
         let pose = marker_pose.filter(|_| {
             marker_time.is_some_and(|t| timestamp_us >= t && timestamp_us - t <= 40_000)
@@ -515,9 +877,50 @@ pub fn process(args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    if !complete {
+    if !complete && limit != Some(refined_pairs) {
         return Err("recording incomplete: missing clean end marker".into());
     }
+    let Some(output) = output else {
+        if refined_pairs == 0 {
+            return Err("no direct stereo pairs to compare".into());
+        }
+        println!(
+            "pairs={refined_pairs} rejected={rejected} unpaired={} complete={complete}",
+            direct.discarded + direct.pending.len()
+        );
+        audit.print();
+        let names = ["legacy", "joint-v1", "lines-v2", "profile-v3"];
+        if let Some(path) = report {
+            let stages = timings
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut t)| {
+                    t.sort_unstable_by(f64::total_cmp);
+                    serde_json::json!({"name":names[i],"backend":"cpu","points":totals[i].0,
+                    "p50_ms":t[t.len()/2], "p95_ms":t[(95*t.len()).div_ceil(100)-1],
+                    "mean_ms":totals[i].1.as_secs_f64()*1000./refined_pairs as f64})
+                })
+                .collect();
+            let data = crate::bench::raw_report(
+                fingerprint.finish(),
+                refined_pairs,
+                rejected,
+                direct.discarded + direct.pending.len(),
+                stages,
+                profile_delta.paired_json(),
+            );
+            let file = File::create_new(path).map_err(|e| e.to_string())?;
+            serde_json::to_writer_pretty(file, &data).map_err(|e| e.to_string())?;
+        }
+        for (name, (points, elapsed)) in names.into_iter().zip(totals) {
+            let ms = elapsed.as_secs_f64() * 1000.;
+            println!(
+                "laser_geometry={name} points={points} reconstruction_ms={ms:.3} ms_per_pair={:.3}",
+                ms / refined_pairs as f64
+            );
+        }
+        return Ok(());
+    };
     if pairs == 0 || accepted == 0 {
         return Err(format!(
             "no registered stereo geometry: pairs={pairs}, accepted={accepted}, rejected={rejected}, last_pts={last_pts_count}"
@@ -547,7 +950,7 @@ pub fn process(args: &[String]) -> Result<(), String> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(args.1)
+        .open(output)
         .map_err(|e| e.to_string())?;
     scan_io::mesh_export::write_ply_points(
         file,
@@ -562,9 +965,19 @@ pub fn process(args: &[String]) -> Result<(), String> {
         std::fs::write(tp, out).map_err(|e| e.to_string())?;
         println!("wrote marker trace to {tp}");
     }
+    if refined_pairs > 0 {
+        let name = if geometry == LaserGeometry::Profile {
+            "profile-v3"
+        } else if geometry == LaserGeometry::Lines {
+            "lines-v2"
+        } else {
+            "joint-v1"
+        };
+        println!("laser_geometry={name} pairs={refined_pairs}");
+    }
     println!(
         "pairs={pairs} accepted={accepted} rejected={rejected} unpaired={} IMU samples={imu_samples} fused points={}",
-        sync.discarded,
+        sync.discarded + (direct.discarded + direct.pending.len()) as u64,
         mesh.vertices.len()
     );
     Ok(())

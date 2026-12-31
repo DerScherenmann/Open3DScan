@@ -12,7 +12,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use scan_api::PointCloudBuffer;
-use scan_compute::compute::{TsdfConfig, TsdfIntegrator};
 use scan_slam::MarkerHole;
 use scan_slam::tsdf::live_adaptive::{
     LiveAdaptiveConfig, LiveAdaptiveCounts, LiveAdaptiveTsdf, LiveDirection, LiveFrameReport,
@@ -53,7 +52,6 @@ pub(super) struct FusionInbox {
     pub adaptive_frame: Option<LiveFrameReport>,
     adaptive_capacity_seen: bool,
     pub shift_rejections: usize,
-    pub tsdf_elapsed: Vec<Duration>,
     pub tsdf_error: Option<String>,
     pub fusion_elapsed: Vec<Duration>,
     /// Recycled old surface vectors returned by the worker thread so freeing/reusing
@@ -72,9 +70,7 @@ pub(super) struct IntegrateJob {
     /// LiveScannerBackend. The adaptive projective TSDF requires this orientation.
     pub view_dirs: Option<Vec<[f64; 3]>>,
     pub marker_holes: Vec<MarkerHole>,
-    #[allow(dead_code)]
-    pub tsdf: Arc<dyn TsdfIntegrator>,
-    pub tsdf_cfg: TsdfConfig,
+    pub truncation_voxels: f32,
     pub frame_index: u64,
     pub noise: scan_api::NoiseFilter,
     pub budget_mib: Option<u32>,
@@ -83,7 +79,6 @@ pub(super) struct IntegrateJob {
     pub max_voxels: usize,
 }
 
-#[allow(dead_code)] // Constructed by the caller when opting into adaptive Live fusion.
 enum FusionField {
     Fixed(Arc<Mutex<TsdfVolume>>),
     Adaptive(Box<LiveAdaptiveTsdf>),
@@ -101,6 +96,7 @@ impl FusionField {
         }
     }
 
+    #[cfg(test)]
     fn mark_all_chunks_dirty(&self) {
         if let Self::Fixed(v) = self {
             lock_volume(v).mark_all_chunks_dirty();
@@ -108,9 +104,34 @@ impl FusionField {
     }
 }
 
+// Account reserved buffer capacity, not just used samples. Each frame costs at
+// least one slot; dense frames cost more. The lease also covers work in flight.
+struct Reservation(Arc<AtomicUsize>, usize);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+impl IntegrateJob {
+    fn slots(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        let mut size = bytes(&self.points) + bytes(&self.normals) + bytes(&self.marker_holes)
+            + self.colors.as_ref().map_or(0, bytes) + self.view_dirs.as_ref().map_or(0, bytes);
+        if let Some(t) = &self.timeline {
+            size += bytes(&t.markers) + t.laser.as_ref().map_or(0, |d| bytes(&d.ids));
+        }
+        size.div_ceil(512 * 1024).max(1)
+    }
+}
+
 enum FusionCmd {
     Reset(FusionField),
-    Integrate(IntegrateJob),
+    Integrate(IntegrateJob, Reservation),
+    #[cfg(test)]
     RebuildLiveSurface {
         min_weight: f32,
         min_obs_frames: u16,
@@ -136,6 +157,7 @@ enum FusionCmd {
 }
 
 pub(super) struct FusionWorker {
+    reserved: Arc<AtomicUsize>,
     tx: SyncSender<FusionCmd>,
     pending_final: Option<FusionCmd>,
     inbox: Arc<Mutex<FusionInbox>>,
@@ -158,8 +180,17 @@ impl FusionWorker {
             Duration::from_millis(500)
         }
     }
-    /// Maximum queued integration batches before dropping excess to protect tracking latency.
-    const QUEUE_CAPACITY: usize = 16;
+    // At 50 Hz allow >2 s of typical laser frames, at most 64 MiB vector storage.
+    const QUEUE_CAPACITY: usize = 128;
+
+    pub fn near_limit(&self) -> bool {
+        self.reserved.load(Ordering::Relaxed) >= Self::QUEUE_CAPACITY - 8
+    }
+
+    // Reserve twice the previous extraction time for integration, never throttle finalization.
+    fn preview_delay(base: Duration, cost: Duration) -> Duration {
+        base.max(cost.saturating_mul(2).min(Duration::from_secs(2)))
+    }
 
     pub fn new(voxel_size_mm: f32) -> Self {
         let (tx, rx) = mpsc::sync_channel(Self::QUEUE_CAPACITY);
@@ -168,6 +199,7 @@ impl FusionWorker {
         let handle = Self::spawn_worker(voxel_size_mm, rx, &inbox, &voxel_count);
 
         Self {
+            reserved: Default::default(),
             tx,
             pending_final: None,
             inbox,
@@ -215,7 +247,6 @@ impl FusionWorker {
         }
     }
 
-    #[allow(dead_code)]
     pub fn voxel_size_mm(&self) -> f32 {
         self.voxel_size_mm
     }
@@ -249,7 +280,6 @@ impl FusionWorker {
 
     /// Pre-arm mode selection: start a fresh adaptive volume without changing
     /// the device, frame recording, or the integration job payload.
-    #[allow(dead_code)] // Pre-arm selection is wired by LiveScannerBackend.
     pub fn reset_adaptive(&mut self, cfg: LiveAdaptiveConfig) -> Result<(), &'static str> {
         let volume = LiveAdaptiveTsdf::new(cfg)?;
         self.reset_field(cfg.coarse_mm, FusionField::Adaptive(Box::new(volume)))
@@ -276,7 +306,13 @@ impl FusionWorker {
     /// Returns `false` if the fusion queue is saturated, the worker died, or the
     /// batch was dropped.
     pub fn try_integrate(&self, job: IntegrateJob) -> bool {
-        match self.tx.try_send(FusionCmd::Integrate(job)) {
+        let slots = job.slots();
+        let used = self.reserved.fetch_add(slots, Ordering::Relaxed);
+        let lease = Reservation(self.reserved.clone(), slots);
+        if used + slots > Self::QUEUE_CAPACITY {
+            return false;
+        }
+        match self.tx.try_send(FusionCmd::Integrate(job, lease)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => false,
             Err(TrySendError::Disconnected(_)) => {
@@ -286,7 +322,7 @@ impl FusionWorker {
         }
     }
 
-    /// Request a full live-surface rebuild (e.g. after toggling noise voxel pruning).
+    #[cfg(test)]
     pub fn rebuild_live_surface(&self, min_weight: f32, min_obs_frames: u16) {
         let _ = self.send(FusionCmd::RebuildLiveSurface {
             min_weight,
@@ -384,6 +420,7 @@ fn fusion_thread_main(
     let mut volume = FusionField::fixed(initial_voxel_size);
     let mut live_surface = LiveSurfaceCache::default();
     let mut last_surface_at: Option<Instant> = None;
+    let mut surface_cost = Duration::ZERO;
     let mut last_vertex_count: usize = 0;
     let mut pending_surface_params: Option<(f32, u16)> = None;
     let mut latest_marker_holes: Vec<MarkerHole> = Vec::new();
@@ -407,7 +444,7 @@ fn fusion_thread_main(
                 marker_holes_changed = false;
                 voxel_count.store(0, Ordering::Relaxed);
             }
-            FusionCmd::Integrate(first_job) => {
+            FusionCmd::Integrate(first_job, lease) => {
                 process_integrate_job(
                     first_job,
                     &mut volume,
@@ -417,11 +454,12 @@ fn fusion_thread_main(
                     &mut latest_marker_holes,
                     &mut marker_holes_changed,
                 );
+                drop(lease);
                 // Coalesce any additional already-queued integration jobs before meshing
                 // so a burst after pruning meshes once instead of per-frame.
                 loop {
                     match rx.try_recv() {
-                        Ok(FusionCmd::Integrate(next_job)) => {
+                        Ok(FusionCmd::Integrate(next_job, _lease)) => {
                             process_integrate_job(
                                 next_job,
                                 &mut volume,
@@ -448,6 +486,7 @@ fn fusion_thread_main(
                             voxel_count.store(0, Ordering::Relaxed);
                             break;
                         }
+                        #[cfg(test)]
                         Ok(FusionCmd::RebuildLiveSurface {
                             min_weight,
                             min_obs_frames,
@@ -493,9 +532,10 @@ fn fusion_thread_main(
                         // Never throttle integration or the final publication.
                         let ms =
                             crate::current_preview_profile().mesh_ms(interval.as_millis() as u64);
-                        t.elapsed() >= Duration::from_millis(ms)
+                        t.elapsed() >= FusionWorker::preview_delay(Duration::from_millis(ms), surface_cost)
                     })
                 {
+                    let started = Instant::now();
                     let only_dirty_holes = !marker_holes_changed;
                     marker_holes_changed = false;
                     let recycled = inbox
@@ -520,11 +560,13 @@ fn fusion_thread_main(
                             }
                             guard.latest_surface = Some(merged);
                         }
-                        last_surface_at = Some(Instant::now());
                     }
+                    surface_cost = started.elapsed();
+                    last_surface_at = Some(Instant::now());
                     pending_surface_params = None;
                 }
             }
+            #[cfg(test)]
             FusionCmd::RebuildLiveSurface {
                 min_weight,
                 min_obs_frames,
@@ -630,8 +672,7 @@ pub(crate) mod capture_stop_tests {
             points,
             colors: None,
             marker_holes: Vec::new(),
-            tsdf: Arc::new(scan_compute::compute::CpuTsdfIntegrator),
-            tsdf_cfg: Default::default(),
+            truncation_voxels: scan_compute::compute::TsdfConfig::default().truncation_voxels,
             frame_index,
             noise: scan_api::NoiseFilter::Off,
             budget_mib: None,
@@ -754,6 +795,55 @@ pub(crate) mod capture_stop_tests {
     }
 
     #[test]
+    fn stalled_fusion_drains_two_seconds_in_order_before_final() {
+        let mut fusion = FusionWorker::new(0.5);
+        let volume = fusion.share_volume().unwrap();
+        let lock = volume.lock().unwrap();
+        let log = Arc::new(Mutex::new(crate::timeline::Timeline::new(
+            0.5, 2., [0; 32], scan_api::NoiseFilter::Off,
+        )));
+        let mut accepted = 0;
+        for i in 0..100 {
+            let mut job = adaptive_test_job(i);
+            job.timeline = Some(crate::timeline::Stamp {
+                log: log.clone(), timestamp: i as i64, markers: vec![], laser: None,
+            });
+            accepted += usize::from(fusion.try_integrate(job));
+        }
+        let reply = fusion.request_final(vec![], 1., 1, 0);
+        drop(lock);
+        assert_eq!(accepted, 100);
+        reply.recv_timeout(Duration::from_secs(5)).unwrap();
+        let t = log.lock().unwrap();
+        assert_eq!(t.cursor, 100);
+        assert!(t.frames.iter().enumerate().all(|(i,f)| f.timestamp == i as i64 && f.parent == i));
+        assert!(fusion.poll_inbox().latest_surface.is_none());
+    }
+
+    #[test]
+    fn stalled_fusion_warns_before_capacity_and_recovers() {
+        let fusion = FusionWorker::new(0.5);
+        let volume = fusion.share_volume().unwrap();
+        let lock = volume.lock().unwrap();
+        for i in 0..120 {
+            assert!(fusion.try_integrate(adaptive_test_job(i)));
+        }
+        let pressure = fusion.near_limit();
+        drop(lock);
+        fusion.share_volume().unwrap();
+        assert!(pressure);
+        assert!(!fusion.near_limit());
+        assert_eq!(fusion.reserved.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stalled_fusion_backs_off_expensive_preview() {
+        let delay = FusionWorker::preview_delay(Duration::from_millis(120), Duration::from_millis(350));
+        assert!(delay >= Duration::from_millis(700));
+        assert_eq!(FusionWorker::preview_delay(Duration::from_millis(120), Duration::ZERO), Duration::from_millis(120));
+    }
+
+    #[test]
     fn full_fusion_queue_defers_final_mesh_without_waiting_for_it() {
         let (tx, rx) = mpsc::sync_channel(1);
         let (answer_tx, _answer_rx) = mpsc::sync_channel(1);
@@ -761,6 +851,7 @@ pub(crate) mod capture_stop_tests {
             .ok()
             .unwrap();
         let mut fusion = FusionWorker {
+            reserved: Default::default(),
             tx,
             pending_final: None,
             inbox: Default::default(),
@@ -861,6 +952,8 @@ fn process_integrate_job(
         }
         *latest_marker_holes = job.marker_holes;
     }
+    // Include lock contention, pruning and journal handoff.
+    let start = Instant::now();
     let mut volume = volume.lock().unwrap_or_else(|e| e.into_inner());
     volume.set_metric_noise(job.noise == scan_api::NoiseFilter::Adaptive);
     let prune = job.noise == scan_api::NoiseFilter::Classic
@@ -887,13 +980,12 @@ fn process_integrate_job(
 
     // Integrate directly into the sparse CPU TSDF volume on the dedicated fusion thread,
     // avoiding the 125× GPU->CPU staging readback (20-40 MB/frame) and GPU queue stalls.
-    let start = Instant::now();
     if let Err(error) = volume.integrate_points_world(
         &job.points,
         &job.normals,
         job.colors.as_deref(),
         job.view_dirs.as_deref(),
-        job.tsdf_cfg.truncation_voxels,
+        job.truncation_voxels,
     ) {
         if let Ok(mut guard) = inbox.lock() {
             guard.tsdf_error = Some(format!(
@@ -903,8 +995,8 @@ fn process_integrate_job(
         }
         return;
     }
-    let elapsed = start.elapsed();
     voxel_count.store(volume.voxel_count(), Ordering::Relaxed);
+    drop(volume);
     // A job refused for capacity, a full queue or a TSDF error is not an edit step.
     if let Some(stamp) = job.timeline {
         stamp.log.lock().unwrap().push(
@@ -918,7 +1010,7 @@ fn process_integrate_job(
         );
     }
     if let Ok(mut guard) = inbox.lock() {
-        guard.fusion_elapsed.push(elapsed);
+        guard.fusion_elapsed.push(start.elapsed());
     }
     *pending_surface_params = Some((job.min_weight, job.min_obs_frames));
 }

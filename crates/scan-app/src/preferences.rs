@@ -6,8 +6,34 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::controls::Controls;
+use scan_api::{RecordingMode, RecordingSettings};
 use scan_backend::CaptureProfile;
 use scan_compute::gpu::DeviceChoice;
+
+// Shared by preferences and scan tiles. Persist stable keys, not localized labels.
+pub(crate) fn recording_key(value: RecordingSettings) -> String {
+    let mode = match value.mode {
+        RecordingMode::Standard => "standard",
+        RecordingMode::Full => "full",
+        RecordingMode::Diagnostics => "diagnostics",
+    };
+    format!("{mode}:{}", value.buffer_mib)
+}
+
+pub(crate) fn parse_recording(key: &str) -> Option<RecordingSettings> {
+    let (mode, mib) = key.split_once(':')?;
+    let value = RecordingSettings {
+        mode: match mode {
+            "standard" => RecordingMode::Standard,
+            "full" => RecordingMode::Full,
+            "diagnostics" => RecordingMode::Diagnostics,
+            _ => return None,
+        },
+        buffer_mib: mib.parse().ok()?,
+    };
+    value.validate().ok()?;
+    Some(value)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -44,6 +70,7 @@ pub struct Preferences {
     pub floating_tools: bool,
     pub performance: u8,
     pub capture: CaptureProfile,
+    pub recording: RecordingSettings,
     pub ssd_mode: SsdMode,
     pub ssd_gib: u64,
     pub controls: Controls,
@@ -61,6 +88,7 @@ impl Default for Preferences {
             floating_tools: false,
             performance: 0,
             capture: CaptureProfile::HighEnd,
+            recording: RecordingSettings::default(),
             ssd_mode: SsdMode::Fixed,
             ssd_gib: 16,
             controls: Controls::default(),
@@ -122,6 +150,7 @@ impl Preferences {
                     _ => SsdMode::Fixed,
                 },
                 ("ssd_gib", v) => prefs.ssd_gib = v.parse().unwrap_or(prefs.ssd_gib),
+                ("recording", v) => prefs.recording = parse_recording(v).unwrap_or_default(),
                 ("capture", v) => prefs.capture = match v {
                     "classic" => CaptureProfile::Classic,
                     "laser-plus" => CaptureProfile::LaserPlus,
@@ -154,7 +183,7 @@ impl Preferences {
             Design::Graphite => "graphite",
         };
         format!(
-            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nfloating_tools={}\nperformance={}\ncapture={}\nssd_mode={}\nssd_gib={}\n{}",
+            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nfloating_tools={}\nperformance={}\ncapture={}\nrecording={}\nssd_mode={}\nssd_gib={}\n{}",
             device_name(&prefs.render),
             device_name(&prefs.compute),
             prefs.text("de", "en"),
@@ -167,6 +196,7 @@ impl Preferences {
                 CaptureProfile::LaserPlus => "laser-plus",
                 CaptureProfile::HighEnd => "high-end",
             },
+            recording_key(prefs.recording),
             match prefs.ssd_mode {
                 SsdMode::Auto => "auto",
                 SsdMode::Fixed => "fixed",
@@ -242,6 +272,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_legacy_and_invalid_settings_keep_full_auto() {
+        for text in ["capture=classic", "recording=standard:500", "recording=unknown:512"] {
+            let recording = Preferences::parse(text).recording;
+            assert_eq!(recording.mode, RecordingMode::Full);
+            assert_eq!(recording.buffer_mib, 0);
+        }
+        for mode in [RecordingMode::Standard, RecordingMode::Full, RecordingMode::Diagnostics] {
+            for buffer_mib in [0, 256, 512, 1024, 2048, 4096] {
+                let recording = RecordingSettings { mode, buffer_mib };
+                let prefs = Preferences { recording, ..Default::default() };
+                assert_eq!(Preferences::parse(&prefs.serialize()).recording, recording);
+            }
+        }
+    }
+
+    #[test]
     fn ssd_modes_and_fixed_limit_survive_preferences_roundtrip() {
         for mode in ["auto", "fixed", "disabled"] {
             let prefs = Preferences::parse(&format!("ssd_mode={mode}\nssd_gib=37"));
@@ -266,6 +312,9 @@ mod tests {
 
     #[test]
     fn controls_survive_preferences_roundtrip() {
+        let ortho = Preferences::parse("projection=orthographic\nnavigation=left,right,-1.5");
+        assert!(ortho.serialize().contains("projection=orthographic\n"));
+        assert_eq!(Preferences::parse(&ortho.serialize()), ortho);
         let prefs = Preferences::parse("navigation=left,right,-1.5\nhotkey.fit=Alt+F");
         assert!(prefs.serialize().contains("navigation=left,right,-1.5\n"));
         assert!(prefs.serialize().contains("hotkey.fit=Alt+F\n"));
@@ -343,6 +392,7 @@ mod tests {
             floating_tools: true,
             performance: 4,
             capture: CaptureProfile::Classic,
+            recording: RecordingSettings { mode: RecordingMode::Diagnostics, buffer_mib: 1024 },
             ssd_mode: SsdMode::Fixed,
             ssd_gib: 65_536,
             controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),

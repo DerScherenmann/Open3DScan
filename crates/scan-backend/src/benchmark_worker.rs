@@ -1312,7 +1312,6 @@ fn run_compute_bench_worker(
             .collect();
 
         let mut fusion = FusionWorker::new(0.5);
-        let tsdf_integrator = e2e_pipeline.tsdf_integrator();
         let mut frame_idx = 0u64;
         let Some((r, v)) = time_compute_stage_sustained(
             "backend_e2e_fusion_pipeline",
@@ -1335,7 +1334,7 @@ fn run_compute_bench_worker(
                 let loc = marker_map.localize_with_diameters(&obs_cam, None, Some(true_pose), 1.4, 1.6, 4);
                 std::hint::black_box(loc);
                 frame_idx += 1;
-                let _ = fusion.try_integrate(IntegrateJob {
+                if !fusion.try_integrate(IntegrateJob {
                     timeline: None,
                     manual_mode: false,
                     detail_active: false,
@@ -1344,15 +1343,16 @@ fn run_compute_bench_worker(
                     colors: None,
                     view_dirs: Some(sim_view_dirs.clone()),
                     marker_holes: Vec::new(),
-                    tsdf: Arc::clone(&tsdf_integrator),
-                    tsdf_cfg: TsdfConfig::default(),
+                    truncation_voxels: TsdfConfig::default().truncation_voxels,
                     frame_index: frame_idx,
                     noise: scan_api::NoiseFilter::default(),
                     budget_mib: None,
                     min_weight: 0.5,
                     min_obs_frames: 1,
                     max_voxels: 500_000,
-                });
+                }) {
+                    return Err("Fusion queue full: incomplete benchmark".into());
+                }
                 let inbox = fusion.poll_inbox();
                 std::hint::black_box(inbox);
                 Ok(())
@@ -1445,7 +1445,7 @@ impl BenchmarkWorker {
         let join = thread::Builder::new()
             .name("bench-mock-worker".into())
             .spawn(move || {
-                run_mock_loop(variant, target, snap_clone, stop_clone);
+                run_mock_loop(variant, target, snap_clone, stop_clone, true);
             })
             .expect("spawn bench-mock-worker");
 
@@ -1539,6 +1539,7 @@ fn run_mock_loop(
     target: BenchmarkTargetSpec,
     snapshot: Arc<Mutex<BenchmarkSnapshot>>,
     stop_flag: Arc<AtomicBool>,
+    realtime: bool,
 ) {
     let stl = match SimStlMesh::from_binary_stl(variant.stl_bytes()) {
         Ok(m) => m,
@@ -1560,9 +1561,17 @@ fn run_mock_loop(
     let t0 = Instant::now();
     let wps = &target.waypoints;
     let seg_duration = 1.15_f64; // smooth ~8s simulated orbit across 7 waypoints
+    let mut frame = 0;
 
     while !stop_flag.load(Ordering::Relaxed) && session.phase() != BenchmarkPhase::Completed {
-        let now_s = t0.elapsed().as_secs_f64();
+        let now_s = if realtime { t0.elapsed().as_secs_f64() } else { frame as f64 / 30.0 };
+        frame += 1;
+        if now_s > 0.35 + seg_duration * (wps.len() - 1) as f64 + 0.5 {
+            let mut s = snapshot.lock().unwrap();
+            s.phase = BenchmarkPhase::Error;
+            s.last_error = Some(format!("Mock missed waypoint {}", session.active_waypoint + 1));
+            return;
+        }
         let (pos, look) = if now_s < 0.35 {
             let u = (now_s / 0.35).clamp(0.0, 1.0);
             let start = [
@@ -1609,7 +1618,7 @@ fn run_mock_loop(
             .collect();
 
         // 2. Run REAL 6-DoF marker constellation localization
-        let loc = marker_map.localize_with_diameters(&obs_cam, None, prev_pose, 1.4, 1.6, 4);
+        let loc = marker_map.localize_with_diameters(&obs_cam, None, prev_pose.take(), 1.4, 1.6, 4);
         let (pose_opt, matched_ids) = match loc {
             Some(m) => {
                 prev_pose = Some(m.pose);
@@ -1658,7 +1667,7 @@ fn run_mock_loop(
             _ => "Stopped".into(),
         };
         *snapshot.lock().unwrap() = session.snapshot(now_s, status, None);
-        thread::sleep(Duration::from_millis(33));
+        if realtime { thread::sleep(Duration::from_millis(33)); }
     }
 }
 
@@ -1766,7 +1775,8 @@ fn run_live_loop(
         let b2 = marker_det.detect_blobs(&g2, width, height, Some(&cal), &marker_cfg, StripeOrientation::Vertical);
         let obs_3d = marker_det.triangulate_stereo(&b1, &b2, &cal, &marker_cfg);
 
-        let loc = marker_map.localize_with_diameters(&obs_3d, None, prev_pose, 1.4, 1.6, 4);
+        // After a lost frame, reacquire globally rather than reusing a stale pose.
+        let loc = marker_map.localize_with_diameters(&obs_3d, None, prev_pose.take(), 1.4, 1.6, 4);
         let (pose_opt, matched_ids) = match loc {
             Some(m) => {
                 prev_pose = Some(m.pose);
@@ -1946,6 +1956,35 @@ mod tests {
         assert!(matched.matched_indices.len() >= 5);
         let pos_err = math::norm(math::sub(matched.pose.t, true_pose.t));
         assert!(pos_err < 0.1, "Expected < 0.1 mm pose error, got {pos_err}");
+    }
+
+    #[test]
+    #[ignore = "sustained benchmark; requires an idle machine"]
+    fn sustained_compute_finishes_with_fusion() {
+        let mut worker = ComputeBenchWorker::start(30.0);
+        worker.join.take().unwrap().join().unwrap();
+        let snap = worker.snapshot();
+        assert!(!snap.running && snap.error.is_none(), "{:?}", snap.error);
+        let report: serde_json::Value = serde_json::from_str(&snap.report_json.unwrap()).unwrap();
+        assert_eq!(report["schema_version"], "bench-v1");
+        for stage in report["stages"].as_array().unwrap() {
+            eprintln!("SUSTAINED {} {} {}", stage["name"], stage["backend"], stage["p50_ms"]);
+        }
+        assert!(report["stages"].as_array().unwrap().iter().any(|s| s["name"].as_str().is_some_and(|s| s.contains("e2e"))));
+    }
+
+    #[test]
+    fn mock_orbit_finishes_with_real_marker_localization() {
+        for variant in [TargetVariant::Mm6, TargetVariant::Mm3, TargetVariant::Mixed] {
+            let target = variant.load_spec().unwrap();
+            let session = GuidedBenchmarkSession::new(target.clone(), "Mock".into(), true);
+            let state = Arc::new(Mutex::new(session.snapshot(0.0, String::new(), None)));
+            run_mock_loop(variant, target, state.clone(), Default::default(), false);
+            let snap = state.lock().unwrap();
+            assert_eq!(snap.phase, BenchmarkPhase::Completed, "{variant:?}: {:?}", snap.last_error);
+            assert_eq!(snap.hits.len(), 7);
+            assert!(snap.report_json.is_some());
+        }
     }
 
     #[test]

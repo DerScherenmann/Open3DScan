@@ -26,6 +26,11 @@ impl Library {
                         });
                     }
                 }
+                if let Some(group) = items.get_mut(Tool::FusionCloud.key()) {
+                    for recipe in group.values_mut().filter_map(Value::as_object_mut) {
+                        recipe.entry("local_normals").or_insert(Value::Bool(false));
+                    }
+                }
                 Ok(items)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Items::new()),
@@ -41,6 +46,12 @@ impl Library {
     }
     fn change(&mut self, tool: &str, name: &str, data: Option<Value>) -> io::Result<()> {
         // Validate the captured dialog payload, not the current (possibly changed) draft.
+        if tool == Tool::FusionCloud.key()
+            && let Some(values) = &data
+            && !crate::panels::edit::EditPanel::valid_fusion_preset(values)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if tool == Tool::SolidCopy.key()
             && let Some(values) = &data
             && !crate::panels::mesh::MeshPanel::default().restore(Tool::SolidCopy, values)
@@ -284,6 +295,53 @@ mod tests {
         presets.sync(t, &json!({"iterations":8}));
         assert_eq!(presets.selected, None);
         assert_eq!(presets.library.items[t.key()]["Original"], values);
+    }
+
+    #[test]
+    fn fusion_v2_saved_radius_must_fit_the_grid() {
+        use crate::panels::edit::EditPanel;
+        let t = Tool::FusionCloud;
+        let mut v = EditPanel::default().parameters(t);
+        let path = std::env::temp_dir().join(format!("fusion-v2-{}.json", std::process::id()));
+        let mut lib = Library::load(Some(path.clone()));
+        v["voxel"] = json!(0.02_f32);
+        v["v2"] = json!({"radius_mm":0.35, "isolated":false, "outliers":true});
+        assert!(lib.change(t.key(), "Invalid", Some(v.clone())).is_err());
+        v["v2"]["radius_mm"] = json!(0.16_f32);
+        lib.change(t.key(), "Fine", Some(v.clone())).unwrap();
+        let saved = Library::read(&path).unwrap();
+        let mut panel = EditPanel::default();
+        assert!(panel.restore(t, &saved[t.key()]["Fine"]));
+        assert_eq!(panel.parameters(t), v);
+        v["v2"]["ultra"] = json!(true);
+        lib.change(t.key(), "Ultra", Some(v.clone())).unwrap();
+        let saved = Library::read(&path).unwrap();
+        assert!(panel.restore(t, &saved[t.key()]["Ultra"]));
+        assert_eq!(panel.parameters(t), v);
+        let mut bad = v.clone();
+        bad["v2"]["ultra"] = json!(1);
+        assert!(!panel.restore(t, &bad));
+        assert_eq!(panel.parameters(t), v);
+        fs::remove_file(path.with_added_extension("lock")).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fusion_local_normals_legacy_keeps_name_after_load() {
+        let path = std::env::temp_dir().join(format!("legacy-fusion-{}.json", std::process::id()));
+        let t = Tool::FusionCloud;
+        let mut old = crate::panels::edit::EditPanel::default().parameters(t);
+        old.as_object_mut().unwrap().remove("local_normals");
+        fs::write(&path, json!({(t.key()):{"Old":old}}).to_string()).unwrap();
+        let mut presets = Presets {
+            library: Library::load(Some(path.clone())),
+            selected: Some("Old".into()),
+            dialog: None,
+        };
+        fs::remove_file(path).unwrap();
+        old["local_normals"] = json!(false);
+        presets.sync(t, &old);
+        assert_eq!(presets.selected.as_deref(), Some("Old"));
     }
 
     #[test]

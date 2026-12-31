@@ -125,7 +125,11 @@ struct Node {
     triangles: Vec<[[f32; 3]; 3]>,
 }
 impl Node {
-    fn build(mut ts: Vec<[[f32; 3]; 3]>) -> Self {
+    fn build(
+        mut ts: Vec<[[f32; 3]; 3]>,
+        checkpoint: &impl Fn() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        checkpoint()?;
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for p in ts.iter().flatten() {
@@ -146,18 +150,18 @@ impl Node {
             });
             let right = ts.split_off(ts.len() / 2);
             Some((
-                Box::new(Self::build(std::mem::take(&mut ts))),
-                Box::new(Self::build(right)),
+                Box::new(Self::build(std::mem::take(&mut ts), checkpoint)?),
+                Box::new(Self::build(right, checkpoint)?),
             ))
         } else {
             None
         };
-        Self {
+        Ok(Self {
             lo,
             hi,
             children,
             triangles: ts,
-        }
+        })
     }
     fn distance_bound2(&self, p: [f32; 3]) -> f32 {
         (0..3)
@@ -197,14 +201,22 @@ pub struct SurfaceReference {
 }
 impl SurfaceReference {
     pub fn new(m: &RepairMesh) -> Self {
-        Self {
+        Self::try_new(m, &|| Ok(())).expect("unconditional reference construction")
+    }
+    pub fn try_new(
+        m: &RepairMesh,
+        checkpoint: &impl Fn() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        checkpoint()?;
+        Ok(Self {
             root: Node::build(
                 tris(m)
                     .into_iter()
                     .map(|t| t.map(|i| m.positions[i as usize]))
                     .collect(),
-            ),
-        }
+                checkpoint,
+            )?,
+        })
     }
     pub fn distance(&self, p: [f32; 3]) -> f32 {
         let mut d = f32::INFINITY;
@@ -220,13 +232,20 @@ impl SurfaceReference {
     /// A finite sampling guard, NOT a proof of Hausdorff distance or absence of
     /// self-intersection. Samples vertices, edge interiors and triangle interiors.
     pub fn max_sample_distance(&self, m: &RepairMesh) -> f32 {
-        self.sample_distance_until(m, f32::INFINITY)
+        self.sample_distance_until(m, f32::INFINITY, &|| Ok(()))
+            .expect("unconditional sampling")
     }
     // On rejection a single witness beyond the budget is sufficient. Successful
     // checks still visit every sample; the acceptance criterion is unchanged.
-    fn sample_distance_until(&self, m: &RepairMesh, limit: f32) -> f32 {
+    fn sample_distance_until(
+        &self,
+        m: &RepairMesh,
+        limit: f32,
+        checkpoint: &impl Fn() -> Result<(), String>,
+    ) -> Result<f32, String> {
         let mut max = 0.0f32;
         for t in tris(m) {
+            checkpoint()?;
             let [a, b, c] = t.map(|i| m.positions[i as usize]);
             for i in 0..=4 {
                 for j in 0..=4 - i {
@@ -235,12 +254,12 @@ impl SurfaceReference {
                     });
                     max = max.max(self.distance(p));
                     if max > limit {
-                        return max;
+                        return Ok(max);
                     }
                 }
             }
         }
-        max
+        Ok(max)
     }
 }
 
@@ -251,6 +270,18 @@ pub fn validate_stage(
     budget: f32,
     fill: bool,
 ) -> Result<GeometryMetrics, String> {
+    validate_stage_with_checkpoint(original, before, after, budget, fill, || Ok(()))
+}
+
+pub fn validate_stage_with_checkpoint(
+    original: &RepairMesh,
+    before: &RepairMesh,
+    after: &RepairMesh,
+    budget: f32,
+    fill: bool,
+    checkpoint: impl Fn() -> Result<(), String>,
+) -> Result<GeometryMetrics, String> {
+    checkpoint()?;
     let mut metrics = geometry_metrics(after);
     let prior = geometry_metrics(before);
     if metrics.max_aspect > prior.max_aspect.mul_add(4.0, 0.0).max(50.0) {
@@ -259,10 +290,7 @@ pub fn validate_stage(
             metrics.max_aspect, prior.max_aspect
         ));
     }
-    if metrics.invalid > 0
-        || metrics.degenerate > geometry_metrics(before).degenerate
-        || after.face_count() == 0
-    {
+    if metrics.invalid > 0 || metrics.degenerate > prior.degenerate || after.face_count() == 0 {
         return Err(format!(
             "invalid={}, degenerate={}, faces={}",
             metrics.invalid, metrics.degenerate, metrics.faces
@@ -271,11 +299,12 @@ pub fn validate_stage(
     if fill {
         // Explicit inferred geometry: permit bounded unsupported holes, but not
         // exterior caps coincident with an already observed sheet or huge fans.
-        let reference = SurfaceReference::new(before);
+        let reference = SurfaceReference::try_new(before, &checkpoint)?;
         let scale =
             crate::mean_edge_length(&before.positions, &before.tri_faces, &before.quad_faces)
                 .max(0.001);
         for t in &after.tri_faces[before.tri_faces.len()..] {
+            checkpoint()?;
             let [a, b, c] = t.map(|i| after.positions[i as usize]);
             let center = std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0);
             let max_edge = [(a, b), (b, c), (c, a)]
@@ -289,8 +318,9 @@ pub fn validate_stage(
             }
         }
     } else {
-        let reference = SurfaceReference::new(original);
-        metrics.max_support_distance_mm = reference.sample_distance_until(after, budget);
+        let reference = SurfaceReference::try_new(original, &checkpoint)?;
+        metrics.max_support_distance_mm =
+            reference.sample_distance_until(after, budget, &checkpoint)?;
         if metrics.max_support_distance_mm > budget {
             return Err(format!(
                 "surface displacement witness {:.4} mm exceeds {budget:.4} mm",
@@ -299,7 +329,11 @@ pub fn validate_stage(
         }
         // Check the reverse direction too: disappearing thin features/gaps are
         // invisible to a one-sided vertex-only deviation metric.
-        let reverse = SurfaceReference::new(after).sample_distance_until(original, budget);
+        let reverse = SurfaceReference::try_new(after, &checkpoint)?.sample_distance_until(
+            original,
+            budget,
+            &checkpoint,
+        )?;
         if metrics.max_support_distance_mm > budget || reverse > budget {
             return Err(format!(
                 "surface displacement {:.4}/{reverse:.4} mm exceeds {budget:.4} mm",
@@ -307,6 +341,7 @@ pub fn validate_stage(
             ));
         }
         for t in tris(after) {
+            checkpoint()?;
             let [a, b, c] = t.map(|i| after.positions[i as usize]);
             let center = std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0);
             let na = cross(sub(b, a), sub(c, a));
@@ -316,6 +351,7 @@ pub fn validate_stage(
         }
         if tris(before) == tris(after) {
             for (old, new) in tris(before).iter().zip(tris(after)) {
+                checkpoint()?;
                 let [a, b, c] = old.map(|i| before.positions[i as usize]);
                 let na = cross(sub(b, a), sub(c, a));
                 let [a, b, c] = new.map(|i| after.positions[i as usize]);
@@ -388,6 +424,22 @@ mod tests {
                 "{p:?}: {actual} != {expected}"
             );
         }
+    }
+
+    #[test]
+    fn cancellation_interrupts_surface_sampling() {
+        let mesh = separated_faces();
+        TRIANGLE_TESTS.set(0);
+        let checkpoint = || {
+            if TRIANGLE_TESTS.get() > 0 {
+                Err(String::from("stop"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = validate_stage_with_checkpoint(&mesh, &mesh, &mesh, 1., false, checkpoint);
+        assert_eq!(result.unwrap_err(), "stop");
+        assert!(TRIANGLE_TESTS.get() < mesh.face_count() * 15);
     }
 
     #[test]

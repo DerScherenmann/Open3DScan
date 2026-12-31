@@ -15,8 +15,8 @@ pub(super) fn ui_selection_card(
     ));
     ui.small(tr(
         de,
-        "Mit Rechteck, Lasso oder Pinsel auswählen. Zum Abwählen Umschalt gedrückt halten.",
-        "Use rectangle, lasso or brush to select. Hold Shift to deselect.",
+        "Mit Rechteck, Lasso, Pinsel oder Körper auswählen. Zum Abwählen Umschalt gedrückt halten.",
+        "Use rectangle, lasso, brush or connected body to select. Hold Shift to deselect.",
     ));
     ui.columns(2, |cols| {
         if secondary_button(&mut cols[0], tr(de, "Umkehren", "Invert"), true).clicked() {

@@ -23,6 +23,7 @@ pub(super) struct Inspector {
     previous_target: Option<(u64, Option<SceneNodeId>)>,
     reviewed_outliers: Option<(Option<u64>, Value)>,
     pending_clear: Option<(u64, SceneNodeId)>,
+    pending_paint: Option<(u64, UiCommand)>,
     pending_smoothing: Option<(u64, Option<CloudSourceInfo>, UiCommand)>,
     error: Option<String>,
 }
@@ -136,6 +137,7 @@ impl RaptorStudioApp {
             Cylinder | Plane => {
                 self.interaction.single_pick_mode = SinglePickMode::MetrologyCyl;
             }
+            Paint => crate::paint::begin(&self.egui_ctx, s),
             Manual => self.interaction.hole_tool.active = true,
             _ => {}
         }
@@ -150,6 +152,13 @@ impl RaptorStudioApp {
             return;
         };
         let t = op.tool;
+        if t == Paint && let Some(discard) = crate::paint::close(&self.egui_ctx, s) {
+            if s.active_job.is_some() || capture_active(s) {
+                self.ribbon.inspector.pending_paint = Some((s.project_epoch, discard));
+            } else {
+                commands.push(discard);
+            }
+        }
         let values = if revert { op.baseline } else { self.values(t) };
         let mut ctx = PanelCtx {
             snap: s,
@@ -207,6 +216,12 @@ impl RaptorStudioApp {
         }
     }
     pub(crate) fn sync_operation(&mut self, s: &AppStateSnapshot, commands: &mut Vec<UiCommand>) {
+        if s.active_job.is_none() && !capture_active(s)
+            && let Some((epoch, discard)) = self.ribbon.inspector.pending_paint.take()
+            && epoch == s.project_epoch
+        {
+            commands.push(discard);
+        }
         if s.active_job.is_none()
             && let Some((epoch, info, discard)) = self.ribbon.inspector.pending_smoothing.take()
             && info.is_none_or(|i| cloud::valid(s, SmoothFusion, i))
@@ -243,6 +258,7 @@ impl RaptorStudioApp {
                 let independent = cloud::supported(op.tool) && !s.cloud_sources.is_empty();
                 op.target.0 != s.project_epoch
                     || (!independent && op.target != target)
+                    || (op.tool == Paint && crate::paint::stale(&self.egui_ctx, s))
                     || op.independent != independent
                     || (cloud::supported(op.tool) && capture_active(s))
                     || op.cloud.is_some_and(|i| !cloud::valid(s, op.tool, i))
@@ -305,6 +321,12 @@ impl RaptorStudioApp {
                     ui.separator();
                     ui.strong(title);
                 }
+                if t == Paint {
+                    if crate::paint::inspector(ui, s, commands, de) {
+                        intent = Some(Intent::Close);
+                    }
+                    return;
+                }
                 if no_quality {
                     ui.label(self.settings.tr("Keine gültigen Qualitätswerte in dieser Punktwolke.", "This cloud has no valid quality data."));
                     if ui.button(self.settings.tr("Schließen", "Close")).clicked() {
@@ -335,7 +357,11 @@ impl RaptorStudioApp {
                             return;
                         }
                         let current = self.values(t);
-                        let valid = t != SolidCopy || self.mesh_panel.valid_solid_copy();
+                        let valid = match t {
+                            SolidCopy => self.mesh_panel.valid_solid_copy(),
+                            FusionCloud => crate::panels::edit::EditPanel::valid_fusion_preset(&current),
+                            _ => true,
+                        };
                         if reusable(&current)
                             && let Some(data) =
                                 self.ribbon.inspector.presets.ui(ui, t, &current, de, valid)
@@ -359,6 +385,9 @@ impl RaptorStudioApp {
                                 ))
                                 .truncate(),
                             );
+                        }
+                        if t == Deviation {
+                            self.mesh_panel.comparison.ui(ui, s, |id| self.backend.mesh_buffer(id), de);
                         }
                         let first = commands.len();
                         let mut ctx = PanelCtx {

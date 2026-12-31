@@ -167,7 +167,7 @@ pub(super) fn write_cloud(
         let mut pts = Vec::with_capacity(retained);
         for (i, p) in cloud.positions.iter().enumerate() {
             if keep(i) {
-                pts.push([p[0] as f64, p[2] as f64]);
+                pts.push([p[0] as f64, p[1] as f64]);
             }
         }
         return write_dxf_cross_section(writer, &pts).map_err(|e| e.to_string());

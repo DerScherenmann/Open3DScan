@@ -1,8 +1,7 @@
 //! Host-side calibration override store (`~/.config/open3dscan/calibrations/`).
 //!
-//! Strictly read-only with respect to scanner SPI flash: stores refined stereo extrinsics
-//! (`ir1_to_ir2`) and 7 blue-laser planes alongside validation summary metadata in a human-readable
-//! text file, and applies them on top of the factory flash [`ScannerCalibration`] when active.
+//! Scanner flash stays read-only. V2 stores a complete, absolute solve-time geometry.
+//! Legacy V1 files contain only absolute stereo extrinsics and seven laser planes.
 
 mod versions;
 pub use versions::{
@@ -19,6 +18,7 @@ use crate::model::{LaserPlane, RigidTransform, ScannerCalibration};
 /// Persisted host-side CBR1 calibration override for one scanner driver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedCalibrationOverride {
+    pub snapshot: Option<ScannerCalibration>,
     pub driver_id: String,
     pub board_serial: String,
     pub active: bool,
@@ -46,6 +46,7 @@ impl SavedCalibrationOverride {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         Self {
+            snapshot: Some(report.calibrated.clone()),
             driver_id: driver_id.to_string(),
             board_serial: board_serial.to_string(),
             active,
@@ -61,9 +62,11 @@ impl SavedCalibrationOverride {
         }
     }
 
-    /// Apply this override's stereo extrinsics and laser sheets onto a factory flash calibration,
-    /// preserving factory intrinsics, Brown-Conrady distortion, RGB, IMU, and `frame_mapping`.
+    /// Select exactly one geometry. Only V1 needs the device's missing parameters.
     pub fn apply_to_factory(&self, factory: &ScannerCalibration) -> ScannerCalibration {
+        if let Some(snapshot) = &self.snapshot {
+            return snapshot.clone();
+        }
         let mut out = factory.clone();
         out.ir1_to_ir2 = self.ir1_to_ir2;
         if !self.laser_planes.is_empty() {
@@ -76,7 +79,7 @@ impl SavedCalibrationOverride {
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         s.push_str("# Open3DScan Host-Side CBR1 Calibration Override (Scanner Flash Read-Only)\n");
-        s.push_str("version=1\n");
+        s.push_str(if self.snapshot.is_some() { "version=2\n" } else { "version=1\n" });
         s.push_str(&format!("driver_id={}\n", self.driver_id));
         s.push_str(&format!("board_serial={}\n", self.board_serial));
         s.push_str(&format!("active={}\n", self.active));
@@ -99,6 +102,15 @@ impl SavedCalibrationOverride {
             "scale_error_180mm_mm={:.9}\n",
             self.scale_error_180mm_mm
         ));
+        if let Some(snapshot) = &self.snapshot {
+            use std::fmt::Write;
+            s.push_str("geometry=");
+            for byte in crate::capture::encode_active_calibration(snapshot) {
+                write!(s, "{byte:02x}").unwrap();
+            }
+            s.push('\n');
+            return s;
+        }
         let r = &self.ir1_to_ir2.rotation;
         s.push_str(&format!(
             "ir1_to_ir2_r={:.12} {:.12} {:.12} {:.12} {:.12} {:.12} {:.12} {:.12} {:.12}\n",
@@ -147,22 +159,33 @@ impl SavedCalibrationOverride {
             }
         }
         let mut take = |key: &str| fields.remove(key).ok_or_else(|| format!("Missing {key}"));
-        if take("version")? != "1" {
-            return Err("Unsupported calibration version".into());
-        }
-        let [a, b, c, d, e, f, g, h, i] = numbers(take("ir1_to_ir2_r")?)?;
-        let mut laser_planes = Vec::new();
-        for index in 0..7 {
-            let [a, b, c, d, cy2] = numbers(take(&format!("laser_plane_{index}"))?)?;
-            laser_planes.push(LaserPlane {
-                index,
-                a,
-                b,
-                c,
-                d,
-                cy2,
-            });
-        }
+        let (snapshot, ir1_to_ir2, laser_planes) = match take("version")? {
+            "2" => {
+                let hex = take("geometry")?;
+                if hex.len() > 65536 || !hex.len().is_multiple_of(2) || !hex.is_ascii() {
+                    return Err("Invalid CBR1 geometry encoding".into());
+                }
+                let bytes = (0..hex.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                    .collect::<Result<Vec<_>, _>>().map_err(|_| "Invalid CBR1 geometry")?;
+                let cal = crate::capture::decode_active_calibration(&bytes)?;
+                (Some(cal.clone()), cal.ir1_to_ir2, cal.laser_planes)
+            }
+            "1" => {
+                let [a, b, c, d, e, f, g, h, i] = numbers(take("ir1_to_ir2_r")?)?;
+                let stereo = RigidTransform {
+                    rotation: [[a, b, c], [d, e, f], [g, h, i]],
+                    translation: numbers(take("ir1_to_ir2_t")?)?,
+                };
+                let mut planes = Vec::new();
+                for index in 0..7 {
+                    let [a, b, c, d, cy2] = numbers(take(&format!("laser_plane_{index}"))?)?;
+                    planes.push(LaserPlane { index, a, b, c, d, cy2 });
+                }
+                (None, stereo, planes)
+            }
+            _ => return Err("Unsupported calibration version".into()),
+        };
         let value = Self {
             driver_id: take("driver_id")?.into(),
             board_serial: take("board_serial")?.into(),
@@ -188,10 +211,8 @@ impl SavedCalibrationOverride {
             scale_error_180mm_mm: take("scale_error_180mm_mm")?
                 .parse()
                 .map_err(|_| "Invalid scale error")?,
-            ir1_to_ir2: RigidTransform {
-                rotation: [[a, b, c], [d, e, f], [g, h, i]],
-                translation: numbers(take("ir1_to_ir2_t")?)?,
-            },
+            snapshot,
+            ir1_to_ir2,
             laser_planes,
         };
         if !fields.is_empty() {
@@ -202,6 +223,11 @@ impl SavedCalibrationOverride {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.snapshot.as_ref().is_some_and(|s| {
+            s.ir1_to_ir2 != self.ir1_to_ir2 || s.laser_planes != self.laser_planes
+        }) {
+            return Err("CBR1 geometry mismatch".into());
+        }
         if !valid_label(&self.driver_id)
             || !valid_label(&self.board_serial)
             || self.created_unix_s == 0
@@ -421,6 +447,7 @@ mod tests {
 
     fn sample() -> SavedCalibrationOverride {
         SavedCalibrationOverride {
+            snapshot: None,
             driver_id: "creality-raptor".into(),
             board_serial: "BCDH741002Y".into(),
             active: true,

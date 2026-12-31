@@ -54,6 +54,8 @@ fn fusion_worker_real_roundtrip() {
         raster: 0.,
         filter: false,
         robust: false,
+        v2: None,
+        local_normals: false,
         balance: false,
         optimize: false,
         support: 1,

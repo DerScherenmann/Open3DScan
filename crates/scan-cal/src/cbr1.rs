@@ -296,10 +296,21 @@ pub fn cbr1_global_threshold(gray: &[u8]) -> u8 {
     bg_med.saturating_add(16).clamp(24, 170)
 }
 
+pub mod precision;
+
 /// Detect bright elliptical CBR1 calibration dots (both 5 mm small dots and 10 mm orientation
 /// fiducials up to `28,000 px` area at close range) with laser-stripe immunity, local half-maximum
 /// adaptive thresholding, outer dark-surround verification, and saturation tracking.
 pub fn detect_cbr1_blobs(gray: &[u8], width: u32, height: u32) -> Vec<Cbr1Blob> {
+    detect_observed(gray, width, height, |_, _, _, _| {})
+}
+
+fn detect_observed(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    mut observe: impl FnMut(Cbr1Blob, &[(usize, usize)], u8, u8),
+) -> Vec<Cbr1Blob> {
     let w = width as usize;
     let h = height as usize;
     if w < 32 || h < 32 || gray.len() < w * h {
@@ -517,7 +528,8 @@ pub fn detect_cbr1_blobs(gray: &[u8], width: u32, height: u32) -> Vec<Cbr1Blob> 
             }
         }
 
-        if let Some(blob) = validate_cbr1_component(gray, w, h, &best_pts, local_thr) {
+        if let Some((blob, cap)) = validate_cbr1_component(gray, w, h, &best_pts, local_thr) {
+            observe(blob, &best_pts, local_thr, cap);
             out.push(blob);
         }
     }
@@ -549,13 +561,61 @@ pub fn detect_cbr1_blobs(gray: &[u8], width: u32, height: u32) -> Vec<Cbr1Blob> 
     deduped
 }
 
+/// Keep the accepted component and its identity. With a clipped vertical
+/// stripe the covered pixels measure the laser, not the disk brightness.
+/// Give every pixel of that disk equal weight, retaining the entire support.
+fn crossing_blobs(gray: &[u8], width: u32, height: u32) -> Vec<Cbr1Blob> {
+    let mut changes = Vec::new();
+    let mut blobs = detect_observed(gray, width, height, |b, pts, _, cap| {
+        if cap >= 252 || !(0.02..0.5).contains(&b.saturated_fraction) {
+            return;
+        }
+        let mut bounds = [usize::MAX, 0, usize::MAX, 0];
+        let mut sum = [0u64; 2];
+        for &(x, y) in pts {
+            sum[0] += x as u64;
+            sum[1] += y as u64;
+            if gray[y * width as usize + x] >= 252 {
+                bounds = [bounds[0].min(x), bounds[1].max(x), bounds[2].min(y), bounds[3].max(y)];
+            }
+        }
+        let [left, right, top, bottom] = bounds;
+        if bottom - top >= 2 * (right - left + 1) && (bottom - top) as f64 >= b.semi_minor_px {
+            changes.push((b, sum.map(|v| v as f64 / pts.len() as f64)));
+        }
+    });
+    for b in &mut blobs {
+        if let Some((_, xy)) = changes.iter().find(|(old, _)| old == b) {
+            [b.u, b.v] = *xy;
+        }
+    }
+    blobs
+}
+
+#[test]
+fn saturated_crossing_does_not_shift_disk() {
+    let mut gray = vec![20; 96 * 96];
+    for y in 0..96i32 {
+        for x in 0..96i32 {
+            if (x-48).pow(2)+(y-48).pow(2) <= 16*16 {
+                gray[(y*96+x) as usize] = if (38..=43).contains(&x) {255} else {120};
+            }
+        }
+    }
+    let old = detect_cbr1_blobs(&gray,96,96);
+    assert!(old[0].u < 47.8);
+    let dots = crossing_blobs(&gray,96,96);
+    assert_eq!(dots.len(),1);
+    assert!((dots[0].u-48.).abs()<0.1,"{dots:?}");
+}
+
 fn validate_cbr1_component(
     gray: &[u8],
     w: usize,
     h: usize,
     pts: &[(usize, usize)],
     threshold: u8,
-) -> Option<Cbr1Blob> {
+) -> Option<(Cbr1Blob, u8)> {
     let area = pts.len() as u32;
     if !(20..=28_000).contains(&area) {
         return None;
@@ -600,8 +660,7 @@ fn validate_cbr1_component(
         }
     }
 
-    // Cap pixel weights near disk median so a 255-DN laser line crossing one edge of a dot
-    // during live framing never pulls its centroid.
+    // Historical cap limits, but does not eliminate, the pull of a clipped stripe.
     let weight_cap = med_val.saturating_add(12).max(threshold.saturating_add(20));
     let mut sum_w = 0.0f64;
     let mut sum_wx = 0.0f64;
@@ -680,16 +739,19 @@ fn validate_cbr1_component(
         return None;
     }
 
-    Some(Cbr1Blob {
-        u,
-        v,
-        area_px: area,
-        peak_intensity: peak,
-        saturated_fraction: sat_252 as f32 / area as f32,
-        circularity: aspect,
-        semi_major_px: a,
-        semi_minor_px: b,
-    })
+    Some((
+        Cbr1Blob {
+            u,
+            v,
+            area_px: area,
+            peak_intensity: peak,
+            saturated_fraction: sat_252 as f32 / area as f32,
+            circularity: aspect,
+            semi_major_px: a,
+            semi_minor_px: b,
+        },
+        weight_cap,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1378,6 +1440,20 @@ pub fn align_planar_board_to_3d(
 // 5. Stereo CBR1 Frame Evaluation & Blue-Laser Plane Health Check
 // ---------------------------------------------------------------------------
 
+/// Optical baseline midpoint and scanner axes in the original QR board frame.
+/// Display only: never feeds observations or the calibration solver.
+pub fn scanner_in_board(cal: &ScannerCalibration, board_to_ir1: &RigidTransform) -> RigidTransform {
+    let mid = cal.ir1_to_ir2.inverse().translation.map(|v| v * 0.5);
+    let (x, y, z) = scanner_optical_axes_in_ir1(cal);
+    let inverse = board_to_ir1.inverse();
+    RigidTransform {
+        translation: inverse.transform_point(mid),
+        rotation: inverse.rotation.map(|row| {
+            [x, y, z].map(|axis| row[0] * axis[0] + row[1] * axis[1] + row[2] * axis[2])
+        }),
+    }
+}
+
 /// Compute scanner optical forward unit axis and horizontal/vertical lateral axes in the `IR1` frame.
 fn scanner_optical_axes_in_ir1(cal: &ScannerCalibration) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let o2 = cal.ir1_to_ir2.inverse().translation;
@@ -1402,6 +1478,22 @@ pub fn evaluate_cbr1_stereo_frame(
     cal: &ScannerCalibration,
     board: &CalibrationBoard,
 ) -> StereoCbr1Evaluation {
+    evaluate_frame(cam1_gray, cam2_gray, width, height, cal, board, detect_cbr1_blobs)
+}
+
+/// New captures only. Historical archives must retain their original centroids.
+pub fn evaluate_cbr1_stereo_frame_v2(
+    cam1_gray: &[u8], cam2_gray: &[u8], width: u32, height: u32,
+    cal: &ScannerCalibration, board: &CalibrationBoard,
+) -> StereoCbr1Evaluation {
+    evaluate_frame(cam1_gray, cam2_gray, width, height, cal, board, crossing_blobs)
+}
+
+fn evaluate_frame(
+    cam1_gray: &[u8], cam2_gray: &[u8], width: u32, height: u32,
+    cal: &ScannerCalibration, board: &CalibrationBoard,
+    detect: fn(&[u8], u32, u32) -> Vec<Cbr1Blob>,
+) -> StereoCbr1Evaluation {
     let (ir1_gray, ir2_gray) = if cal.frame_mapping.swap_cameras {
         (cam2_gray, cam1_gray)
     } else {
@@ -1409,19 +1501,15 @@ pub fn evaluate_cbr1_stereo_frame(
     };
     let flip_x = cal.frame_mapping.flip_x;
 
-    let ir1 = detect_cbr1_single_camera(
-        ir1_gray,
-        width,
-        height,
+    let ir1 = detect_cbr1_from_blobs(
+        detect(ir1_gray, width, height),
         flip_x,
         &cal.ir1_intrinsics,
         &cal.ir1_distortion,
         board,
     );
-    let ir2 = detect_cbr1_single_camera(
-        ir2_gray,
-        width,
-        height,
+    let ir2 = detect_cbr1_from_blobs(
+        detect(ir2_gray, width, height),
         flip_x,
         &cal.ir2_intrinsics,
         &cal.ir2_distortion,
@@ -1622,6 +1710,47 @@ pub fn laser_plane_signed_distance_mm(pt_ir1: [f64; 3], plane: &LaserPlane) -> f
         + plane.cy2 * pt_ir1[1] * pt_ir1[1]
 }
 
+#[test]
+fn glass_sheet_requires_finite_separated_candidates_in_any_order() {
+    let sheet = |id, x: f64| LaserPlane::new(id, 1., 0., 0., -x);
+    let pick = |planes: &[LaserPlane]| {
+        unique_glass_sheet([0., 0., 200.], planes).map(|(p, _)| p.index)
+    };
+    for planes in [[sheet(2, 5.), sheet(4, 9.)], [sheet(4, 9.), sheet(2, 5.)]] {
+        assert_eq!(pick(&planes), Some(2));
+    }
+    assert_eq!(pick(&[sheet(2, 5.), sheet(4, 8.99)]), None);
+    assert_eq!(pick(&[sheet(2, 5.01)]), None);
+    assert_eq!(pick(&[sheet(2, 0.), sheet(4, f64::NAN)]), None);
+    assert_eq!(pick(&[]), None);
+}
+
+/// CBR1 only: use a known glass hit, never a scene point reconstructed
+/// from the candidate itself. Keep capture and bundle checks identical.
+pub fn unique_glass_sheet(
+    p_glass: [f64; 3],
+    planes: &[LaserPlane],
+) -> Option<(&LaserPlane, f64)> {
+    let mut best: Option<(&LaserPlane, f64)> = None;
+    let mut second = f64::INFINITY;
+    for plane in planes {
+        let d = laser_plane_signed_distance_mm(p_glass, plane);
+        if !d.is_finite() {
+            return None;
+        }
+        if let Some((_, previous)) = best {
+            if d.abs() >= previous.abs() {
+                second = second.min(d.abs());
+                continue;
+            }
+            second = previous.abs();
+        }
+        best = Some((plane, d));
+    }
+    let (plane, d) = best?;
+    (d.abs() <= 5.0 && second - d.abs() >= 4.0).then_some((plane, d))
+}
+
 /// Extract stereo-verified blue-laser points lying on the CMM-localized CBR1 glass surface
 /// (`board_to_ir1`) and measure each of the 7 laser sheets' exact physical offset in `mm`.
 ///
@@ -1642,11 +1771,66 @@ pub fn evaluate_cbr1_laser_on_board(
     board: &CalibrationBoard,
     board_to_ir1: &RigidTransform,
 ) -> LaserBoardEvaluation {
+    evaluate_rows::<2>(
+        cam1_laser_gray,
+        cam2_laser_gray,
+        width,
+        height,
+        cal,
+        board,
+        board_to_ir1,
+    )
+}
+
+/// Offline diagnostic: identical board gates, but sample every primary row.
+pub fn evaluate_cbr1_laser_on_board_all_rows(
+    cam1_laser_gray: &[u8],
+    cam2_laser_gray: &[u8],
+    width: u32,
+    height: u32,
+    cal: &ScannerCalibration,
+    board: &CalibrationBoard,
+    board_to_ir1: &RigidTransform,
+) -> LaserBoardEvaluation {
+    evaluate_rows::<1>(
+        cam1_laser_gray,
+        cam2_laser_gray,
+        width,
+        height,
+        cal,
+        board,
+        board_to_ir1,
+    )
+}
+
+fn evaluate_rows<const STEP: usize>(
+    cam1_laser_gray: &[u8],
+    cam2_laser_gray: &[u8],
+    width: u32,
+    height: u32,
+    cal: &ScannerCalibration,
+    board: &CalibrationBoard,
+    board_to_ir1: &RigidTransform,
+) -> LaserBoardEvaluation {
     let (ir1_gray, ir2_gray) = if cal.frame_mapping.swap_cameras {
         (cam2_laser_gray, cam1_laser_gray)
     } else {
         (cam1_laser_gray, cam2_laser_gray)
     };
+    let rows_ir1 = extract_vertical_stripes_adaptive(ir1_gray, width, height, STEP, 1, 22);
+    let rows_ir2 = extract_vertical_stripes_adaptive(ir2_gray, width, height, 1, 1, 22);
+    evaluate_cbr1_laser_rows([&rows_ir1, &rows_ir2], height, cal, board, board_to_ir1)
+}
+
+/// Board gates for externally refined rows. Supply calibration camera order,
+/// but raw sensor coordinates: the horizontal mapping is applied here once.
+pub fn evaluate_cbr1_laser_rows(
+    [rows_ir1, rows_ir2]: [&[Vec<VerticalStripePeak>]; 2],
+    height: u32,
+    cal: &ScannerCalibration,
+    board: &CalibrationBoard,
+    board_to_ir1: &RigidTransform,
+) -> LaserBoardEvaluation {
     let map_u = |u: f64, w: u32| -> f64 {
         if cal.frame_mapping.flip_x {
             (w.saturating_sub(1) as f64) - u
@@ -1655,13 +1839,10 @@ pub fn evaluate_cbr1_laser_on_board(
         }
     };
 
-    let rows_ir1 = extract_vertical_stripes_adaptive(ir1_gray, width, height, 2, 1, 22);
-    let rows_ir2 = extract_vertical_stripes_adaptive(ir2_gray, width, height, 1, 1, 22);
-
     // Index IR2 peaks in calibration pixel space by image row `v` (`0..height`).
     let h_usize = height as usize;
     let mut ir2_by_row: Vec<Vec<f64>> = vec![Vec::new(); h_usize];
-    for row in &rows_ir2 {
+    for row in rows_ir2 {
         for p in row {
             let r = p.row as usize;
             if r < h_usize {
@@ -1687,7 +1868,7 @@ pub fn evaluate_cbr1_laser_on_board(
     let min_dot_clear2 = 7.5_f64 * 7.5_f64;
 
     let mut samples = Vec::new();
-    for row in &rows_ir1 {
+    for row in rows_ir1 {
         for VerticalStripePeak {
             row: v1_u32,
             subpixel_col,
@@ -1748,29 +1929,9 @@ pub fn evaluate_cbr1_laser_on_board(
                 continue;
             };
 
-            // Assign unambiguous laser sheet `0..7`.
-            let mut best_plane: Option<(&LaserPlane, f64)> = None;
-            let mut second_abs = f64::INFINITY;
-            for plane in &cal.laser_planes {
-                let signed_d = laser_plane_signed_distance_mm(p_glass, plane);
-                let ad = signed_d.abs();
-                if let Some((_, best_d)) = best_plane {
-                    if ad < best_d.abs() {
-                        second_abs = best_d.abs();
-                        best_plane = Some((plane, signed_d));
-                    } else if ad < second_abs {
-                        second_abs = ad;
-                    }
-                } else {
-                    best_plane = Some((plane, signed_d));
-                }
-            }
-            let Some((plane, signed_err_mm)) = best_plane else {
+            let Some((plane, signed_err_mm)) = unique_glass_sheet(p_glass, &cal.laser_planes) else {
                 continue;
             };
-            if signed_err_mm.abs() > 5.0 || second_abs - signed_err_mm.abs() < 4.0 {
-                continue;
-            }
             let Some(p_tri) = crate::triangulate::intersect_ray_plane(ray1, plane) else {
                 continue;
             };
@@ -2153,6 +2314,12 @@ mod tests {
             eprintln!("pitch={pitch} xy={:?} distance={} dots={} cmm={} reproj={}",ev.board_tilt_xy_deg, ev.board_distance_mm,ev.stereo_dots.len(),ev.cmm_rms_3d_mm,ev.stereo_reproj_rms_px);
             assert!(ev.stereo_dots.len() >= 12 && ev.cmm_rms_3d_mm <= 0.14 && ev.stereo_reproj_rms_px <= 0.45);
             assert!((ev.board_tilt_xy_deg[1]+pitch).abs() < 1.0);
+            let board_pose = ev.board_to_ir1.as_ref().unwrap();
+            let scanner = scanner_in_board(&cal, board_pose);
+            let midpoint = board_pose.transform_point(scanner.translation);
+            for (m, baseline) in midpoint.into_iter().zip(cal.ir1_to_ir2.inverse().translation) {
+                assert!((m - baseline * 0.5).abs() < 1e-8);
+            }
         }
     }
 
@@ -2284,6 +2451,24 @@ mod tests {
             &board,
             &board_pose,
         );
+        let dense = evaluate_cbr1_laser_on_board_all_rows(
+            &cam1_laser,
+            &cam2_laser,
+            plane_biased_cal.ir1_intrinsics.width,
+            plane_biased_cal.ir1_intrinsics.height,
+            &plane_biased_cal,
+            &board,
+            &board_pose,
+        );
+        assert!(dense.samples.len() > laser_eval.samples.len());
+        let mut even = dense.samples.iter().filter(|s| s.ir1_cal_uv[1] % 2. == 0.);
+        for old in &laser_eval.samples {
+            let new = even.next().unwrap();
+            assert_eq!(new.plane_index, old.plane_index);
+            assert_eq!(new.ir1_cal_uv, old.ir1_cal_uv);
+            assert_eq!(new.ir2_cal_uv, old.ir2_cal_uv);
+        }
+        assert!(even.next().is_none());
         for p in 0..7 {
             let h = &laser_eval.per_plane[p];
             assert!(

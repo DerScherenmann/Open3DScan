@@ -57,6 +57,96 @@ pub(in crate::ops) fn sample() -> (SceneStore, AppStateSnapshot) {
 }
 
 #[test]
+fn cancelled_meshing_preserves_retained_geometry_and_history() {
+    let (mut store, mut state) = sample();
+    let source = state.active_node.unwrap();
+    let cloud = store.clouds[&source].clone();
+    let volume = store.volumes[&source].clone();
+    let ids = (store.next_id, store.iteration_seq);
+    let mut events = Vec::new();
+    let goals = scan_api::MeshGoals::METROLOGY;
+    for cmd in [
+        MeshCmd::GoalMesh {
+            source,
+            goals,
+            topology: None,
+            method: None,
+        },
+        MeshCmd::PartMesh {
+            source,
+            goals,
+            topology: scan_api::MeshOutputTopology::Triangles,
+            method: scan_api::ReconstructionMethod::SurfaceNets,
+            max_perimeter_mm: 5.,
+            solid: false,
+            main_only: false,
+        },
+    ] {
+        crate::worker::with_job_token(Some(Arc::new(AtomicBool::new(true))), || {
+            let result = handle_mesh_cmd(&mut store, &mut state, &mut events, cmd);
+            assert_eq!(result, crate::worker::job_checkpoint());
+        });
+        assert_eq!((store.next_id, store.iteration_seq), ids);
+        assert_eq!(state.active_node, Some(source));
+        assert_eq!(state.scene.len(), 1);
+        assert!(Arc::ptr_eq(&store.clouds[&source], &cloud));
+        assert!(Arc::ptr_eq(&store.volumes[&source], &volume));
+        assert!(store.meshes.is_empty() && store.iterations.is_empty());
+        assert!(state.parametric.is_empty() && events.is_empty());
+    }
+}
+
+#[test]
+fn cancelled_fill_does_not_report_no_openings() {
+    crate::worker::with_job_token(Some(Arc::new(AtomicBool::new(true))), || {
+        let result = holes::checked_fill(&mut vec![], &mut vec![], &[], 2., false);
+        assert!(result.is_err());
+    });
+}
+
+#[test]
+fn cancelled_rebuild_preserves_last_good_mesh() {
+    let (mut store, mut state) = sample();
+    let source = state.active_node.unwrap();
+    let mut events = Vec::new();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::PartMesh {
+            source,
+            goals: scan_api::MeshGoals::METROLOGY,
+            topology: scan_api::MeshOutputTopology::Triangles,
+            method: scan_api::ReconstructionMethod::SurfaceNets,
+            max_perimeter_mm: 5.,
+            solid: false,
+            main_only: false,
+        },
+    )
+    .unwrap();
+    let recipe = state.parametric[0].clone();
+    let mesh = store.meshes[&recipe.target].clone();
+    events.clear();
+    crate::worker::with_job_token(Some(Arc::new(AtomicBool::new(true))), || {
+        // A cancelled rebuild must stop before even validating a stale draft.
+        let mut draft = recipe.clone();
+        draft.version += 1;
+        let result = super::super::parametric::rebuild(
+            &mut store,
+            &mut state,
+            &mut events,
+            recipe.clone(),
+            draft,
+            scan_api::RebuildAction::Apply,
+        );
+        assert_eq!(result, crate::worker::job_checkpoint());
+    });
+    assert!(Arc::ptr_eq(&mesh, &store.meshes[&recipe.target]));
+    assert_eq!(state.parametric[0], recipe);
+    assert!(events.is_empty());
+}
+
+#[test]
 fn hidden_bound_source_smoothing_publishes_visible_reusable_copy() {
     use scan_api::{CloudSourceKind, UiCommand};
     let (mut store, mut state) = sample();

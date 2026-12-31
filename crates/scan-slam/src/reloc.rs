@@ -165,6 +165,126 @@ impl<M: RelocMatch> RelocTracker<M> {
     }
 }
 
+const SPARSE_RMS_MM: f64 = 0.30;
+
+// Two rigid assignments of the same observations with RMS <= r can differ
+// in any edge length by at most 2 sqrt(2 n) r (triangle + Cauchy-Schwarz).
+// Search injective assignments, including permutations of the same IDs.
+// Reflections may also veto; exhaustion never establishes uniqueness.
+fn unique_layout(world: &[[f64; 3]], ids: &[usize], mut budget: usize) -> bool {
+    if ids.len() < 5
+        || ids.len() > world.len()
+        || ids
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| id >= world.len() || ids[..i].contains(&id))
+        || world.iter().flatten().any(|x| !x.is_finite())
+    {
+        return false;
+    }
+    let tol = 2. * (2. * ids.len() as f64).sqrt() * SPARSE_RMS_MM;
+    let dist = |i: usize, j: usize| {
+        let a = world[i];
+        let b = world[j];
+        (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+    };
+    let mut assignment = vec![0; ids.len()];
+    let mut depth = 0;
+    loop {
+        let candidate = assignment[depth];
+        if candidate == world.len() {
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+            assignment[depth] += 1;
+            continue;
+        }
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        if assignment[..depth].iter().enumerate().all(|(j, &other)| {
+            candidate != other && (dist(candidate, other) - dist(ids[depth], ids[j])).abs() <= tol
+        }) {
+            if depth + 1 < ids.len() {
+                depth += 1;
+                assignment[depth] = 0;
+                continue;
+            }
+            if assignment != ids {
+                return false;
+            }
+        }
+        assignment[depth] += 1;
+    }
+}
+
+/// Experimental secondary check. Feed only fresh, independently solved global
+/// fits from the same recovery map. Never extrapolate poses into missing frames.
+#[derive(Default, Debug, Clone)]
+pub struct SparseRecovery {
+    last: Option<(i64, Pose3)>,
+    common: Vec<usize>,
+    hits: u8,
+}
+impl SparseRecovery {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn pending(&self) -> bool {
+        self.last.is_some()
+    }
+    /// Offline only: veto a temporal lock if the same pattern can occur elsewhere.
+    pub fn observe_unique(&mut self, us: i64, m: &MarkerMapMatch, world: &[[f64; 3]]) -> bool {
+        self.observe(us, m) && unique_layout(world, &m.matched_indices, 250_000)
+    }
+
+    pub fn observe(&mut self, us: i64, m: &MarkerMapMatch) -> bool {
+        let mut ids = m.matched_indices.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != m.matched_known
+            || ids.len() < 5
+            || m.newly_added != 0
+            || !(0.0..=SPARSE_RMS_MM).contains(&m.rms_mm)
+            || !m
+                .pose
+                .t
+                .iter()
+                .chain(m.pose.r.iter().flatten())
+                .all(|x| x.is_finite())
+        {
+            self.reset();
+            return false;
+        }
+        let limits = RelocTuning {
+            max_dt_mm: 8.,
+            max_ang_deg: 3.,
+            ..Default::default()
+        };
+        if self.last.is_some_and(|(t, p)| {
+            (1..=30000).contains(&us.saturating_sub(t)) && poses_continuous(&p, &m.pose, &limits)
+        }) {
+            self.common.retain(|i| ids.contains(i));
+        } else {
+            self.reset();
+        }
+        if self.common.len() < 5 {
+            self.common = ids;
+            self.hits = 0;
+        }
+        self.last = Some((us, m.pose));
+        self.hits += 1;
+        if self.hits == 3 {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Hand-repositioning continuity constraint between a pending pose and its
 /// re-verification: bounded translation jump and rotation jump.
 fn poses_continuous(cand: &Pose3, m: &Pose3, tuning: &RelocTuning) -> bool {
@@ -175,11 +295,7 @@ fn poses_continuous(cand: &Pose3, m: &Pose3, tuning: &RelocTuning) -> bool {
     let pivot = [0.0, 0.0, 275.0];
     let p_cand = cand.transform_point(pivot);
     let p_m = m.transform_point(pivot);
-    let d_piv = [
-        p_m[0] - p_cand[0],
-        p_m[1] - p_cand[1],
-        p_m[2] - p_cand[2],
-    ];
+    let d_piv = [p_m[0] - p_cand[0], p_m[1] - p_cand[1], p_m[2] - p_cand[2]];
     let dt_piv = (d_piv[0] * d_piv[0] + d_piv[1] * d_piv[1] + d_piv[2] * d_piv[2]).sqrt();
     if dt_cam.min(dt_piv) > tuning.max_dt_mm {
         return false;
@@ -199,6 +315,64 @@ mod tests {
         Pose3 {
             r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             t: [tx, 0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn sparse_guard_rejects_repeated_and_symmetric_layouts() {
+        let ids = [0, 1, 2, 3, 4];
+        let mut world = vec![
+            [0., 0., 0.],
+            [18., 0., 0.],
+            [4., 35., 0.],
+            [52., 11., 0.],
+            [8., 79., 0.],
+        ];
+        assert!(unique_layout(&world, &ids, 100000));
+        assert!(!unique_layout(&world, &ids, 2));
+        assert!(!unique_layout(&world, &[0, 1, 2, 3, 5], 100000));
+        for [x, y, z] in world.clone() {
+            world.push([200. - y, x, z]);
+        }
+        world[9][0] += 0.1;
+        assert!(!unique_layout(&world, &ids, 100000));
+        let square = [
+            [-20., -20., 0.],
+            [20., -20., 0.],
+            [20., 20., 0.],
+            [-20., 20., 0.],
+            [0.; 3],
+        ];
+        assert!(!unique_layout(&square, &ids, 100000));
+    }
+
+    #[test]
+    fn sparse_lock_needs_three_independent_consistent_fits() {
+        let fit = |x, ids: &[usize]| MarkerMapMatch {
+            pose: pose(x),
+            matched_known: ids.len(),
+            matched_indices: ids.to_vec(),
+            newly_added: 0,
+            rms_mm: 0.21,
+        };
+        let mut guard = SparseRecovery::default();
+        let ids = [1, 2, 3, 4, 5];
+        for (t, x, set) in [
+            (0, 0., ids),
+            (20000, 1., ids),
+            (40000, 50., ids),
+            (60000, 51., ids),
+            (80000, 52., [6, 7, 8, 9, 10]),
+        ] {
+            assert!(!guard.observe(t, &fit(x, &set)));
+        }
+        guard.reset();
+        for t in [0, 20000, 100000, 120000] {
+            assert!(!guard.observe(t, &fit(0., &ids)));
+        }
+        assert!(guard.observe(140000, &fit(1., &ids)));
+        for t in [160000, 180000, 200000] {
+            assert!(!guard.observe(t, &fit(0., &[1, 2, 3, 4, 4])));
         }
     }
 

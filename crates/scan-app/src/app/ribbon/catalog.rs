@@ -53,6 +53,7 @@ tools! {
  CloneCloud Edit Immediate Follow "Original klonen" "Clone original" "Unveränderten Ausgangsstand als Arbeitskopie öffnen" "Open a working copy of the original cloud";
  BoxPick Shell Interactive BoxSelect "Rechteck" "Rectangle" "Rechteck über Punkte ziehen" "Drag a rectangle over points";
  Lasso Shell Interactive LassoSelect "Lasso" "Lasso" "Freie Auswahl zeichnen" "Draw a freeform selection";
+ ConnectedBody Shell Interactive BodySelect "Körper" "Connected body" "Punkt anklicken: alle über den maximalen 3D-Abstand verbundenen Punkte auswählen" "Click a point to select all points linked by the maximum 3D gap";
  Brush Shell Interactive BrushSelect "Pinsel" "Brush" "Punkte mit dem Pinsel auswählen" "Paint a point selection";
  Selection Edit Guided Markers "Punkte & Marker" "Points & markers" "Markierungen und Punkte im Modell auswählen" "Select markers and points in the model";
  Invert Shell Immediate Refresh "Umkehren" "Invert" "Punktauswahl umkehren" "Invert point selection";
@@ -79,7 +80,7 @@ tools! {
  Fill Mesh Operation Refresh "Löcher automatisch schließen" "Auto-fill holes" "Alle passenden Löcher mit den Reparaturwerten schließen" "Fill all matching holes using repair settings";
  Manual Special Interactive LassoSelect "Löcher füllen" "Pick holes" "Lochrand wählen und Vorschau prüfen" "Select a boundary and inspect the preview";
  Decimate Mesh Operation Grid "Vereinfachen" "Simplify" "Dreiecksanzahl reduzieren" "Reduce triangle count";
- Paint Shell Immediate BrushSelect "Pinsel glätten" "Smooth brush" "Noch nicht verfügbar" "Not available yet";
+ Paint Special Guided PaintRegion "Region malen" "Paint region" "Schrift schützen, glätten oder Messdetails lokal neu fusionieren (Test)" "Protect lettering, smooth patches or replay measured detail locally (test)";
  Features Mesh Guided Markers "Merkmale" "Features" "Geometriemerkmale untersuchen" "Inspect geometric features";
  Variants Mesh Guided FolderOpen "Varianten" "Variants" "Gespeicherte Varianten verwalten" "Manage saved variants";
  Deviation Mesh Guided Metrology "Abweichungen" "Deviation" "Netzabweichungen untersuchen" "Inspect mesh deviations";
@@ -103,7 +104,7 @@ tools! {
  Undo Shell Immediate Undo "Rückgängig" "Undo" "Letzte Änderung zurücknehmen" "Undo the last change";
  Redo Shell Immediate Redo "Wiederholen" "Redo" "Änderung erneut anwenden" "Redo the change";
  ResetView Shell Immediate Reset "Kamera zurücksetzen" "Reset camera" "Standardansicht wiederherstellen" "Restore the default camera";
- CaptureMode Scan Live Settings "Aufnahmeprofil" "Capture profile" "Klassisch, Laser+ oder High-End für die nächste Sitzung" "Classic, Laser+ or High-End for the next session";
+ CaptureMode Scan Live Settings "Scan-Einstellungen" "Scan settings" "Vorlagen und Expertenmodus für den nächsten Scan" "Presets and expert mode for the next scan";
  Device Scan Live Scan "Scanner" "Scanner" "Scanner auswählen und Verbindung prüfen" "Select scanner and check connection";
  CaptureSetup Scan Live LaserLines "Scanmodus" "Scan mode" "Modus, Tracking und Farbe einstellen" "Configure mode, tracking and color";
  Exposure Scan Live Camera "Belichtung" "Exposure" "Belichtung und Beleuchtung anpassen" "Adjust exposure and lighting";
@@ -218,7 +219,7 @@ impl Tool {
     }
     pub fn variants(self) -> &'static [Self] {
         match self {
-            BoxPick => &[Lasso, Brush],
+            BoxPick => &[Lasso, Brush, ConnectedBody],
             UV => &[Color, Matcap, Solid],
             Plane => &[Sphere, FitCylinder, Cone],
             _ => &[],

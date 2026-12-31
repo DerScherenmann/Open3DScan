@@ -55,18 +55,7 @@ pub struct GuidanceScene<'a> {
     pub banner_text: Option<&'a str>,
 }
 
-/// Map CAD Z-up coordinates `(x, y, z)` to Open3DScan Vulkan viewport Y-up `(x, z, -y)`
-/// so Z=0 targets sit flat on the viewport's XZ ground grid with +Z pointing along +Y (green up).
-#[inline]
-fn cad_to_vp(p: [f32; 3]) -> [f32; 3] {
-    [p[0], p[2], -p[1]]
-}
-
-#[inline]
-fn cad_to_vp_f64(p: [f64; 3]) -> [f32; 3] {
-    [p[0] as f32, p[2] as f32, -(p[1] as f32)]
-}
-
+// CAD, guidance and the viewport share XY table coordinates with +Z above the table.
 fn triangle_stl_mesh_buffer(variant: TargetVariant) -> &'static MeshBuffer {
     static CACHE_6MM: OnceLock<MeshBuffer> = OnceLock::new();
     static CACHE_3MM: OnceLock<MeshBuffer> = OnceLock::new();
@@ -81,9 +70,23 @@ fn triangle_stl_mesh_buffer(variant: TargetVariant) -> &'static MeshBuffer {
     }
 }
 
+const BOARD_UP: [[f32; 3]; 2] = [[0., 101., 0.5], [0., 123., 0.5]];
+
+#[test]
+fn cbr1_up_points_above_markers_and_x_projects_right() {
+    let mut viewport = ViewportWidget::new(None);
+    viewport.frame_guidance_camera(GuidanceTargetMesh::Cbr1Board);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+    let screen = |p| project_to_screen(&viewport.main_pane.camera, rect, 4. / 3., p).unwrap();
+    assert!(screen([0., 0., 90.]).y < screen([0.; 3]).y);
+    let [base, tip] = BOARD_UP.map(screen);
+    assert!(rect.contains(tip) && tip.y < base.y && base.y < screen([0., 90., 0.5]).y);
+    assert!(screen([-15., 30., 0.5]).x < screen([15., 0., 0.5]).x);
+}
+
 fn cbr1_board_mesh_buffer() -> &'static MeshBuffer {
     static CACHE: OnceLock<MeshBuffer> = OnceLock::new();
-    CACHE.get_or_init(|| make_box_mesh_buffer([260.0, 180.0, 4.0], [0.0, 0.0, -2.0], [52, 62, 74, 255]))
+    CACHE.get_or_init(|| make_box_mesh_buffer([180.0, 260.0, 4.0], [0.0, 0.0, -2.0], [52, 62, 74, 255]))
 }
 
 fn parse_stl_to_mesh_buffer(bytes: &[u8], color: [u8; 4], revision: u64) -> MeshBuffer {
@@ -103,10 +106,10 @@ fn parse_stl_to_mesh_buffer(bytes: &[u8], color: [u8; 4], revision: u64) -> Mesh
         if base + 48 > bytes.len() {
             break;
         }
-        let n = cad_to_vp([read_f32(base), read_f32(base + 4), read_f32(base + 8)]);
-        let v0 = cad_to_vp([read_f32(base + 12), read_f32(base + 16), read_f32(base + 20)]);
-        let v1 = cad_to_vp([read_f32(base + 24), read_f32(base + 28), read_f32(base + 32)]);
-        let v2 = cad_to_vp([read_f32(base + 36), read_f32(base + 40), read_f32(base + 44)]);
+        let n = [read_f32(base), read_f32(base + 4), read_f32(base + 8)];
+        let v0 = [read_f32(base + 12), read_f32(base + 16), read_f32(base + 20)];
+        let v1 = [read_f32(base + 24), read_f32(base + 28), read_f32(base + 32)];
+        let v2 = [read_f32(base + 36), read_f32(base + 40), read_f32(base + 44)];
         let idx = positions.len() as u32;
         positions.extend_from_slice(&[v0, v1, v2]);
         normals.extend_from_slice(&[n, n, n]);
@@ -192,10 +195,8 @@ fn make_box_mesh_buffer(size: [f32; 3], center: [f32; 3], color: [u8; 4]) -> Mes
     let mut indices = Vec::with_capacity(12);
     for (quad, n) in faces {
         let base = positions.len() as u32;
-        let q_vp = [cad_to_vp(quad[0]), cad_to_vp(quad[1]), cad_to_vp(quad[2]), cad_to_vp(quad[3])];
-        let n_vp = cad_to_vp(n);
-        positions.extend_from_slice(&q_vp);
-        normals.extend_from_slice(&[n_vp; 4]);
+        positions.extend_from_slice(&quad);
+        normals.extend_from_slice(&[n; 4]);
         colors_rgba.extend_from_slice(&[color; 4]);
         indices.push([base, base + 1, base + 2]);
         indices.push([base, base + 2, base + 3]);
@@ -215,14 +216,16 @@ fn make_box_mesh_buffer(size: [f32; 3], center: [f32; 3], color: [u8; 4]) -> Mes
 impl ViewportWidget {
     /// Reset the 3D orbit camera to frame the guidance scene (target + surrounding scanner path).
     pub fn frame_guidance_camera(&mut self, target_mesh: GuidanceTargetMesh) {
-        self.main_pane.camera = scan_compute::OrbitCamera::default();
+        self.main_pane.camera.reset();
         match target_mesh {
             GuidanceTargetMesh::Triangle(_) => {
-                self.main_pane.camera.target = [0.0, 55.0, 0.0];
+                self.main_pane.camera.target = [0.0, 0.0, 55.0];
                 self.main_pane.camera.distance = 680.0;
             }
             GuidanceTargetMesh::Cbr1Board => {
-                self.main_pane.camera.target = [0.0, 90.0, 0.0];
+                let half_pitch = 40.0_f32.to_radians() * 0.5;
+                self.main_pane.camera.orientation = [half_pitch.cos(), half_pitch.sin(), 0., 0.];
+                self.main_pane.camera.target = [0.0, 0.0, 90.0];
                 self.main_pane.camera.distance = 760.0;
             }
         }
@@ -241,6 +244,8 @@ impl ViewportWidget {
             return;
         }
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let cube = super::view_cube::Cube::new(ui, &resp, rect, 38.);
+        cube.input(&mut self.main_pane.camera);
         self.main_pane.handle_camera_input(ui, &resp, false);
 
         // 1. Render 3D target mesh + 3D markers via the real Vulkan renderer
@@ -280,10 +285,14 @@ impl ViewportWidget {
                 .markers
                 .iter()
                 .map(|m| MarkerRenderItem {
-                    position_mm: cad_to_vp(m.pos_mm),
-                    normal: cad_to_vp(m.normal),
+                    position_mm: m.pos_mm,
+                    normal: m.normal,
                     outer_radius_mm: (m.diameter_mm * 0.5).max(2.0),
-                    inner_radius_ratio: 0.55,
+                    inner_radius_ratio: if scene.target_mesh == GuidanceTargetMesh::Cbr1Board {
+                        1.0
+                    } else {
+                        0.55
+                    },
                     inner_color: if m.locked {
                         [0.18, 0.90, 0.45, 1.0]
                     } else {
@@ -324,8 +333,16 @@ impl ViewportWidget {
         let cam = &self.main_pane.camera;
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
         let proj = |p_cad: [f32; 3]| -> Option<Pos2> {
-            project_to_screen(cam, rect, aspect, cad_to_vp(p_cad))
+            project_to_screen(cam, rect, aspect, p_cad)
         };
+
+        if scene.target_mesh == GuidanceTargetMesh::Cbr1Board
+            && let [Some(a), Some(b)] = BOARD_UP.map(proj)
+        {
+            painter.arrow(a, b - a, Stroke::new(2.5, ACCENT_CYAN));
+            painter.text(a.lerp(b, 0.5) + Vec2::new(9., 0.), Align2::LEFT_CENTER,
+                "UP · +Y", FontId::proportional(13.), ACCENT_CYAN);
+        }
 
         // Live 3D blue laser hits on target
         for &hit in scene.laser_hits_3d {
@@ -385,7 +402,7 @@ impl ViewportWidget {
                 target_pose,
                 ACCENT_CYAN,
                 Color32::from_rgba_unmultiplied(0, 210, 255, 45),
-                "TARGET",
+                if self.german { "ZIEL" } else { "TARGET" },
             );
         }
 
@@ -429,19 +446,25 @@ impl ViewportWidget {
                 Color32::from_gray(225),
             );
         }
+        cube.paint(ui, cam);
         let reset_rect = Rect::from_min_size(
             Pos2::new(rect.max.x - 118.0, rect.min.y + 10.0),
             Vec2::new(106.0, 24.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(reset_rect), |ui| {
-            if ui.small_button("Reset 3D View").clicked() {
+            if ui.small_button(if self.german { "3D zurücksetzen" } else { "Reset 3D View" }).clicked() {
                 self.frame_guidance_camera(scene.target_mesh);
             }
         });
         painter.text(
             Pos2::new(rect.min.x + 12.0, rect.max.y - 12.0),
             Align2::LEFT_BOTTOM,
-            "Drag: Orbit · Scroll: Zoom · Cyan = Target Pose · Yellow = Live Scanner",
+            match (self.german, rect.width() < 400.) {
+                (true, true) => "Drehen · Zoom · Cyan: Ziel · Gelb: Live",
+                (false, true) => "Orbit · Zoom · Cyan: Target · Yellow: Live",
+                (true, false) => "Ziehen: Drehen · Mausrad: Zoom · Cyan: Ziel · Gelb: Scanner",
+                (false, false) => "Drag: Orbit · Scroll: Zoom · Cyan = Target Pose · Yellow = Live Scanner",
+            },
             FontId::proportional(10.5),
             TEXT_MUTED,
         );
@@ -462,7 +485,7 @@ fn draw_3d_scanner_model(
     let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
     let xform = |local: [f64; 3]| -> Option<Pos2> {
         let w = pose.transform_point(local);
-        project_to_screen(cam, rect, aspect, cad_to_vp_f64(w))
+        project_to_screen(cam, rect, aspect, w.map(|v| v as f32))
     };
     let line = |a: [f64; 3], b: [f64; 3], stroke: Stroke| {
         if let (Some(pa), Some(pb)) = (xform(a), xform(b)) {
@@ -539,10 +562,6 @@ fn draw_3d_scanner_model(
     for k in 0..4 {
         line(frustum_corners[k], frustum_corners[(k + 1) % 4], f_stroke);
     }
-
-    // Small orientation axis triad at scanner center (shows roll/pitch/yaw clearly!)
-    line([0.0, 0.0, z0], [26.0, 0.0, z0], Stroke::new(1.8, Color32::from_rgb(235, 85, 85))); // +X right
-    line([0.0, 0.0, z0], [0.0, -24.0, z0], Stroke::new(1.8, Color32::from_rgb(85, 225, 115))); // -Y up
 
     // Floating label above the scanner body
     if let Some(lp) = xform([0.0, -hy - 14.0, -18.0]) {

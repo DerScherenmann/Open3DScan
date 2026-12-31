@@ -256,6 +256,54 @@ fn rendering_is_non_destructive_and_apply_uses_only_current_filter() {
 }
 
 #[test]
+fn floor_manual_keeps_world_up_independent_of_pick_order_and_can_flip() {
+    with_cloud(|ctx| {
+        let mut snap = ctx.snap.clone();
+        snap.scene[0].transform = [[1.,0.,0.,0.],[0.,0.,-1.,0.],[0.,1.,0.,0.],[4.,5.,50.,1.]];
+        let ctx = &mut PanelCtx { snap: &snap, commands: ctx.commands,
+            fit_node: ctx.fit_node, selected_points: 0, interaction: ctx.interaction };
+        let mut panel = EditPanel::default();
+        assert!(panel.restore(Tool::Floor, &json!({"distance_mm":1.0,"manual":true,"remove_below":true})));
+        for reverse in [false, true] {
+            for flip in [false, true] {
+                let mut pts = [[0., -3., 0.], [0., -3., 1.], [1., -3., 0.]];
+                if reverse { pts.reverse(); }
+                ctx.interaction.floor_pick_points = pts.map(|pos_mm| crate::interaction::PickedPoint {
+                    pos_mm, marker_index: None,
+                }).to_vec();
+                ctx.interaction.floor_flip_normal = flip;
+                assert!(panel.apply_operation(ctx, Tool::Floor));
+                let Some(UiCommand::Edit(EditCmd::RemoveFloorPlane {plane_normal, plane_d, remove_below: true, ..})) = ctx.commands.pop() else { panic!() };
+                let sign = if flip { 1. } else { -1. };
+                assert_eq!(plane_normal, [0., sign, 0.]);
+                assert_eq!(plane_d, 3. * sign);
+            }
+        }
+    });
+}
+
+#[test]
+fn floor_settings_show_world_axes_and_cut_mode() {
+    with_cloud(|ctx| {
+        let mut panel = EditPanel::default();
+        let gui = egui::Context::default();
+        for manual in [false, true] {
+            assert!(panel.restore(Tool::Floor, &json!({"distance_mm":1.0,"manual":manual,"remove_below":true})));
+            for de in [false, true] {
+                let mut out = gui.run_ui(egui::RawInput::default(), |ui| panel.operation_ui(ui, ctx, Tool::Floor, de));
+                out.textures_delta.clear();
+                let labels: String = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()), _ => None,
+                }).collect();
+                assert!(labels.contains("+Z"), "{labels}");
+                if !manual { assert!(labels.contains("XY") && labels.contains("15°")); }
+            }
+        }
+        assert!(ctx.commands.is_empty());
+    });
+}
+
+#[test]
 fn manual_floor_never_falls_back_to_auto() {
     with_cloud(|ctx| {
         let mut panel = EditPanel::default();

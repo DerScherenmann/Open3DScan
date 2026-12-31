@@ -37,9 +37,9 @@ impl Element {
         let on = !stale && self.shown(ui.ctx(), epoch);
         ui.push_id(key, |ui| {
             let badge = match self {
-                Self::Plane(_) => ("PLN", ACCENT_CYAN),
-                Self::Wall(_) => ("CYL", crate::theme::STATUS_GREEN),
-                Self::Auto(..) => ("AUTO", crate::theme::STATUS_BLUE),
+                Self::Plane(_) => (Icon::DatumPlane, ACCENT_CYAN),
+                Self::Wall(_) => (Icon::Cylinder, crate::theme::STATUS_GREEN),
+                Self::Auto(..) => (Icon::Focus, crate::theme::STATUS_BLUE),
             };
             let id = ui.make_persistent_id("details");
             crate::panels::scene_tree::feature_row(ui, id, &title.into(), badge, |ui| {

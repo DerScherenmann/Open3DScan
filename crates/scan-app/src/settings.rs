@@ -109,9 +109,10 @@ impl Settings {
         }
         this
     }
-    pub(crate) fn save_capture(&mut self, profile: scan_backend::CaptureProfile) -> Result<(), String> {
+    pub(crate) fn save_capture(&mut self, profile: scan_backend::CaptureProfile, recording: scan_api::RecordingSettings) -> Result<(), String> {
         let mut next = self.saved.clone();
         next.capture = profile;
+        next.recording = recording;
         next.save()?;
         self.saved = next;
         scan_backend::set_capture_profile(profile);
@@ -462,8 +463,8 @@ pub(crate) fn capture_options(ui: &mut Ui, profile: &mut scan_backend::CapturePr
         ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
             "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
     } else {
-        ui.small(t("Archiviert RAW und berechnete Frames schon in Bereitschaft. Benötigt schnellen Speicher und viel Platz.",
-            "Archives RAW and derived frames from standby. Requires fast storage and ample disk space."));
+        ui.small(t("Alle Modi speichern Linien-ID und Pose bei 7 Linien, Markern und festem Raster. Kamera-RAW je nach Aufzeichnungsmodus in den Scan-Einstellungen.",
+            "All modes retain line IDs and poses with 7 lines, markers and a fixed grid. Camera RAW depends on the recording mode in Scan settings."));
     }
 }
 

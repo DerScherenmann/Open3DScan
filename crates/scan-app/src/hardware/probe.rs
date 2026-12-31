@@ -1,4 +1,4 @@
-use scan_driver::usb::{UsbDeviceInfo, enumerate_usb_devices};
+use scan_driver::usb::{UsbDeviceInfo, enumerate_usb_matching};
 use std::{ffi::CString, fs, io, os::unix::{ffi::OsStrExt,fs::FileTypeExt},path::{Path,PathBuf}};
 
 #[derive(Debug,PartialEq,Eq)]
@@ -69,5 +69,5 @@ pub(super) fn scan() -> io::Result<Vec<Report>> {
     if !Path::new("/sys/bus/usb/devices").is_dir() {
         return Err(io::Error::other("/sys/bus/usb/devices"));
     }
-    Ok(enumerate_usb_devices()?.iter().filter_map(inspect).collect())
+    Ok(enumerate_usb_matching(|vid, pid| (vid, pid) == (0x2bc5, 0x06a8))?.iter().filter_map(inspect).collect())
 }

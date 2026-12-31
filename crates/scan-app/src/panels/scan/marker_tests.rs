@@ -25,9 +25,11 @@ impl Harness {
         snap.project_epoch = 99;
         snap.device.session_state = ScanSessionState::Ready;
         snap.scanner_pose = None;
+        // The last marker is the centre-click target in the default CAD view.
+        let [x, y, z] = scan_compute::OrbitCamera::default().target;
         snap.markers = (0..32)
             .map(|i| DetectedMarker {
-                position_mm: [(31 - i) as f32 * 15., 20., 0.],
+                position_mm: [x + (31 - i) as f32 * 15., y, z],
                 image_uv: [0.; 2],
                 normal: [0., 0., 1.],
                 curvature: [0.; 3],
@@ -146,7 +148,7 @@ impl Harness {
 fn scan_marker_modes_need_a_template() {
     for (tool, de, reference) in [
         (Tool::ScanDiagnostics, false, "Reference only"),
-        (Tool::CaptureMode, true, "Nur Referenz"),
+        (Tool::MarkerMap, true, "Nur Referenz"),
     ] {
         let mut h = Harness::new(tool);
         h.de = de;
@@ -159,6 +161,23 @@ fn scan_marker_modes_need_a_template() {
         h.click(h.label("Hybrid"));
         assert!(h.commands.is_empty());
     }
+}
+
+#[test]
+fn turntable_datum_is_explicit_and_locked_during_capture() {
+    let mut h = Harness::new(Tool::ScanDiagnostics);
+    h.snap.reference_count = 8;
+    h.snap.marker_mode = MarkerMode::Hybrid;
+    h.frame(vec![]);
+    h.click(h.labels["Turntable as Z = 0"]);
+    assert!(matches!(h.commands.as_slice(), [UiCommand::Capture(CaptureCmd::SetTurntablePlane(true))]));
+    h.commands.clear();
+    h.snap.turntable_plane_rms_mm = Some(0.025);
+    h.snap.device.session_state = ScanSessionState::Scanning;
+    h.frame(vec![]);
+    h.label("Plane RMS: 0.025 mm");
+    h.click(h.labels["Turntable as Z = 0"]);
+    assert!(h.commands.is_empty());
 }
 
 #[test]
@@ -266,7 +285,7 @@ fn scan_marker_role_requires_stop_but_not_four_remaining_markers() {
 
 #[test]
 fn scan_marker_save_map_requires_a_separate_local_scan() {
-    let mut h = Harness::new(Tool::CaptureMode);
+    let mut h = Harness::new(Tool::MarkerMap);
     h.snap.scan_marker_mode = MarkerMode::Hybrid;
     h.snap.marker_roles[0] = MarkerRole::Reference;
     h.panel.jump_to = Some(Tool::MarkerMap);

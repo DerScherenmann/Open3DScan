@@ -62,6 +62,46 @@ fn ten_sample_248_byte_hid_report_is_not_rejected_by_an_eight_sample_cap() {
 }
 
 #[test]
+fn imu_zeit_gleichstand_ist_kein_ruecksprung_und_loescht_keine_probe() {
+    let p = fixture(&[
+        imu(&[2054276465], 132752604068, 253),
+        imu(&[2054301565, 2054301565], 132752629190, 254),
+    ]);
+    let r = inspect_capture(&p, None).unwrap();
+    std::fs::remove_file(p).unwrap();
+    assert_eq!(r.imu_samples, 3);
+    assert_eq!(r.imu_device_timing.nonmonotonic, 1);
+    assert_eq!(r.imu_device_timing.frequency_hz(), None);
+    assert_eq!(r.imu_device_timing.max_gap_us, 25100);
+    assert!(r.to_text().contains("equal=1, backwards=0"));
+    assert!(
+        r.to_text()
+            .contains("sequence=254, slot=1, previous_us=2054301565, device_us=2054301565")
+    );
+    assert!(r.to_json().contains(r#""equal":1,"backwards":0"#));
+}
+
+#[test]
+fn imu_zeit_zeigt_auch_aussetzer_unter_der_langlueckengrenze() {
+    let p = fixture(&[
+        imu(&[10000, 17500], 100, 1),
+        imu(&[27540, 42540], 200, 2),
+        imu(&[57541, 57540], 300, 3),
+    ]);
+    let r = inspect_capture(&p, None).unwrap();
+    std::fs::remove_file(p).unwrap();
+    assert_eq!(r.imu_samples, 6);
+    assert_eq!(r.imu_device_timing.long_gaps, 1);
+    assert!(r.to_text().contains("equal=0, backwards=1"));
+    assert!(r.to_json().contains(r#""intervals_7500_to_15000_us":2"#));
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("7500 < delta <= 15000 us"))
+    );
+}
+
+#[test]
 fn two_sample_hid_batches_keep_host_and_device_clocks_separate() {
     let p = fixture(&[imu(&[100, 5100], 10000, 1), imu(&[10100, 15100], 20000, 2)]);
     let report = inspect_capture(&p, None).unwrap();
@@ -542,6 +582,46 @@ fn backend_actcal01_snapshot_is_validated_without_driver_dependency() {
     std::fs::remove_file(q).unwrap();
 }
 #[test]
+fn camera_timing_requires_matching_image_and_header_but_legacy_is_allowed() {
+    let image = record(StreamKind::Ir1, 100, 1, vec![1]);
+    let time = scan_io::raw_recording::CaptureTiming {
+        stream: StreamKind::Ir1,
+        sequence: 1,
+        host_receipt_us: 200,
+        transport_timestamp_us: 100,
+        transport_flags: 0x2000,
+        uvc_pts: None,
+    }
+    .to_record();
+    let bad = |records: &[RawRecord]| {
+        let p = fixture(records);
+        let report = inspect_capture(&p, None).unwrap();
+        std::fs::remove_file(p).unwrap();
+        report.errors.iter().any(|e| e.contains("CaptureTiming"))
+    };
+    assert!(!bad(std::slice::from_ref(&image)));
+    assert!(!bad(&[image.clone(), time.clone()]));
+    assert!(bad(&[image.clone(), time.clone(), time.clone()]));
+    assert!(bad(&[
+        image.clone(),
+        time.clone(),
+        record(StreamKind::Ir1, 120, 2, vec![1])
+    ]));
+    let mut wrong = image.clone();
+    wrong.timestamp_us += 1;
+    assert!(bad(&[wrong, time.clone()]));
+    let mut wrong = time.clone();
+    wrong.sequence += 1;
+    assert!(bad(&[image.clone(), wrong]));
+    assert!(bad(&[
+        image,
+        RawRecord {
+            timestamp_us: 201,
+            ..time
+        }
+    ]));
+}
+#[test]
 fn camera_host_receipt_and_transport_clocks_are_not_device_exposure_time() {
     use scan_io::raw_recording::CaptureTiming;
     let p = fixture(&[
@@ -551,6 +631,7 @@ fn camera_host_receipt_and_transport_clocks_are_not_device_exposure_time() {
             host_receipt_us: 200,
             transport_timestamp_us: 100,
             transport_flags: 0x2000,
+            uvc_pts: None,
         }
         .to_record(),
         CaptureTiming {
@@ -559,6 +640,7 @@ fn camera_host_receipt_and_transport_clocks_are_not_device_exposure_time() {
             host_receipt_us: 400,
             transport_timestamp_us: 200,
             transport_flags: 0x2000,
+            uvc_pts: None,
         }
         .to_record(),
     ]);

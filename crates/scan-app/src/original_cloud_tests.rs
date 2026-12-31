@@ -7,6 +7,8 @@ fn original_cloud_busy_blocks_clone_and_failed_estimate_stops_waiting() {
         label: "busy".into(),
         fraction: None,
     });
+    assert!(!app_frame(&mut app, &ctx).contains("Klonen"));
+    click_button(&mut app, &ctx, "Werkstück", egui::PointerButton::Secondary);
     click_text(&mut app, &ctx, "Klonen");
     assert!(control.lock().unwrap().projects.is_empty());
     state.lock().unwrap().active_job = None;
@@ -89,6 +91,7 @@ fn setup() -> (
 ) {
     let ctx = egui::Context::default();
     let mut snap = scan_backend::MockScannerBackend::new().snapshot();
+    snap.scene[0].name = "Werkstück".into();
     snap.cloud_originals = vec![CloudOriginalInfo {
         node: snap.scene[0].id,
         points: 12345,
@@ -106,6 +109,14 @@ fn setup() -> (
     (app, ctx, state, control)
 }
 fn click_text(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
+    click_button(app, ctx, label, egui::PointerButton::Primary);
+}
+fn click_button(
+    app: &mut RaptorStudioApp,
+    ctx: &egui::Context,
+    label: &str,
+    button: egui::PointerButton,
+) {
     app_frame(app, ctx);
     let shapes = app_frame_events(app, ctx, vec![]);
     let pos = shapes
@@ -122,7 +133,7 @@ fn click_text(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -243,6 +254,8 @@ fn original_cloud_english_baseline_and_save_shortcuts() {
 fn original_cloud_clone_click_is_epoch_bound() {
     let (mut app, ctx, state, control) = setup();
     assert!(app_frame(&mut app, &ctx).contains("Original"));
+    assert!(!app_frame(&mut app, &ctx).contains("Klonen"));
+    click_button(&mut app, &ctx, "Werkstück", egui::PointerButton::Secondary);
     click_text(&mut app, &ctx, "Klonen");
     let s = state.lock().unwrap();
     assert!(

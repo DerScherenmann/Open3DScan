@@ -1,6 +1,7 @@
 //! Bounded stereo pairing in the shared V4L2 CLOCK_MONOTONIC time domain.
 use crate::traits::SessionPacket;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct StereoPair {
@@ -15,6 +16,7 @@ pub struct StereoSynchronizer {
     right: VecDeque<SessionPacket>,
     tolerance_us: u64,
     pub discarded: u64,
+    discard_window: Option<(Instant, Instant, u64)>,
     /// Full dropped packets are retained only for an explicitly requested offline audit.
     discarded_packets: Option<Vec<SessionPacket>>,
 }
@@ -32,6 +34,7 @@ impl StereoSynchronizer {
             right: VecDeque::new(),
             tolerance_us,
             discarded: 0,
+            discard_window: None,
             discarded_packets: None,
         }
     }
@@ -96,6 +99,25 @@ fn metadata(p: &SessionPacket) -> Option<(i64, u32, u32)> {
     }
 }
 impl StereoSynchronizer {
+    /// Use enqueue instants, not camera clocks (which can jump), and never
+    /// count time spent waiting for reconstruction as a sync failure.
+    pub fn push_timed(&mut self, packet: SessionPacket, queued: Instant) -> Option<StereoPair> {
+        let before = self.discarded;
+        let pair = self.push(packet);
+        if pair.is_none() && self.discarded > before {
+            let (_, last, count) = self.discard_window.get_or_insert((queued, queued, 0));
+            *last = queued;
+            *count += self.discarded - before;
+        }
+        pair
+    }
+
+    pub fn sustained_mismatch(&self, duration: Duration) -> bool {
+        self.discard_window.is_some_and(|(first, last, count)| {
+            count >= 16 && last.saturating_duration_since(first) >= duration
+        })
+    }
+
     pub fn push(&mut self, packet: SessionPacket) -> Option<StereoPair> {
         let queue = match packet {
             SessionPacket::Ir1 { .. } => &mut self.left,
@@ -116,6 +138,7 @@ impl StereoSynchronizer {
             let (ta, wa, ha) = metadata(a).unwrap();
             let (tb, wb, hb) = metadata(b).unwrap();
             if ta.abs_diff(tb) <= self.tolerance_us && (wa, ha) == (wb, hb) {
+                self.discard_window = None;
                 return Some(StereoPair {
                     ir1: self.left.pop_front().unwrap(),
                     ir2: self.right.pop_front().unwrap(),

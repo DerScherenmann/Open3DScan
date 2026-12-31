@@ -97,7 +97,8 @@ fn padded_ir2(rec: &RawRecord) -> bool {
                     return false;
                 }
                 let tail = &data[i + 2 + end..];
-                return tail.len() <= BLOCK && tail.iter().all(|&b| b == 0);
+                // Zero fill to the block boundary, then the four-byte short EOF.
+                return (4..BLOCK + 4).contains(&tail.len()) && tail.iter().all(|&b| b == 0);
             }
             _ => return false,
         }
@@ -153,6 +154,7 @@ pub struct StreamReport {
     pub invalid_payloads: u64,
     pub unsupported_layouts: u64,
     last_sequence: Option<u32>,
+    timing_pending: bool,
 }
 #[derive(Debug, Clone, Default)]
 pub struct CaptureIntegrityReport {
@@ -163,6 +165,11 @@ pub struct CaptureIntegrityReport {
     pub total_records: u64,
     pub imu_samples: u64,
     pub imu_device_timing: TimingReport,
+    /// Raptor ~200 Hz: prolonged intervals above 1.5 nominal periods, excluding long_gaps.
+    pub imu_intervals_7500_to_15000_us: u64,
+    pub imu_equal_timestamps: u64,
+    pub imu_backwards_timestamps: u64,
+    pub imu_first_nonmonotonic: Option<String>,
     pub raw_record_replay_passed: bool,
     pub raw_checksums_verified: bool,
     pub complete: bool,
@@ -209,7 +216,7 @@ impl CaptureIntegrityReport {
             }
         );
         for s in &self.streams {
-            text.push_str(&format!("{}: {} ({} records; expected={}); host duration {:?} us, frequency {:?} Hz, nonmonotonic {}, long gaps {}, max gap {} us; sequence lost {}, reordered {}, invalid payloads {}, unsupported layouts {}\n", s.name, if s.records == 0 { "MISSING" } else { "present" }, s.records, s.expected, s.host_timing.duration_us(), s.host_timing.frequency_hz(), s.host_timing.nonmonotonic, s.host_timing.long_gaps, s.host_timing.max_gap_us, s.sequence_gaps, s.sequence_nonmonotonic, s.invalid_payloads, s.unsupported_layouts));
+            text.push_str(&format!("{}: {} ({} records; expected={}); raw header duration {:?} us, frequency {:?} Hz, nonmonotonic {}, long gaps {}, max gap {} us; sequence lost {}, reordered {}, invalid payloads {}, unsupported layouts {}\n", s.name, if s.records == 0 { "MISSING" } else { "present" }, s.records, s.expected, s.host_timing.duration_us(), s.host_timing.frequency_hz(), s.host_timing.nonmonotonic, s.host_timing.long_gaps, s.host_timing.max_gap_us, s.sequence_gaps, s.sequence_nonmonotonic, s.invalid_payloads, s.unsupported_layouts));
         }
         for s in self.streams.iter().take(3) {
             text.push_str(&format!("{} camera timing: host receipt {:?} Hz ({} records), transport/kernel {:?} Hz ({} records); device exposure clock: UNAVAILABLE (not inferred from host time)\n", s.name, s.receipt_timing.frequency_hz(), s.receipt_timing.count, s.transport_timing.frequency_hz(), s.transport_timing.count));
@@ -217,6 +224,15 @@ impl CaptureIntegrityReport {
         text.push_str(&format!("IMU samples: {}; device duration {:?} us, frequency {:?} Hz, nonmonotonic {}, gaps {}\nRaw deterministic record replay: {} (not scanner reconstruction)\nRaw CRC bitflip verification: {}\nClean end: {}; records: {}\nCalibration: {} blobs; 4026={}, 4027={}, laser={}; active validated={} (blob presence is not calibration validity)\nConfig records: {}; setting changes: {}; session events: {}; gap events: {}; declared drops: {}; rejected: {}; fatal events: {}\n", self.imu_samples, self.imu_device_timing.duration_us(), self.imu_device_timing.frequency_hz(), self.imu_device_timing.nonmonotonic, self.imu_device_timing.long_gaps, self.raw_record_replay_passed, self.raw_checksums_verified, self.complete, self.total_records, self.calibration_blobs, self.calibration_4026_present, self.calibration_4027_present, self.calibration_laser_present, self.active_calibration_validated, self.config_records, self.settings_changes, self.session_events, self.gap_events, self.declared_dropped_frames, self.rejected_frames, self.fatal_recording_events));
         text.push_str(&format!("Derived: available={}; frames={}, points={}, normals={}, known sigma={}, UNKNOWN sigma={}, tracked={}, lost={}, invalid={}; raw reference matches={}; actual record roundtrip replay={} (not scanner reconstruction)\nScanner reconstruction/depth/tracking replay: NOT RUN by IO inspector\n", self.derived.available, self.derived.frames, self.derived.points, self.derived.normals, self.derived.known_sigma_points, self.derived.unknown_sigma_points, self.derived.tracked_frames, self.derived.lost_tracking_frames, self.derived.invalid_values, self.derived.raw_reference_matches, self.derived.replay_passed));
         text.push_str(&format!("Active calibration source: {:?}; sensor records without config={}, without active calibration={}\n", self.active_calibration_source, self.sensor_records_without_config, self.sensor_records_without_active_calibration));
+        text.push_str(&format!(
+            "IMU device timestamps: equal={}, backwards={}, intervals (7500, 15000] us={}\n",
+            self.imu_equal_timestamps,
+            self.imu_backwards_timestamps,
+            self.imu_intervals_7500_to_15000_us
+        ));
+        if let Some(first) = &self.imu_first_nonmonotonic {
+            text.push_str(&format!("First nonmonotonic IMU timestamp: {first}\n"));
+        }
         for event in &self.context_events {
             text.push_str(&format!("Context: {event}\n"));
         }
@@ -274,6 +290,7 @@ impl CaptureIntegrityReport {
                 }
             }
             s.last_sequence = Some(rec.sequence);
+            s.timing_pending = kind <= 3;
             if rec.timestamp_us <= 0 {
                 self.error("invalid host timestamp");
             }
@@ -288,6 +305,20 @@ impl CaptureIntegrityReport {
                         .observe(i128::from(t.host_receipt_us), 100_000);
                     s.transport_timing
                         .observe(i128::from(t.transport_timestamp_us), 100_000);
+                    // The writer submits image then companion under the same sink lock.
+                    let paired = s.timing_pending
+                        && s.last_sequence == Some(t.sequence)
+                        && s.host_timing.last_us == Some(i128::from(t.transport_timestamp_us));
+                    s.timing_pending = false;
+                    if !paired
+                        || rec.sequence != t.sequence
+                        || rec.timestamp_us != t.host_receipt_us
+                    {
+                        self.error(format!(
+                            "{:?} #{}: CaptureTiming image/header mismatch",
+                            t.stream, t.sequence
+                        ));
+                    }
                     if t.host_receipt_us <= 0 || t.transport_timestamp_us <= 0 {
                         self.error("invalid CaptureTiming host/kernel timestamp");
                     }
@@ -480,7 +511,9 @@ impl CaptureIntegrityReport {
                     rle_tokens::walk(raw, expected, |_, _, _| {}).is_ok_and(|end| {
                         end == raw.len()
                             || (block_padded(raw.len())
-                                && raw.len() - end <= BLOCK
+                                // The separate short EOF contributes four zeros in
+                                // addition to the unused part of the last data block.
+                                && raw.len() - end < BLOCK + 4
                                 && (end..raw.len()).all(|i| raw[i ^ 1] == 0))
                     }),
                 )
@@ -538,6 +571,25 @@ impl CaptureIntegrityReport {
         for i in 0..usize::from(p[3]) {
             let off = 8 + i * usize::from(p[2]);
             let ts = u64::from_le_bytes(p[off + 16..off + 24].try_into().unwrap());
+            if let Some(previous) = self.imu_device_timing.last_us {
+                let delta = i128::from(ts) - previous;
+                if (7_501..=15_000).contains(&delta) {
+                    self.imu_intervals_7500_to_15000_us += 1;
+                }
+                if delta <= 0 {
+                    if delta == 0 {
+                        self.imu_equal_timestamps += 1;
+                    } else {
+                        self.imu_backwards_timestamps += 1;
+                    }
+                    self.imu_first_nonmonotonic.get_or_insert_with(|| {
+                        format!(
+                            "sequence={}, slot={i}, previous_us={previous}, device_us={ts}",
+                            rec.sequence
+                        )
+                    });
+                }
+            }
             self.imu_device_timing.observe(i128::from(ts), 15_000);
             self.imu_samples += 1;
             if ts == 0 {
@@ -571,6 +623,18 @@ impl CaptureIntegrityReport {
         if matches!(self.mode, Some(0 | 3)) && !self.calibration_laser_present {
             self.error("missing laser calibration blob");
         }
+        // A legacy recording can lack camera companions altogether.
+        if self.streams.iter().any(|s| s.receipt_timing.count > 0) {
+            for i in 0..3 {
+                let s = &self.streams[i];
+                if s.receipt_timing.count != s.records {
+                    self.error(format!(
+                        "{}: CaptureTiming count {} for {} images",
+                        s.name, s.receipt_timing.count, s.records
+                    ));
+                }
+            }
+        }
         for i in 0..self.streams.len() {
             let s = &self.streams[i];
             if s.expected && s.records == 0 {
@@ -598,6 +662,9 @@ impl CaptureIntegrityReport {
         if self.imu_device_timing.nonmonotonic > 0 {
             self.error("nonmonotonic IMU device timestamp");
         }
+        if self.imu_intervals_7500_to_15000_us > 0 {
+            self.warn("IMU device timestamp intervals: 7500 < delta <= 15000 us");
+        }
         if self.imu_device_timing.long_gaps > 0 {
             self.warn("IMU device timestamp gaps > 15 ms");
         }
@@ -624,6 +691,7 @@ pub fn inspect_capture(raw: &Path, derived: Option<&Path>) -> io::Result<Capture
                 invalid_payloads: 0,
                 unsupported_layouts: 0,
                 last_sequence: None,
+                timing_pending: false,
             })
             .collect(),
         ..CaptureIntegrityReport::default()
@@ -708,6 +776,25 @@ mod transport_tests {
     }
 
     #[test]
+    fn ir2_padding_excludes_short_eof() {
+        let mut jpeg = include_bytes!("../../scan-driver/tests/data/gray.jpg").to_vec();
+        jpeg[94..98].copy_from_slice(&[4, 176, 7, 128]);
+        let extra = BLOCK + 2 - jpeg.len();
+        let mut app = vec![0xff, 0xe1];
+        app.extend_from_slice(&((extra - 2) as u16).to_be_bytes());
+        app.resize(extra, 0);
+        jpeg.splice(2..2, app);
+        jpeg.resize(2 * BLOCK + 4, 0);
+        let mut rec = image(StreamKind::Ir2, jpeg);
+        assert_eq!(inspect(&rec).invalid_payloads, 0);
+        *rec.payload.last_mut().unwrap() = 1;
+        assert_eq!(inspect(&rec).invalid_payloads, 1);
+        *rec.payload.last_mut().unwrap() = 0;
+        rec.payload.resize(3 * BLOCK + 4, 0);
+        assert_eq!(inspect(&rec).invalid_payloads, 1);
+    }
+
+    #[test]
     fn ir2_accepts_only_framed_jpeg_with_bounded_zero_padding() {
         let mut jpeg = include_bytes!("../../scan-driver/tests/data/gray.jpg").to_vec();
         // Synthetic SOF dimensions; this is a framing check, not a JPEG decode.
@@ -735,6 +822,28 @@ mod transport_tests {
         assert_eq!(inspect(&rec).invalid_payloads, 1);
         rec.payload[97] = 128;
         rec.payload.resize(24556, 0);
+        assert_eq!(inspect(&rec).invalid_payloads, 1);
+    }
+
+    #[test]
+    fn ir1_padding_excludes_four_byte_usb_eof() {
+        // Same alignment as IR1 #328: one encoded byte in the last full block.
+        let runs = 3360 * 1200 / 120;
+        let split = (6 * BLOCK - 2 * runs - 2) / 2;
+        let mut logical = [0x80 | 60, 70].repeat(2 * split);
+        logical.extend([0x80 | 120, 70].repeat(runs - split - 1));
+        logical.extend([2, 70, 70, 0x80 | 118, 70]);
+        assert_eq!(logical.len(), 6 * BLOCK + 1);
+        logical.resize(7 * BLOCK + 4, 0);
+        for pair in logical.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        let mut rec = image(StreamKind::Ir1, logical);
+        assert_eq!(inspect(&rec).invalid_payloads, 0);
+        rec.payload[6 * BLOCK] = 1;
+        assert_eq!(inspect(&rec).invalid_payloads, 1);
+        rec.payload[6 * BLOCK] = 0;
+        rec.payload.extend([0; BLOCK]);
         assert_eq!(inspect(&rec).invalid_payloads, 1);
     }
 

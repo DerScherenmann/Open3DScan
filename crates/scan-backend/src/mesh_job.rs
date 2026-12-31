@@ -140,6 +140,10 @@ impl MeshJobRunner {
         })
     }
 
+    pub(crate) fn cancel_token(&self) -> Option<CancelFlag> {
+        self.job.as_ref().map(|job| job.cancel.clone())
+    }
+
     /// Current job for `AppStateSnapshot::active_job`.
     pub fn active_job(&self) -> Option<JobProgress> {
         let job = self.job.as_ref()?;
@@ -209,6 +213,15 @@ mod tests {
             poll_until_done(&mut runner),
             JobCompletion::Finished { .. }
         ));
+    }
+
+    #[test]
+    fn snapshot_token_cancels_even_uncooperative_result() {
+        let mut runner = MeshJobRunner::new();
+        runner.start("test", |_, _| Ok(trivial_outcome())).unwrap();
+        runner.cancel_token().unwrap().store(true, Ordering::Release);
+        assert!(matches!(poll_until_done(&mut runner), JobCompletion::Cancelled { .. }));
+        assert!(runner.cancel_token().is_none());
     }
 
     #[test]

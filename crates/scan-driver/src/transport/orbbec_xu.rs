@@ -262,8 +262,22 @@ enum ReplyCheck {
     WrongId { expected: u16, received: u16 },
 }
 
+pub(crate) trait XuPort: Send + Sync {
+    fn set_cur(&self, unit: u8, selector: u8, data: &[u8]) -> io::Result<()>;
+    fn get_cur(&self, unit: u8, selector: u8, len: u16) -> io::Result<Vec<u8>>;
+}
+
+impl XuPort for XuHandle {
+    fn set_cur(&self, unit: u8, selector: u8, data: &[u8]) -> io::Result<()> {
+        XuHandle::set_cur(self, unit, selector, data)
+    }
+    fn get_cur(&self, unit: u8, selector: u8, len: u16) -> io::Result<Vec<u8>> {
+        XuHandle::get_cur(self, unit, selector, len)
+    }
+}
+
 pub struct OrbbecXuClient<'a> {
-    xu: &'a XuHandle,
+    xu: &'a dyn XuPort,
     unit_id: u8,
 }
 
@@ -273,6 +287,10 @@ impl<'a> OrbbecXuClient<'a> {
     }
 
     pub fn with_unit(xu: &'a XuHandle, unit_id: u8) -> Self {
+        Self::from_port(xu, unit_id)
+    }
+
+    pub(crate) fn from_port(xu: &'a dyn XuPort, unit_id: u8) -> Self {
         Self { xu, unit_id }
     }
 

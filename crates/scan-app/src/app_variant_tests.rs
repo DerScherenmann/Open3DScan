@@ -11,6 +11,8 @@ mod edit_actions_tests;
 mod original_cloud_tests;
 #[path = "cloud_source_tests.rs"]
 mod cloud_source_tests;
+#[path = "paint_tests.rs"]
+mod paint_tests;
 
 #[test]
 fn catalog_has_separate_overflow_and_action() {
@@ -145,6 +147,7 @@ fn studio_tabs_and_favorites_keep_their_position_on_hover() {
 
 #[derive(Default)]
 struct Control {
+    sends: usize,
     snapshot_reads: usize,
     fail_enqueue: bool,
     suspension: Vec<bool>,
@@ -161,6 +164,7 @@ impl ScannerBackend for SnapshotBackend {
         self.0.lock().unwrap().clone()
     }
     fn send(&mut self, command: UiCommand) -> Result<(), String> {
+        self.1.lock().unwrap().sends += 1;
         if let UiCommand::Project(project) = &command {
             self.1.lock().unwrap().projects.push(project.clone());
         }
@@ -171,7 +175,10 @@ impl ScannerBackend for SnapshotBackend {
                 return Err("Synthetic release error".into());
             }
         }
-        if matches!(command, UiCommand::WithCloudSource { .. } | UiCommand::Mesh(MeshCmd::PartMesh { .. } | MeshCmd::SmoothFusion { .. } | MeshCmd::SolidCopy { .. } | MeshCmd::SmoothMesh { .. } | MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..) | MeshCmd::FusionCancel) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
+        if matches!(command, UiCommand::Mesh(MeshCmd::Rebuild {..})) && self.1.lock().unwrap().fail_enqueue {
+            return Err("Synthetic enqueue error".into());
+        }
+        if matches!(command, UiCommand::WithCloudSource { .. } | UiCommand::Mesh(MeshCmd::Rebuild { .. } | MeshCmd::PartMesh { .. } | MeshCmd::SmoothFusion { .. } | MeshCmd::SolidCopy { .. } | MeshCmd::SmoothMesh { .. } | MeshCmd::FusionPreview(..) | MeshCmd::FusionApply(..) | MeshCmd::FusionModel(..) | MeshCmd::FusionCancel) | UiCommand::Edit(EditCmd::RemoveOutliers { .. } | EditCmd::ReviseCut { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
             self.1.lock().unwrap().edits.push(command);
             return Ok(());
         }
@@ -219,6 +226,85 @@ fn mesh_stage_is_accessible_for_surviving_results_without_cloud() {
         false,
         false
     ));
+}
+
+#[test]
+fn job_cancel_click_is_bound_to_the_displayed_job() {
+    use crate::preferences::Language;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (language, cancel, pending) in [
+        (Language::Deutsch, "Berechnung abbrechen", "Abbruch angefordert…"),
+        (Language::English, "Cancel calculation", "Cancelling…"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut snap = fixture();
+        snap.archived_variants.clear();
+        snap.active_node = Some(snap.scene[0].id);
+        let state = Arc::new(Mutex::new(snap.clone()));
+        let sink = Arc::new(Mutex::new(Control::default()));
+        let mut app = RaptorStudioApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Box::new(SnapshotBackend(state.clone(), sink.clone())),
+            WindowState::default(),
+            None,
+        );
+        app.settings.saved.language = language;
+        app.settings.saved.floating_tools = true;
+        app.execute_tool(ribbon::catalog::Tool::Smooth, &snap, &mut vec![], &mut None);
+        state.lock().unwrap().active_job = Some(JobProgress {
+            label: "Fusion".into(),
+            fraction: None,
+        });
+        assert!(!app_frame(&mut app, &ctx).contains(cancel));
+        let first = Arc::new(AtomicBool::new(false));
+        state.lock().unwrap().job_cancel = Some(first.clone());
+        let stale = state.lock().unwrap().clone();
+        app_frame(&mut app, &ctx);
+        let target = |app: &mut RaptorStudioApp| {
+            app_frame_events(app, &ctx, vec![])
+                .into_iter()
+                .find(|(text, _)| text == cancel)
+                .unwrap_or_else(|| panic!("missing {cancel}"))
+                .1
+        };
+        let pointer = |app: &mut RaptorStudioApp, pos: Pos2, pressed| {
+            app_frame_events(app, &ctx, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        };
+        let pos = target(&mut app);
+        pointer(&mut app, pos, true);
+        let next = Arc::new(AtomicBool::new(false));
+        state.lock().unwrap().job_cancel = Some(next.clone());
+        pointer(&mut app, pos, false);
+        assert!(!first.load(Ordering::Acquire));
+        assert!(!next.load(Ordering::Acquire));
+
+        // The global control must remain clickable above a modal backdrop too.
+        if language == Language::English {
+            app.settings.begin();
+        }
+        for _ in 0..4 {
+            app_frame(&mut app, &ctx);
+        }
+        let pos = target(&mut app);
+        assert!(pos.y > 1770.0 && pos.y < 1800.0);
+        let sends = sink.lock().unwrap().sends;
+        pointer(&mut app, pos, true);
+        pointer(&mut app, pos, false);
+        assert!(next.load(Ordering::Acquire));
+        assert!(!stale.job_cancel.unwrap().load(Ordering::Acquire));
+        let text = app_frame(&mut app, &ctx);
+        assert!(text.contains(pending) && !text.contains(cancel));
+        assert_eq!(sink.lock().unwrap().sends, sends);
+        assert!(app.inspected_tool().is_some());
+    }
 }
 
 #[test]
@@ -278,6 +364,43 @@ fn app_frame_events(
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn cut_tree_is_studio_only_and_clamps_the_distance_on_apply() {
+    let ctx = egui::Context::default();
+    let snap = crate::panels::scene_tree::rebuild_tests::cut_tests::cut_fixture();
+    let sink = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Arc::new(Mutex::new(snap)), sink.clone())),
+        WindowState::default(), None,
+    );
+    app.settings.saved.language = crate::preferences::Language::English;
+    for stage in [WorkflowStage::Scan, WorkflowStage::Export] {
+        app.stage = stage;
+        assert!(!app_frame(&mut app, &ctx).contains("Trim (2)"));
+    }
+    app.stage = WorkflowStage::Edit;
+    let press = |app: &mut RaptorStudioApp, label: &str| {
+        app_frame(app, &ctx);
+        let rows = app_frame_events(app, &ctx, vec![]);
+        let pos = rows.iter().rfind(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("missing {label}: {rows:?}")).1;
+        for pressed in [true, false] {
+            app_frame_events(app, &ctx, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: Default::default() }]);
+        }
+    };
+    press(&mut app, "2. Floor · 2.5 mm");
+    press(&mut app, "2.5");
+    app_frame_events(&mut app, &ctx, vec![egui::Event::Text("0.01".into())]);
+    press(&mut app, "Apply");
+    let control = sink.lock().unwrap();
+    assert!(matches!(control.edits.as_slice(), [UiCommand::Edit(EditCmd::ReviseCut {
+        index: 1, step, ..
+    })] if step.distance_mm == 0.1), "{:?}", control.edits);
 }
 
 #[test]
@@ -490,6 +613,35 @@ fn dashboard_switcher_respects_capture_and_scan_button_ownership() {
 }
 
 #[test]
+fn benchmark_owns_idle_buttons_until_return_to_scan() {
+    let ctx = egui::Context::default();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Default::default(), control.clone())),
+        WindowState::default(), None,
+    );
+    let snap = app.backend.snapshot();
+    app.open_benchmark(&snap, &mut vec![]);
+    assert!(app.benchmark_panel.open);
+    assert!(!app.can_open_switcher(&snap));
+    app.dashboard = None;
+    use crate::preferences::Language;
+    for (lang, label) in [(Language::Deutsch, "Pfad simulieren"), (Language::English, "Simulate Path")] {
+        app.settings.saved.language = lang;
+        app_frame(&mut app, &ctx);
+        let text = app_frame(&mut app, &ctx);
+        assert!(text.contains(label), "{text}");
+        assert!(!text.contains("Start Live Benchmark") && !text.contains("Live-Benchmark starten"));
+    }
+    app.set_stage(WorkflowStage::Export, &snap, &mut vec![]);
+    assert!(!app.benchmark_panel.open);
+    assert_eq!(control.lock().unwrap().suspension, [true]);
+    app.set_stage(WorkflowStage::Scan, &snap, &mut vec![]);
+    assert_eq!(control.lock().unwrap().suspension, [true, false]);
+}
+
+#[test]
 fn calibration_release_retries_only_in_scan_until_accepted() {
     let ctx = egui::Context::default();
     let control = Arc::new(Mutex::new(Control::default()));
@@ -649,7 +801,12 @@ fn actual_hidden_mesh_panel_frames_invalidate_epoch_deletion_and_not_source_or_u
     assert!(text.contains("Gespeicherte Varianten"));
     assert!(text.contains("A wählen"));
     app.execute_tool(ribbon::catalog::Tool::Deviation, &app.backend.snapshot(), &mut vec![], &mut None);
-    assert!(app_frame(&mut app, &ctx).contains("Abweichungsanalyse"));
+    let text = app_frame(&mut app, &ctx);
+    assert!(text.contains("ABWEICHUNGSANALYSE"));
+    assert!(text.contains("NETZVERGLEICH") && text.contains("Suchradius"), "{text}");
+    app.settings.saved.language = crate::preferences::Language::English;
+    let text = app_frame(&mut app, &ctx);
+    assert!(text.contains("MESH COMPARISON") && text.contains("Search radius"), "{text}");
 }
 
 #[test]
@@ -776,6 +933,7 @@ fn scan_marker_commands_are_scan_only() {
     assert!(transport(&UiCommand::Capture(CaptureCmd::LoadGlobalMarkers("map".into()))));
     assert!(transport(&UiCommand::Capture(CaptureCmd::SaveGlobalMarkers("map".into()))));
     assert!(transport(&UiCommand::Capture(CaptureCmd::ClearGlobalMarkers)));
+    assert!(transport(&UiCommand::Capture(CaptureCmd::SetTurntablePlane(true))));
     assert!(transport(&UiCommand::Capture(CaptureCmd::DeleteScanMarkers {
         node: scan_api::SceneNodeId(1), epoch: 0, expected: vec![], indices: vec![0],
     })));
@@ -925,11 +1083,11 @@ fn mesh_ribbon_is_contextual_and_only_auto_fill_edits_the_selected_mesh() {
         app_frame_events(app, &ctx, events);
     };
     app.stage = WorkflowStage::Metrology;
-    assert!(!app_frame(&mut app, &ctx).contains("Pinsel glätten"));
+    assert!(!app_frame(&mut app, &ctx).contains("Region malen"));
     app.stage = WorkflowStage::Mesh;
     press(&mut app, AUTO);
     state.lock().unwrap().active_node = Some(SceneNodeId(99));
-    press(&mut app, "Pinsel glätten");
+    press(&mut app, "Region malen");
     press(&mut app, "Löcher füllen");
     assert!(control.lock().unwrap().hole_fills.is_empty());
     press(&mut app, AUTO);

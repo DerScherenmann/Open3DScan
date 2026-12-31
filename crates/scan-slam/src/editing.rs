@@ -34,6 +34,29 @@ pub fn remove_dominant_plane(
     distance_threshold_mm: f64,
     iterations: usize,
 ) -> Option<([f64; 4], Vec<usize>)> {
+    dominant_plane(points, distance_threshold_mm, iterations, None)
+}
+
+/// Only floor removal constrains RANSAC; metrology still fits arbitrary planes.
+/// `up` is world +Z in the same rigid frame as the points.
+pub fn remove_floor_plane(
+    points: &[[f64; 3]],
+    distance_threshold_mm: f64,
+    iterations: usize,
+    up: [f64; 3],
+) -> Option<([f64; 4], Vec<usize>)> {
+    if !norm(up).is_finite() || norm(up) < 1e-6 {
+        return None;
+    }
+    dominant_plane(points, distance_threshold_mm, iterations, Some(normalize(up)))
+}
+
+fn dominant_plane(
+    points: &[[f64; 3]],
+    distance_threshold_mm: f64,
+    iterations: usize,
+    floor_up: Option<[f64; 3]>,
+) -> Option<([f64; 4], Vec<usize>)> {
     let n = points.len();
     if n < 3 {
         return None;
@@ -60,14 +83,32 @@ pub fn remove_dominant_plane(
         if nl < 1e-6 {
             continue;
         }
-        let u = [normal[0] / nl, normal[1] / nl, normal[2] / nl];
+        let mut u = [normal[0] / nl, normal[1] / nl, normal[2] / nl];
+        if let Some(up) = floor_up {
+            let vertical = dot(u, up);
+            if vertical.abs() < 15_f64.to_radians().cos() {
+                continue;
+            }
+            if vertical < 0.0 {
+                u = u.map(|v| -v);
+            }
+        }
         let d = -dot(u, points[i0]);
 
         let mut inliers = 0usize;
+        let mut below = 0;
         for p in points {
-            if (dot(u, *p) + d).abs() <= distance_threshold_mm {
+            let distance = dot(u, *p) + d;
+            if distance.abs() <= distance_threshold_mm {
                 inliers += 1;
+            } else if floor_up.is_some() && distance < -distance_threshold_mm {
+                below += 1;
             }
+        }
+        // A broad top face is not a floor. Allow up to 5% noise below
+        // the band when fitting; those samples are NOT deleted by auto.
+        if below > n / 20 {
+            continue;
         }
         if inliers > best_inliers {
             best_inliers = inliers;
@@ -312,6 +353,49 @@ pub fn remove_sparse_outliers(
     keep
 }
 
+/// Flood the Euclidean radius graph. Cells only accelerate lookup; a cell
+/// contact is never enough to join two surfaces. Remove hits on discovery.
+pub fn connected_body(points: &[[f32; 3]], seed: u32, gap_mm: f32) -> Option<Vec<u32>> {
+    let finite = |p: &[f32; 3]| p.iter().all(|v| v.is_finite());
+    if !gap_mm.is_finite() || gap_mm <= 0. || !finite(points.get(seed as usize)?) {
+        return None;
+    }
+    let gap = f64::from(gap_mm);
+    let key = |p: [f32; 3]| p.map(|x| (f64::from(x) / gap).floor() as i32);
+    let mut grid: HashMap<[i32; 3], Vec<u32>> = HashMap::default();
+    for (i, &p) in points.iter().enumerate() {
+        if i != seed as usize && finite(&p) {
+            grid.entry(key(p)).or_default().push(u32::try_from(i).ok()?);
+        }
+    }
+    let mut ids = vec![seed];
+    let mut cursor = 0;
+    while cursor < ids.len() {
+        let p = points[ids[cursor] as usize];
+        cursor += 1;
+        let [a, b, c] = key(p);
+        let adjacent = |v: i32| v.saturating_sub(1)..=v.saturating_add(1);
+        for x in adjacent(a) {
+            for y in adjacent(b) {
+                for z in adjacent(c) {
+                    let Some(bucket) = grid.get_mut(&[x, y, z]) else { continue };
+                    bucket.retain(|&id| {
+                        let q = points[id as usize];
+                        let d2: f64 = (0..3).map(|k| (f64::from(p[k]) - f64::from(q[k])).powi(2)).sum();
+                        if d2 <= gap * gap {
+                            ids.push(id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+    }
+    Some(ids)
+}
+
 /// Keep only connected voxel clusters with at least `min_ratio` of the largest cluster's size.
 pub fn remove_isolated_components(
     points: &[[f64; 3]],
@@ -403,6 +487,34 @@ pub fn supported_inliers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connected_body_uses_exact_3d_edges_not_seed_radius_or_voxel_contacts() {
+        let p = [[-0.5, 0., 0.], [0.; 3], [0., 0., 0.5], [0., 0., 1.],
+            [0.4, 0.4, 1.], [f32::NAN; 3], [0.; 3]];
+        let mut ids = connected_body(&p, 0, 0.5).unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1, 2, 3, 6]);
+        assert_eq!(connected_body(&p, 0, 0.49).unwrap(), [0]);
+        assert_eq!(connected_body(&p, 0, 0.6).unwrap().len(), 6);
+        assert!(connected_body(&p, 5, 1.).is_none());
+        assert!(connected_body(&p, 8, 1.).is_none());
+        assert!(connected_body(&p, 0, f32::INFINITY).is_none());
+        assert!(connected_body(&p, 0, 0.).is_none());
+    }
+
+    #[test]
+    fn auto_floor_rejects_walls_and_a_larger_top_face() {
+        let wall: Vec<_> = (0..100).map(|i| [0., (i%10) as f64, (i/10) as f64]).collect();
+        let up = [0., 0., 1.];
+        assert!(remove_floor_plane(&wall, 0.2, 120, up).is_none());
+        assert!(remove_dominant_plane(&wall, 0.2, 120).is_some());
+        let mut points: Vec<_> = (0..100).map(|i| [(i%10) as f64, (i/10) as f64, 3.]).collect();
+        points.extend((0..150).map(|i| [(i%10) as f64, (i/10) as f64, 15.]));
+        let (plane, keep) = remove_floor_plane(&points, 0.2, 120, up).unwrap();
+        assert_eq!(plane, [0., 0., 1., -3.]);
+        assert_eq!(keep, (100..250).collect::<Vec<_>>());
+    }
 
     #[test]
     fn floor_removal_strips_plane_and_keeps_object() {

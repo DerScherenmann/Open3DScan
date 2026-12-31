@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, CornerRadius, ProgressBar, RichText, Stroke, Vec2};
-use scan_api::{AppStateSnapshot, ScanSessionState, ScannerId};
+use scan_api::AppStateSnapshot;
 use scan_backend::benchmark_worker::{
     BenchmarkPhase, BenchmarkSnapshot, BenchmarkTargetSpec, BenchmarkWorker, ComputeBenchSnapshot,
     ComputeBenchWorker, TargetVariant, look_at_pose,
@@ -30,7 +30,6 @@ enum SaveKind {
 pub struct BenchmarkPanel {
     pub open: bool,
     pub variant: TargetVariant,
-    target_scanner: Option<ScannerId>,
     worker: Option<BenchmarkWorker>,
     compute_worker: Option<ComputeBenchWorker>,
     save_dialog: AsyncFileDialog<SaveKind>,
@@ -45,7 +44,6 @@ impl Default for BenchmarkPanel {
         Self {
             open: false,
             variant,
-            target_scanner: None,
             worker: None,
             compute_worker: None,
             save_dialog: AsyncFileDialog::default(),
@@ -59,10 +57,7 @@ impl Default for BenchmarkPanel {
 }
 
 impl BenchmarkPanel {
-    pub fn begin(&mut self, state: &AppStateSnapshot) {
-        self.target_scanner = crate::calibration_library::can_open(state)
-            .then(|| state.device.active_scanner_id.clone())
-            .flatten();
+    pub fn begin(&mut self, _state: &AppStateSnapshot) {
         self.open = true;
     }
 
@@ -98,17 +93,10 @@ impl BenchmarkPanel {
     pub fn show_sidebar(
         &mut self,
         ui: &mut egui::Ui,
-        state: &AppStateSnapshot,
+        _state: &AppStateSnapshot,
         de: bool,
     ) {
         let tr = |de_text: &'static str, en_text: &'static str| if de { de_text } else { en_text };
-        self.target_scanner = crate::calibration_library::can_open(state)
-            .then(|| state.device.active_scanner_id.clone())
-            .flatten();
-        let is_idle = !matches!(
-            state.device.session_state,
-            ScanSessionState::Scanning | ScanSessionState::Paused
-        );
         let snap: Option<BenchmarkSnapshot> = self.worker.as_ref().map(BenchmarkWorker::snapshot);
         let comp_snap: Option<ComputeBenchSnapshot> =
             self.compute_worker.as_ref().map(ComputeBenchWorker::snapshot);
@@ -206,32 +194,19 @@ impl BenchmarkPanel {
                 // Action buttons
                 card(ui, |ui| {
                     section_title(ui, tr("Benchmark starten", "Run Benchmark"));
-                    let can_live = is_idle && self.target_scanner.is_some();
+                    // The 0.11 hardware worker owns a separate mono session. Never
+                    // bypass 0.12 Scan's acquisition and emitter lifecycle here.
+                    ui.label(tr(
+                        "Simulation ohne Scanner. Echte Stereoaufnahmen im Bereich Scan erstellen.",
+                        "Simulation only. Record real stereo data in Scan.",
+                    ));
                     if !any_running {
-                        let live_btn = egui::Button::new(
-                            RichText::new(tr("Live-Benchmark starten", "Start Live Benchmark"))
-                                .color(if can_live { Color32::BLACK } else { TEXT_MUTED })
-                                .strong(),
-                        )
-                        .fill(if can_live { ACCENT_CYAN } else { WELL_BG })
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(ui.available_width(), 28.0));
-                        if ui.add_enabled(can_live, live_btn).clicked()
-                            && let Some(id) = self.target_scanner.clone()
-                        {
-                            self.stop_all();
-                            self.last_saved = None;
-                            self.save_error = None;
-                            self.worker = Some(BenchmarkWorker::start_live_variant(id, self.variant));
-                        }
-
-                        ui.add_space(4.0);
                         let mock_btn = egui::Button::new(
                             RichText::new(tr("Pfad simulieren (STL Mock)", "Simulate Path (STL Mock)"))
-                                .color(if !can_live { Color32::BLACK } else { TEXT_PRIMARY })
+                                .color(Color32::BLACK)
                                 .strong(),
                         )
-                        .fill(if !can_live { ACCENT_CYAN } else { WELL_BG })
+                        .fill(ACCENT_CYAN)
                         .stroke(Stroke::new(1.0, BORDER_CRISP))
                         .corner_radius(CornerRadius::same(4))
                         .min_size(Vec2::new(ui.available_width(), 28.0));

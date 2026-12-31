@@ -1,6 +1,6 @@
 //! Coordinate System Alignment tool:
-//! - Auto PCA alignment (X-Z floor plane, Y axis centered)
-//! - 3-Point Base Plane -> X-Z alignment via clickable points or 3D markers
+//! - Auto PCA alignment (X-Y floor plane, Z axis centered)
+//! - 3-Point Base Plane -> X-Y alignment via clickable points or 3D markers
 //! - Quick 90° / 180° turns and fine Rotate/Translate sliders with live 3D viewport preview
 
 use super::{Tool, Value, json, text};
@@ -11,15 +11,15 @@ use scan_api::{AppStateSnapshot, CoordAlignAction, EditCmd, SceneNode, SceneNode
 
 const MODES: [(&str, &str, &str); 4] = [
     ("pca", "Automatisch ausrichten (PCA)", "Auto-align (PCA)"),
-    ("floor", "Auf X-Z-Ebene setzen", "Place on X-Z plane"),
-    ("axis", "Auf Y-Achse zentrieren", "Center on Y axis"),
+    ("floor", "Auf X-Y-Ebene setzen", "Place on X-Y plane"),
+    ("axis", "Auf Z-Achse zentrieren", "Center on Z axis"),
     ("origin", "Im Ursprung zentrieren", "Center at origin"),
 ];
 
 pub struct CoordSystemTool {
     mode: &'static str,
-    place_on_xz: bool,
-    center_xz: bool,
+    place_on_xy: bool,
+    center_xy: bool,
     base_center: bool,
     flip_up: bool,
     rot_deg: [f32; 3],
@@ -30,8 +30,8 @@ impl Default for CoordSystemTool {
     fn default() -> Self {
         Self {
             mode: "pca",
-            place_on_xz: true,
-            center_xz: true,
+            place_on_xy: true,
+            center_xy: true,
             base_center: true,
             flip_up: false,
             rot_deg: [0.; 3],
@@ -60,7 +60,7 @@ fn base_points(picks: &[PickedPoint]) -> Option<[[f32; 3]; 3]> {
     }
     // Use the backend's own degeneracy threshold without copying the target cloud.
     let [p, q, r] = points.map(|p| p.map(f64::from));
-    scan_slam::metrology::align_plane_to_xz(&[], p, q, r, false, false)?;
+    scan_slam::metrology::align_plane_to_xy(&[], p, q, r, false, false)?;
     Some(points)
 }
 
@@ -76,10 +76,11 @@ fn triple(v: &Value, max: f64) -> Option<[f32; 3]> {
 }
 
 impl CoordSystemTool {
+    // Preset keys predate Z-up; they store floor/centering toggles, not replay actions.
     pub(super) fn parameters(&self, tool: Tool) -> Value {
         match tool {
             Tool::Coordinates => {
-                json!({"mode":self.mode,"place_on_xz":self.place_on_xz,"center_xz":self.center_xz})
+                json!({"mode":self.mode,"place_on_xz":self.place_on_xy,"center_xz":self.center_xy})
             }
             Tool::Base => json!({"flip_up":self.flip_up,"center_xz":self.base_center}),
             Tool::Transform => json!({"rot_deg":self.rot_deg,"translate_mm":self.translate_mm}),
@@ -98,8 +99,8 @@ impl CoordSystemTool {
                     return false;
                 };
                 self.mode = mode;
-                self.place_on_xz = place;
-                self.center_xz = center;
+                self.place_on_xy = place;
+                self.center_xy = center;
             }
             (Tool::Base, 2) => {
                 let (Some(flip), Some(center)) = (v["flip_up"].as_bool(), v["center_xz"].as_bool())
@@ -138,12 +139,12 @@ impl CoordSystemTool {
         let target = node.id;
         let action = match tool {
             Tool::Coordinates => match self.mode {
-                "pca" if node.vertex_count >= 3 => CoordAlignAction::AutoPca {
-                    place_on_xz: self.place_on_xz,
-                    center_xz: self.center_xz,
+                "pca" if node.vertex_count >= 3 => CoordAlignAction::AutoPcaXy {
+                    place_on_xy: self.place_on_xy,
+                    center_xy: self.center_xy,
                 },
-                "floor" => CoordAlignAction::PlaceOnXzPlane,
-                "axis" => CoordAlignAction::CenterOnYAxis,
+                "floor" => CoordAlignAction::PlaceOnXyPlane,
+                "axis" => CoordAlignAction::CenterOnZAxis,
                 "origin" => CoordAlignAction::CenterOrigin,
                 _ => return false,
             },
@@ -151,10 +152,10 @@ impl CoordSystemTool {
                 let Some(points) = base_points(&ctx.interaction.coord_pick_points) else {
                     return false;
                 };
-                CoordAlignAction::PlaneToXz {
+                CoordAlignAction::PlaneToXy {
                     points,
                     flip_up: self.flip_up,
-                    center_xz: self.base_center,
+                    center_xy: self.base_center,
                 }
             }
             Tool::Transform if self.has_delta() => CoordAlignAction::Transform {
@@ -206,22 +207,22 @@ impl CoordSystemTool {
                 if self.mode == "pca" {
                     ui.separator();
                     ui.checkbox(
-                        &mut self.place_on_xz,
+                        &mut self.place_on_xy,
                         tr(
-                            "Unterseite auf X-Z-Ebene (Y = 0)",
-                            "Place bottom on X-Z plane (Y = 0)",
+                            "Unterseite auf X-Y-Ebene (Z = 0)",
+                            "Place bottom on X-Y plane (Z = 0)",
                         ),
                     );
                     ui.checkbox(
-                        &mut self.center_xz,
-                        tr("Um Y-Achse zentrieren", "Center on Y axis"),
+                        &mut self.center_xy,
+                        tr("Um Z-Achse zentrieren", "Center on Z axis"),
                     );
                 }
             }
             Tool::Base => {
                 ui.label(tr(
-                    "Drei Punkte oder Marker auf der Unterseite wählen.",
-                    "Pick three points or markers on the bottom face.",
+                    "Drei Punkte oder Marker auf der Unterseite wählen. P1 → P2 legt +X fest, die Normale zeigt in Richtung +Z.",
+                    "Pick three points or markers on the bottom face. P1 → P2 sets +X; the normal faces toward +Z.",
                 ));
                 let state = &mut ctx.interaction;
                 let picking = state.single_pick_mode == SinglePickMode::CoordThreePoint;
@@ -257,7 +258,7 @@ impl CoordSystemTool {
                 state.coord_flip_up = self.flip_up;
                 ui.checkbox(
                     &mut self.base_center,
-                    tr("Um Y-Achse zentrieren", "Center on Y axis"),
+                    tr("Um Z-Achse zentrieren", "Center on Z axis"),
                 );
             }
             Tool::Transform => self.transform_ui(ui, ctx, de),
@@ -267,6 +268,10 @@ impl CoordSystemTool {
 
     fn transform_ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
         let tr = text(de);
+        ui.small(tr(
+            "+X rechts · +Y nach hinten · +Z oben",
+            "+X right · +Y away · +Z up",
+        ));
         ui.label(tr("Drehung (Live-Vorschau)", "Rotation (live preview)"));
         ui.horizontal_wrapped(|ui| {
             for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {

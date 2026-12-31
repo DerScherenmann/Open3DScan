@@ -922,10 +922,29 @@ const FAIR_CHANCE_FOV_DEG: f64 = 60.0;
 const RMS_GUARD_RATIO: f64 = 6.0;
 const RMS_GUARD_FLOOR_MM: f64 = 0.30;
 
+#[derive(Debug, Clone, Copy)]
+struct StereoView {
+    eyes: [(scan_cal::model::CameraIntrinsics, scan_cal::model::BrownDistortion); 2],
+    transform: scan_cal::model::RigidTransform,
+}
+
+impl StereoView {
+    fn contains(&self, p: [f64; 3]) -> bool {
+        // Marker coordinates are already in the calibrated first camera frame.
+        // Swapping/flipping input images does not change full-frame bounds.
+        [p, self.transform.transform_point(p)].into_iter().zip(&self.eyes).all(|(q, (k, d))| {
+            scan_cal::geometry::project_point(q, k, d).is_some_and(|(x, y)| {
+                (0.0..f64::from(k.width)).contains(&x) && (0.0..f64::from(k.height)).contains(&y)
+            })
+        })
+    }
+}
+
 /// Persistent 3D world-space marker map ("Global Markers") for drift-free 6-DoF tracking,
 /// safe relocalization, and saving/loading static scan setups to disk.
 #[derive(Debug, Clone, Default)]
 pub struct GlobalMarkerMap {
+    stereo_view: Option<StereoView>,
     pub markers_world: Vec<[f64; 3]>,
     pub normals_world: Vec<[f64; 3]>,
     /// Immutable unit viewing rays (marker -> camera at confirmation), used for
@@ -961,7 +980,17 @@ impl GlobalMarkerMap {
         Self::default()
     }
 
+    /// Restrict negative evidence to markers observable by both eyes.
+    /// This does not change matching, promote references or remove observations.
+    pub fn set_stereo_visibility(&mut self, cal: Option<&scan_cal::ScannerCalibration>) {
+        self.stereo_view = cal.map(|c| StereoView {
+            eyes: [(c.ir1_intrinsics, c.ir1_distortion), (c.ir2_intrinsics, c.ir2_distortion)],
+            transform: c.ir1_to_ir2,
+        });
+    }
+
     pub fn reset(&mut self) {
+        self.stereo_view = None;
         self.markers_world.clear();
         self.normals_world.clear();
         self.view_dirs_world.clear();
@@ -1083,6 +1112,7 @@ impl GlobalMarkerMap {
         let cam_pos = pose.t;
         let forward = [pose.r[0][2], pose.r[1][2], pose.r[2][2]];
         let cam_back = [-forward[0], -forward[1], -forward[2]];
+        let world_to_camera = pose.inverse();
         let mut is_matched = vec![false; self.len()];
         for &j in matched {
             if j < self.len() {
@@ -1097,6 +1127,11 @@ impl GlobalMarkerMap {
             let v = sub(m, cam_pos);
             let dist = norm(v);
             if dist < 1e-6 {
+                continue;
+            }
+            if self.stereo_view.as_ref().is_some_and(|view| {
+                !view.contains(world_to_camera.transform_point(m))
+            }) {
                 continue;
             }
             // Fair chance only: plausibly inside the frustum and on the visible hemisphere.
@@ -2819,6 +2854,29 @@ mod tests {
             pose = Some(result.pose);
         }
         assert_eq!(map.markers_world, original);
+    }
+
+    #[test]
+    fn trust_misses_require_both_calibrated_views() {
+        let mut map = GlobalMarkerMap::new();
+        let k = scan_cal::model::CameraIntrinsics {
+            width: 100, height: 80, fx: 100., fy: 100., cx: 50., cy: 40.,
+        };
+        let mut transform = scan_cal::model::RigidTransform::default();
+        transform.translation[0] = -60.;
+        map.stereo_view = Some(StereoView {
+            eyes: [(k, Default::default()); 2], transform,
+        });
+        // Both in view, left-only, right-only, above, behind, matched.
+        map.markers_world = vec![[0.,0.,200.],[-60.,0.,200.],[120.,0.,200.],
+                                 [0.,-90.,200.],[0.,0.,-200.],[5.,5.,200.]];
+        map.view_dirs_world = vec![[0.,0.,-1.]; 6];
+        map.trust = vec![1.; 6];
+        for _ in 0..200 { map.update_marker_trust(&Pose3::identity(), &[5]); }
+        assert!(!map.is_reference_candidate(0));
+        assert_eq!(&map.trusts()[1..], &[1.; 5]);
+        map.reset();
+        assert!(map.stereo_view.is_none());
     }
 
     #[test]

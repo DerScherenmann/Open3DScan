@@ -13,3 +13,6 @@ scan-geom = { path = "../scan-geom" }
 scan-io = { path = "../scan-io" }
 scan-slam = { path = "../scan-slam" }
 serde_json = "1.0.154"
+
+[dev-dependencies]
+sha2 = "0.10"

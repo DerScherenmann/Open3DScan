@@ -8,6 +8,31 @@ use std::{
 use scan_api::resolution::ResolutionMode;
 use scan_api::{DetectionTuning, NoiseFilter};
 
+mod recipe;
+pub(super) use recipe::{Recipe, SIZE};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishMode { Live, Auto, Manual }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FinishSettings {
+    pub mode: FinishMode,
+    pub supported: bool,
+    pub voxel: f32,
+}
+
+impl FinishSettings {
+    pub fn valid(self) -> bool {
+        (scan_api::resolution::MIN_VOXEL_MM..=scan_api::resolution::MAX_VOXEL_MM).contains(&self.voxel)
+    }
+}
+
+impl Default for FinishSettings {
+    fn default() -> Self {
+        Self { mode: FinishMode::Auto, voxel: 0.2, supported: true }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PresetRam {
     /// Built-ins and legacy presets do not change the device's memory policy.
@@ -18,6 +43,10 @@ pub enum PresetRam {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanPreset {
+    pub finish: FinishSettings,
+    pub recipe: Option<Recipe>,
+    pub recording: Option<scan_api::RecordingSettings>,
+    pub preview: Vec<u8>,
     pub name: String,
     pub builtin: bool,
     pub auto_exposure: bool,
@@ -57,9 +86,13 @@ impl ScanPreset {
     }
 
     pub fn builtins() -> Vec<Self> {
-        vec![
+        let mut presets = vec![
             Self {
                 name: "Standard (Default)".into(),
+                finish: Default::default(),
+                recipe: None,
+                recording: None,
+                preview: vec![],
                 builtin: true,
                 auto_exposure: true,
                 exposure_us: 2403,
@@ -72,6 +105,10 @@ impl ScanPreset {
             },
             Self {
                 name: "3D-Scanspray (Matt / Weiß)".into(),
+                finish: FinishSettings { voxel: 0.1, ..Default::default() },
+                recipe: None,
+                recording: None,
+                preview: vec![],
                 builtin: true,
                 auto_exposure: false,
                 exposure_us: 1400,
@@ -90,6 +127,10 @@ impl ScanPreset {
             },
             Self {
                 name: "Dunkles / Schwarzes Bauteil".into(),
+                finish: Default::default(),
+                recipe: None,
+                recording: None,
+                preview: vec![],
                 builtin: true,
                 auto_exposure: false,
                 exposure_us: 2800,
@@ -108,6 +149,10 @@ impl ScanPreset {
             },
             Self {
                 name: "Glänzend / Metallisch".into(),
+                finish: Default::default(),
+                recipe: None,
+                recording: None,
+                preview: vec![],
                 builtin: true,
                 auto_exposure: false,
                 exposure_us: 1200,
@@ -124,7 +169,20 @@ impl ScanPreset {
                 },
                 mesh_resolution: ResolutionMode::Fixed { voxel_mm: 0.4 },
             },
-        ]
+        ];
+        for (name, live, mesh, finish) in [
+            ("Großes Autoteil", 1.0, 0.5, 0.5),
+            ("Präzisionsteil · Drehteller", 0.2, 0.1, 0.05),
+        ] {
+            let mut p = presets[0].clone();
+            p.finish.voxel = finish;
+            p.name = name.into();
+            p.tuning.live_voxel_mm = live;
+            p.mesh_resolution = ResolutionMode::Fixed { voxel_mm: mesh };
+            p.recipe = Some(Recipe::blue());
+            presets.push(p);
+        }
+        presets
     }
 }
 
@@ -169,19 +227,16 @@ impl PresetStore {
     pub fn save_custom(&mut self, mut preset: ScanPreset) -> io::Result<usize> {
         preset.builtin = false;
         preset.name = preset.name.trim().to_owned();
-        if preset.name.is_empty()
+        if !preset.finish.valid() || preset.name.is_empty()
+            || preset.name.chars().count() > 80
             || preset.name.contains(['[', ']'])
             || preset.name.chars().any(char::is_control)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.change(|next| {
-            if let Some(index) = next
-                .iter()
-                .position(|p| !p.builtin && p.name.eq_ignore_ascii_case(&preset.name))
-            {
-                next[index] = preset;
-                Ok(index)
+            if next.iter().any(|p| p.name.to_lowercase() == preset.name.to_lowercase()) {
+                Err(io::ErrorKind::AlreadyExists.into())
             } else {
                 next.push(preset);
                 Ok(next.len() - 1)
@@ -240,7 +295,12 @@ fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
             let name = line[1..line.len() - 1].trim().to_string();
             if !name.is_empty() {
                 cur = Some(ScanPreset {
+                    // Legacy tiles without a finish policy kept the live cloud.
+                    finish: FinishSettings { mode: FinishMode::Live, ..Default::default() },
                     name,
+                    recipe: None,
+                    recording: None,
+                    preview: vec![],
                     builtin: false,
                     auto_exposure: true,
                     exposure_us: 2403,
@@ -260,6 +320,27 @@ fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
             let k = k.trim();
             let v = v.trim();
             match k {
+                "recording" => p.recording = Some(crate::preferences::parse_recording(v).ok_or(io::ErrorKind::InvalidData)?),
+                "capture_v1" => p.recipe = Some(Recipe::decode(v).ok_or(io::ErrorKind::InvalidData)?),
+                "finish_supported" => p.finish.supported = v.parse().map_err(|_| io::ErrorKind::InvalidData)?,
+                "finish_v1" => {
+                    let (mode, pitch) = v.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+                    p.finish.mode = match mode {
+                        "Live" => FinishMode::Live,
+                        "Auto" => FinishMode::Auto,
+                        "Manual" => FinishMode::Manual,
+                        _ => return Err(io::ErrorKind::InvalidData.into()),
+                    };
+                    p.finish.voxel = pitch.parse().map_err(|_| io::ErrorKind::InvalidData)?;
+                    if !p.finish.valid() { return Err(io::ErrorKind::InvalidData.into()); }
+                }
+                "thumbnail" => {
+                    if v.len() != 2 * recipe::RGB_LEN || !v.is_ascii() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    p.preview = (0..v.len()).step_by(2).map(|i| u8::from_str_radix(&v[i..i+2],16)
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))).collect::<io::Result<_>>()?;
+                }
                 "auto_exposure" => {
                     if let Ok(b) = v.parse() {
                         p.auto_exposure = b;
@@ -355,6 +436,21 @@ fn write_custom_presets(path: &Path, presets: &[ScanPreset]) -> io::Result<()> {
     for p in presets.iter().filter(|p| !p.builtin) {
         let safe_name = p.name.replace(['[', ']', '\n', '\r'], " ");
         out.push_str(&format!("\n[{safe_name}]\n"));
+        out.push_str(&format!("finish_v1 = {:?}:{}\nfinish_supported = {}\n", p.finish.mode, p.finish.voxel, p.finish.supported));
+        if let Some(recipe) = &p.recipe {
+            out.push_str(&format!("capture_v1 = {}\n", recipe.encode()));
+        }
+        if let Some(recording) = p.recording {
+            recording.validate().map_err(|_| io::ErrorKind::InvalidInput)?;
+            out.push_str(&format!("recording = {}\n", crate::preferences::recording_key(recording)));
+        }
+        if !p.preview.is_empty() {
+            use std::fmt::Write;
+            if p.preview.len() != recipe::RGB_LEN { return Err(io::ErrorKind::InvalidInput.into()); }
+            out.push_str("thumbnail = ");
+            for byte in &p.preview { write!(out, "{byte:02x}").unwrap(); }
+            out.push('\n');
+        }
         out.push_str(&format!("auto_exposure = {}\n", p.auto_exposure));
         out.push_str(&format!("exposure_us = {}\n", p.exposure_us));
         out.push_str(&format!("gain = {}\n", p.gain));
@@ -390,14 +486,14 @@ fn write_custom_presets(path: &Path, presets: &[ScanPreset]) -> io::Result<()> {
             "laser_threshold_offset = {}\n",
             p.tuning.laser_threshold_offset
         ));
-        out.push_str(&format!("live_voxel_mm = {:.2}\n", p.tuning.live_voxel_mm));
+        out.push_str(&format!("live_voxel_mm = {}\n", p.tuning.live_voxel_mm));
         match p.mesh_resolution {
             ResolutionMode::Fixed { voxel_mm } => {
-                out.push_str(&format!("mesh_resolution = fixed:{voxel_mm:.3}\n"));
+                out.push_str(&format!("mesh_resolution = fixed:{voxel_mm}\n"));
             }
             ResolutionMode::Adaptive { min_mm, max_mm } => {
                 out.push_str(&format!(
-                    "mesh_resolution = adaptive:{min_mm:.3}:{max_mm:.3}\n"
+                    "mesh_resolution = adaptive:{min_mm}:{max_mm}\n"
                 ));
             }
         }
@@ -408,6 +504,19 @@ fn write_custom_presets(path: &Path, presets: &[ScanPreset]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_gallery_preserves_existing_names() {
+        let path = std::env::temp_dir().join(format!("gallery-{}.ini", std::process::id()));
+        let mut store = PresetStore::load(path.clone());
+        let mut p = store.presets[0].clone();
+        p.name = "Test".into();
+        store.save_custom(p.clone()).unwrap();
+        p.name = " test ".into();
+        let result = store.save_custom(p);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+    }
 
     #[test]
     fn scan_preset_storage_failure_does_not_publish_changes() {
@@ -497,6 +606,7 @@ mod tests {
         write_custom_presets(&path, &presets).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+        assert_eq!(presets[0].finish.mode, FinishMode::Live);
         assert!(text.contains("noise_filter = off\n"));
         assert!(text.contains("noise_filter = classic\n"));
         assert!(!text.contains("fusion_ram"));

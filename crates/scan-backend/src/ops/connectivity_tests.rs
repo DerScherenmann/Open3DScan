@@ -1,5 +1,6 @@
 use super::*;
 use scan_api::{FusionRequest, MeshCmd, MeshGoals, ProjectCmd};
+mod roi_sweep;
 
 // A shared vertex alone is not a continuous surface.
 fn components(faces: &[[u32; 3]]) -> Vec<usize> {
@@ -146,6 +147,8 @@ fn check_replay(voxel: f32, min_faces: usize, min_coverage: f64, filename: &str)
         raster: 0.,
         optimize: false,
         robust: false,
+        v2: None,
+        local_normals: false,
         balance: false,
     };
     handle_mesh_cmd(
@@ -242,6 +245,110 @@ fn check_replay(voxel: f32, min_faces: usize, min_coverage: f64, filename: &str)
 }
 
 #[test]
+#[ignore = "requires SCAN_CONNECTIVITY_PROJECT with edited source 1 and fine fusion 2"]
+fn compare_saved_edit_transfer() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let path = std::env::var_os("SCAN_CONNECTIVITY_PROJECT").unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path.into()),
+    )
+    .unwrap();
+    let source = SceneNodeId(1);
+    let fine = SceneNodeId(2);
+    let base = store.sources_for(source);
+    let mut variant = store.sources_for(fine);
+    assert_eq!((base.len(), variant.len()), (1, 1));
+    let recipe = fusion::recipe(&store, fine).unwrap();
+    let measure = |sources: &[sources::TsdfSource], label| {
+        let (m, _) = fusion::extract(sources, recipe, scan_slam::MeshTopology::Triangles).unwrap();
+        let c = report(label, &m.vertices, &m.indices);
+        let mut edges = Vec::with_capacity(m.indices.len() * 3);
+        for &[a, b, c] in &m.indices {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                edges.push((i.min(j), i.max(j)));
+            }
+        }
+        edges.sort_unstable();
+        let mut length = 0.0;
+        let mut overfull = 0;
+        for group in edges.chunk_by(|a, b| a == b) {
+            if let &[(i, j)] = group {
+                let a = m.vertices[i as usize];
+                let b = m.vertices[j as usize];
+                length += (0..3)
+                    .map(|k| f64::from(a[k] - b[k]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+            } else if group.len() > 2 {
+                overfull += 1;
+            }
+        }
+        eprintln!("{label}: boundary={length:.2} mm overfull={overfull}");
+        (c[0], m.indices.len(), length)
+    };
+    let old = measure(&variant, "saved support");
+    let t = store.timelines[&source].lock().unwrap();
+    let (w, n, faces) = t.thresholds();
+    let original = base[0]
+        .volume
+        .lock()
+        .unwrap()
+        .extract_mesh_filtered(w, n, faces)
+        .vertices;
+    let (mut cloud, faces) = {
+        let v = variant[0].volume.lock().unwrap();
+        assert!(v.voxel_size_mm < t.voxel);
+        let m = v.extract_mesh_filtered(
+            1.,
+            fusion::support(recipe).unwrap(),
+            if recipe[18] == 1 { 12 } else { 0 },
+        );
+        let cloud = scan_api::PointCloudBuffer {
+            positions: m.vertices,
+            point_spacing_mm: v.voxel_size_mm,
+            ..Default::default()
+        };
+        (cloud, m.indices)
+    };
+    let mut kept = vec![false; cloud.positions.len()];
+    let indices =
+        crate::live::history::transfer_edits(&mut cloud, original, &base[0].support, t.voxel)
+            .unwrap()
+            .unwrap();
+    for i in indices {
+        kept[i] = true;
+    }
+    // Track the same edge IDs across masking, before coincident-vertex welding.
+    let mut incidence = std::collections::HashMap::<_, (usize, usize)>::new();
+    for [a, b, c] in faces {
+        let inside = [a, b, c].iter().all(|&i| kept[i as usize]);
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            if kept[i as usize] && kept[j as usize] {
+                let count = incidence.entry((i.min(j), i.max(j))).or_default();
+                count.0 += 1;
+                count.1 += usize::from(inside);
+            }
+        }
+    }
+    let existing = incidence.values().filter(|&&v| v == (1, 1)).count();
+    let cut = incidence
+        .values()
+        .filter(|&&(a, b)| a > 1 && b == 1)
+        .count();
+    let overfull = incidence.values().filter(|&&(_, b)| b > 2).count();
+    eprintln!("pre-weld: original boundary={existing} cut boundary={cut} overfull={overfull}");
+    drop(incidence);
+    variant[0].support = cloud.positions;
+    let new = measure(&variant, "current support");
+    assert!(new.0 * 10 > new.1 * 9 && new.0 > old.0);
+    assert!(new.2 < old.2);
+}
+
+#[test]
 fn variable_spacing_connectivity() {
     let mut s = SceneStore::new();
     let id = s.alloc_id();
@@ -296,6 +403,8 @@ fn variable_spacing_connectivity() {
         raster: 0.,
         optimize: false,
         robust: false,
+        v2: None,
+        local_normals: false,
         balance: false,
     };
     handle_mesh_cmd(
@@ -464,6 +573,8 @@ fn fine_replay_preserves_continuity_and_deliberate_slot() {
         raster: 0.,
         optimize: false,
         robust: false,
+        v2: None,
+        local_normals: false,
         balance: false,
     };
     handle_mesh_cmd(

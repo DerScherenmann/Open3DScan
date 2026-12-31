@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+experimental-ir1-bulk = ["dep:nusb"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nusb = { version = "0.2.11", optional = true }
+
 [dependencies]
 scan-api = { path = "../scan-api" }
 scan-cal = { path = "../scan-cal" }

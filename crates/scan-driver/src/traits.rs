@@ -143,14 +143,24 @@ pub struct CaptureRecord {
 }
 
 pub type RecordSink = Box<dyn FnMut(CaptureRecord) -> io::Result<()> + Send>;
+/// One archive handoff, e.g. camera original followed by its timing record.
+pub type RecordBatchSink = Box<dyn FnMut(Vec<CaptureRecord>) -> io::Result<()> + Send>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionHealth {
+    /// Valid direct pairs received before the live consumer was ready.
+    pub startup_pairs: u64,
+    pub live_queue_dropped_pairs: u64,
+    pub usb_payload_faults: u64,
+    pub usb_handoff_drops: u64,
+    pub unmatched_ir_frames: u64,
     pub dropped_packets: u64,
     pub rejected_frames: u64,
     /// Missing intervals between valid IR1 buffers, estimated from kernel timestamps.
     pub ir1_missing_estimate: u64,
     pub decode_errors: u64,
+    /// Host monotonic receipt of each last decodable IR image, zero before first success.
+    pub last_decoded_ir_us: [i64; 2],
     pub last_decode_error: Option<String>,
     /// Non-fatal raw recording failure (stops recording without aborting the live scan).
     pub recording_error: Option<String>,
@@ -212,9 +222,42 @@ impl Default for ScannerComputeOverrides {
     }
 }
 
+/// Optional laser reconstruction requiring the packed IR1 precision plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecisionGeometry {
+    JointV1,
+    LinesV2,
+    ProfileV3,
+}
+
+impl PrecisionGeometry {
+    pub fn raw_tag(self) -> &'static str {
+        match self {
+            Self::JointV1 => "joint-v1",
+            Self::LinesV2 => "lines-v2",
+            Self::ProfileV3 => "profile-v3",
+        }
+    }
+}
+
 /// Active multi-threaded hardware capture session. Implementations MUST shut down
 /// emitters safely on `Drop`.
 pub trait ScannerSession: Send {
+    /// Queue a read on the USB control thread; never block frame processing.
+    fn request_temperature(&self, _reply: std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    fn precision_geometry(&self) -> Option<PrecisionGeometry> {
+        None
+    }
+    fn joint_laser_geometry(&self) -> bool {
+        self.precision_geometry() == Some(PrecisionGeometry::JointV1)
+    }
+    /// Packed low two bits (MSB first) of IR1 for the most recently dequeued stereo pair.
+    /// Consume once, before receiving another pair. Never infer identity by time alone.
+    fn take_ir1_precision(&self, _sequence: u32, _timestamp_us: i64) -> Option<Vec<u8>> {
+        None
+    }
     fn try_recv_timed(&self) -> Option<(SessionPacket, Instant)>;
     fn try_recv(&self) -> Option<SessionPacket> {
         self.try_recv_timed().map(|(pkt, _)| pkt)
@@ -244,6 +287,13 @@ pub trait ScannerSession: Send {
         Ok(())
     }
     fn set_record_sink(&self, sink: Option<RecordSink>);
+    /// Replaces the single-record sink. Either setter accepts `None` to detach.
+    /// Legacy drivers deliver one record per batch.
+    fn set_record_batch_sink(&self, sink: Option<RecordBatchSink>) {
+        self.set_record_sink(sink.map(|mut writer| -> RecordSink {
+            Box::new(move |record| writer(vec![record]))
+        }));
+    }
     fn health(&self) -> SessionHealth;
     fn stop(&mut self);
 }
@@ -253,6 +303,9 @@ pub type CalibrationLoadResult = Result<(ScannerCalibration, Vec<(u32, Vec<u8>)>
 /// Pluggable driver contract for a 3D scanner model or family.
 pub trait ScannerDriver: Send + Sync {
     fn driver_id(&self) -> &str;
+    /// Reject unrelated IDs before reading potentially blocking USB strings.
+    /// Drivers requiring additional descriptors retain full matching by default.
+    fn accepts_usb_id(&self, _vid: u16, _pid: u16) -> bool { true }
     fn matches(&self, usb: &UsbDeviceInfo) -> bool;
     /// Map cached sysfs descriptors only. Never open camera, HID or USB nodes here.
     fn describe(&self, usb: &UsbDeviceInfo) -> DiscoveredScanner;

@@ -63,6 +63,11 @@ impl FloorRemovalTool {
         }
         let (plane_normal, plane_d) = compute_floor_plane(
             &ctx.interaction.floor_pick_points,
+            ctx.snap
+                .scene
+                .iter()
+                .find(|node| node.id == target)?
+                .floor_up_local(),
             ctx.interaction.floor_flip_normal,
         )?;
         Some(EditCmd::RemoveFloorPlane {
@@ -94,15 +99,15 @@ impl FloorRemovalTool {
             clear(ctx);
             ui.small(tr(
                 de,
-                "Die größte erkannte Ebene wird entfernt.",
-                "Remove the dominant plane detected in the cloud.",
+                "Boden: bis 15° zur XY-Ebene, höchstens 5 % der Punkte darunter. Nur das Toleranzband entfernen. Oben: +Z.",
+                "Floor: within 15° of XY, at most 5% of points below. Remove only the tolerance band. Up: +Z.",
             ));
             return;
         }
         ui.small(tr(
             de,
-            "Drei Bodenpunkte oder Marker im Modell anklicken.",
-            "Click three floor points or markers in the viewport.",
+            "Drei Bodenpunkte oder Marker wählen. Oben: +Z. Punktkoordinaten sind lokal.",
+            "Pick three floor points or markers. Up: +Z. Point coordinates are local.",
         ));
         let state = &mut ctx.interaction;
         let picking = state.single_pick_mode == SinglePickMode::FloorThreePoint;
@@ -141,8 +146,19 @@ impl FloorRemovalTool {
                 "Also remove points below the plane within the scope",
             ),
         );
-        let valid =
-            compute_floor_plane(&state.floor_pick_points, state.floor_flip_normal).is_some();
+        let valid = ctx
+            .snap
+            .scene
+            .iter()
+            .find(|node| Some(node.id) == ctx.snap.active_node)
+            .and_then(|node| {
+                compute_floor_plane(
+                    &state.floor_pick_points,
+                    node.floor_up_local(),
+                    state.floor_flip_normal,
+                )
+            })
+            .is_some();
         if state.floor_pick_points.len() == 3 && !valid {
             fields::validation(
                 ui,
@@ -176,7 +192,11 @@ impl FloorRemovalTool {
     }
 }
 
-fn compute_floor_plane(points: &[PickedPoint], flip: bool) -> Option<([f32; 3], f32)> {
+fn compute_floor_plane(
+    points: &[PickedPoint],
+    up: [f32; 3],
+    flip: bool,
+) -> Option<([f32; 3], f32)> {
     if points.len() != 3 {
         return None;
     }
@@ -195,7 +215,10 @@ fn compute_floor_plane(points: &[PickedPoint], flip: bool) -> Option<([f32; 3], 
         return None;
     }
     let mut n = [cr[0] / len, cr[1] / len, cr[2] / len];
-    if flip {
+    // Keep the +Z side regardless of click winding. A vertical plane has
+    // no upper side, so its initial direction follows the pick order.
+    let vertical = n[0] * up[0] + n[1] * up[1] + n[2] * up[2];
+    if (vertical < 0.) != flip {
         n = [-n[0], -n[1], -n[2]];
     }
     let d = -(n[0] * p0[0] + n[1] * p0[1] + n[2] * p0[2]);

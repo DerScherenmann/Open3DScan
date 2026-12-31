@@ -41,6 +41,10 @@ impl SceneStore {
                     Imported
                 };
                 Some(CloudSourceInfo {
+                    retained_fields: self.merged_sources.get(&node).map_or_else(
+                        || usize::from(self.volumes.contains_key(&node)),
+                        |fields| super::sources::independent_fields(fields),
+                    ),
                     node,
                     revision: cloud.revision,
                     kind,
@@ -78,9 +82,9 @@ impl SceneStore {
         // Do not unwrap arbitrary commands: in particular never bypass live acquisition,
         // scene editing, job or archive guards through a nested envelope.
         let valid = match &cmd {
-            MeshCmd::PartMesh { source: id, .. } | MeshCmd::GoalMesh { source: id, .. } => {
-                *id == source
-            }
+            MeshCmd::QualityMerge { source: id, .. }
+            | MeshCmd::PartMesh { source: id, .. }
+            | MeshCmd::GoalMesh { source: id, .. } => *id == source,
             MeshCmd::WithHoleLimit { command, .. } => {
                 matches!(command.as_ref(), MeshCmd::GoalMesh{source:id,..} if *id == source)
             }

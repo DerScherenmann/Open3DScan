@@ -17,7 +17,7 @@ use scan_cal::ScannerCalibration;
 use scan_cal::orbbec_flash::{nir_stereo_calibration, parse_imu_calib_blob, parse_laser_flash_blob};
 
 use crate::traits::{
-    CameraNode, CameraRole, CaptureRecord, DiscoveredScanner, EmitterState, RecordSink,
+    CameraNode, CameraRole, CaptureRecord, DiscoveredScanner, EmitterState, RecordBatchSink, RecordSink,
     ScannerComputeOverrides, ScannerDriver, ScannerSession, SessionConfig, SessionHealth,
     SessionPacket, monotonic_us,
 };
@@ -121,8 +121,12 @@ impl ScannerDriver for OrbbecFamilyDriver {
         &self.spec.driver_id
     }
 
+    fn accepts_usb_id(&self, vid: u16, pid: u16) -> bool {
+        vid == self.spec.vid && self.spec.pids.contains(&pid)
+    }
+
     fn matches(&self, usb: &UsbDeviceInfo) -> bool {
-        usb.vid == self.spec.vid && self.spec.pids.contains(&usb.pid)
+        self.accepts_usb_id(usb.vid, usb.pid)
     }
 
     fn probe(&self, usb: &UsbDeviceInfo) -> io::Result<DiscoveredScanner> {
@@ -265,7 +269,13 @@ impl ScannerDriver for OrbbecFamilyDriver {
                 ),
             )
         })?;
-        let session = OrbbecSession::start(dev, &self.spec, mode_spec, cfg, stop)?;
+        let started = OrbbecSession::start(dev, &self.spec, mode_spec, cfg, stop);
+        // A partially initialized session can fail its shutdown during Drop.
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Err(error) = &started
+            && !error.to_string().contains("Emitter shutdown not confirmed")
+        { bulk::check_shutdown()?; }
+        let session = started?;
         Ok(Box::new(session))
     }
 
@@ -303,9 +313,13 @@ impl ScannerDriver for OrbbecFamilyDriver {
     }
 }
 
-type SharedSink = Arc<Mutex<Option<RecordSink>>>;
+#[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+pub mod bulk;
+
+type SharedSink = Arc<Mutex<Option<RecordBatchSink>>>;
 
 enum UsbCtrlCmd {
+    Temperature(mpsc::SyncSender<io::Result<Vec<u8>>>),
     ExposureUs(u32),
     Gain(u32),
     LedLevel(u8),
@@ -343,6 +357,10 @@ fn await_usb_control(rx: &mpsc::Receiver<UsbCtrlCmd>, stop: &AtomicBool) -> Opti
 }
 
 struct OrbbecSession {
+    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+    bulk_control: Arc<std::sync::OnceLock<bulk::Controls>>,
+    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+    bulk_packets: Option<bulk::Packets>,
     stop: Arc<AtomicBool>,
     finalized: bool,
     emitter_io: Arc<Mutex<()>>,
@@ -384,37 +402,46 @@ fn send_packet(
 }
 
 fn record(sink: &SharedSink, health: &Mutex<SessionHealth>, rec: CaptureRecord) {
-    record_batch(sink, health, [rec]);
+    record_batch(sink, health, || vec![rec]);
 }
 
 fn record_batch(
     sink: &SharedSink,
     health: &Mutex<SessionHealth>,
-    records: impl IntoIterator<Item = CaptureRecord>,
+    records: impl FnOnce() -> Vec<CaptureRecord>,
 ) {
     let mut sink = sink.lock().unwrap();
-    if let Some(writer) = sink.as_mut() {
-        for rec in records {
-            if let Err(e) = writer(rec) {
-                health.lock().unwrap().recording_error =
-                    Some(format!("Raw recording stopped: {e}"));
-                *sink = None;
-                break;
-            }
-        }
+    if let Some(writer) = sink.as_mut()
+        && let Err(e) = writer(records())
+    {
+        health.lock().unwrap().recording_error = Some(format!("Raw recording stopped: {e}"));
+        *sink = None;
     }
 }
 
-/// Submit originals before every validation/preview operation. Timing kind 13
+fn packed_frame(frame: &crate::v4l2::CapturedFrame, bytes_per_pixel: u32) -> bool {
+    let fmt = frame.format;
+    let Some(stride) = fmt.width.checked_mul(bytes_per_pixel) else {
+        return false;
+    };
+    (fmt.bytesperline == 0 || fmt.bytesperline == stride)
+        && frame.data.len() == stride as usize * fmt.height as usize
+}
+
+/// Borrow wire data for conversion outside the recorder lock, then hand off
+/// the original before publishing *any* result (including errors). Timing kind 13
 /// keeps kernel timestamps distinct from receipt time and marks exposure time
 /// unavailable (schema flags bit 1 is deliberately clear).
-fn record_camera_frame(
+fn process_camera_frame<T>(
     sink: &SharedSink,
     health: &Mutex<SessionHealth>,
     kind: u8,
-    frame: &crate::transport::v4l2::CapturedFrame,
-) -> bool {
-    if sink.lock().unwrap().is_some() {
+    frame: &mut crate::transport::v4l2::CapturedFrame,
+    convert: impl FnOnce(&crate::transport::v4l2::CapturedFrame) -> T,
+) -> Option<T> {
+    let valid = frame.transport_flags & 0x40 == 0 && !frame.data.is_empty();
+    let result = valid.then(|| convert(frame));
+    record_batch(sink, health, || {
         let original = CaptureRecord {
             kind,
             width: frame.format.width as u16,
@@ -422,9 +449,18 @@ fn record_camera_frame(
             fourcc: frame.format.pixelformat,
             sequence: frame.sequence,
             timestamp_us: frame.timestamp_us,
-            payload: frame.data.clone(),
+            // Only packed GREY has two consumers of the same pixels. For
+            // compressed IR, YUYV and bad buffers the archive takes ownership.
+            payload: if valid && frame.format.pixelformat == FOURCC_GREY
+                && packed_frame(frame, 1)
+            {
+                frame.data.clone()
+            } else {
+                std::mem::take(&mut frame.data)
+            },
         };
-        let mut payload = vec![1, kind, 1, 0];
+        let mut payload = Vec::with_capacity(28);
+        payload.extend_from_slice(&[1, kind, 1, 0]);
         payload.extend_from_slice(&frame.sequence.to_le_bytes());
         payload.extend_from_slice(&frame.host_receipt_us.to_le_bytes());
         payload.extend_from_slice(&frame.timestamp_us.to_le_bytes());
@@ -439,57 +475,107 @@ fn record_camera_frame(
             payload,
         };
         // A stop/detach cannot split the original and its timing companion.
-        record_batch(sink, health, [original, timing]);
-    }
-    if frame.transport_flags & 0x40 != 0 || frame.data.is_empty() {
+        vec![original, timing]
+    });
+    if !valid {
         reject_frame(sink, health, kind, frame.sequence, frame.host_receipt_us, 1);
-        return false;
     }
-    true
+    result
 }
 
 // V4L2 can return many tiny, invalid buffers in a single camera period.
 // Only advance on decoded images, never on a sequence number or host receipt.
-#[derive(Default)]
-struct Ir1Cadence(Option<i64>);
+struct Ir1Cadence {
+    previous_us: Option<i64>,
+    time_per_frame: (u32, u32),
+}
 
 impl Ir1Cadence {
-    fn observe(&mut self, timestamp_us: i64, fps: u32) -> u64 {
-        let previous = self.0;
-        self.0 = (timestamp_us > 0).then_some(timestamp_us);
-        let Some(last) = previous.filter(|&t| t < timestamp_us) else { return 0 };
-        let elapsed = (timestamp_us - last) as u64;
-        let periods = elapsed.saturating_mul(u64::from(fps)).saturating_add(500_000) / 1_000_000;
-        periods.saturating_sub(1)
+    fn new(negotiated: (u32, u32), requested_fps: u32) -> Self {
+        // VIDIOC_S_PARM returns seconds per frame, not frames per second.
+        let time_per_frame = match negotiated {
+            (0, _) | (_, 0) => (1, requested_fps),
+            valid => valid,
+        };
+        Self { previous_us: None, time_per_frame }
     }
+
+    fn observe(&mut self, timestamp_us: i64) -> u64 {
+        let previous = self.previous_us;
+        // A backwards jump invalidates both ends of this interval. Do not
+        // reuse the outlier as the origin of a fictitious gap on recovery.
+        self.previous_us = (timestamp_us > 0 && previous.is_none_or(|t| timestamp_us >= t))
+            .then_some(timestamp_us);
+        let Some(last) = previous.filter(|&t| t < timestamp_us) else {
+            return 0;
+        };
+        let elapsed_us = (timestamp_us - last) as u128;
+        let (num, den) = self.time_per_frame;
+        let divisor = u128::from(num) * 1_000_000;
+        let periods = (elapsed_us * u128::from(den) + divisor / 2) / divisor;
+        u64::try_from(periods.saturating_sub(1)).unwrap_or(u64::MAX)
+    }
+}
+
+// Transport only. Do not select the 1.5.7 emitter or sync policy on 1.5.9.
+fn ir_format(
+    laser: bool,
+    fw: (u32, u32, u32),
+    driver: &str,
+    dimensions: (u32, u32),
+    grey_test: bool,
+) -> u32 {
+    let raptor = driver == "creality-raptor";
+    if !laser
+        || (raptor && fw == (1, 5, 7))
+        || (grey_test && raptor && fw == (1, 5, 9) && dimensions == (1920, 1200))
+    {
+        FOURCC_GREY
+    } else {
+        FOURCC_MJPG
+    }
+}
+
+fn trial_fps(grey_trial: bool, reduced: bool, nominal: u32) -> u32 {
+    if grey_trial && reduced && nominal == 50 { 30 } else { nominal }
+}
+
+fn verify_trial_interval((num, den): (u32, u32)) -> io::Result<()> {
+    // Allow rounded UVC 100 ns intervals, never silently accept a fallback rate.
+    if den == 0 || (30 * u64::from(num)).abs_diff(u64::from(den)) * 1000 > u64::from(den) {
+        return Err(io::Error::other(format!(
+            "GREY30 requires 30 Hz on both cameras; V4L2 returned {num}/{den} s"
+        )));
+    }
+    Ok(())
 }
 
 fn decode_camera_gray(
     sink: &SharedSink,
     health: &Mutex<SessionHealth>,
     stream: u8,
-    frame: &crate::transport::v4l2::CapturedFrame,
+    frame: &mut crate::transport::v4l2::CapturedFrame,
 ) -> Option<Vec<u8>> {
-    // Laser IR2 carries JPEG, not the byte-swapped IR1 codec. A fragment
-    // must not be interpreted as RLE or joined to the next sequence.
-    let result = if stream == 2 && frame.format.pixelformat == FOURCC_MJPG
-        && (frame.format.width, frame.format.height) == (1920, 1200)
-        && !frame.data.starts_with(&[0xff, 0xd8, 0xff])
-    {
-        Err(format!("missing JPEG header ({} bytes)", frame.data.len()))
-    } else if frame.format.pixelformat == FOURCC_MJPG {
-        decode_mjpg_gray(
-            &frame.data,
-            frame.format.width as usize,
-            frame.format.height as usize,
-        )
-    } else if frame.data.len() == (frame.format.width * frame.format.height) as usize {
-        Ok(frame.data.clone())
-    } else {
-        Err("incorrect GREY frame length".into())
-    };
+    let result = process_camera_frame(sink, health, stream, frame, |frame| {
+        let fmt = frame.format;
+        let (w, h) = (fmt.width as usize, fmt.height as usize);
+        match fmt.pixelformat {
+            // Laser IR2 fragments must never be treated as IR1 RLE.
+            FOURCC_MJPG if stream == 2 && (w, h) == (1920, 1200)
+                && !frame.data.starts_with(&[0xff, 0xd8, 0xff]) =>
+            {
+                Err(format!("missing JPEG header ({} bytes)", frame.data.len()))
+            }
+            FOURCC_MJPG => decode_mjpg_gray(&frame.data, w, h).map(Some),
+            FOURCC_GREY if packed_frame(frame, 1) => Ok(None),
+            _ => Err("incorrect GREY frame length or format".into()),
+        }
+    })?;
     match result {
-        Ok(gray) => Some(gray),
+        Ok(gray) => {
+            health.lock().unwrap().last_decoded_ir_us[usize::from(stream - 1)] = frame.host_receipt_us;
+            Some(gray.unwrap_or_else(|| std::mem::take(&mut frame.data)))
+        }
         Err(error) => {
             reject_frame(
                 sink,
@@ -501,7 +587,10 @@ fn decode_camera_gray(
             );
             let mut health = health.lock().unwrap();
             health.decode_errors += 1;
-            health.last_decode_error = Some(format!("IR{stream} #{}: {error}", frame.sequence));
+            health.last_decode_error = Some(format!(
+                "IR{stream} #{}: {error}; v4l2_us={} receipt_us={} flags={:#010x}",
+                frame.sequence, frame.timestamp_us, frame.host_receipt_us, frame.transport_flags
+            ));
             None
         }
     }
@@ -547,6 +636,8 @@ impl OrbbecSession {
             mode_spec.work_mode, cfg.enable_rgb, cfg.tracking_mode,
             spec.capabilities.has_rgb && dev.camera(CameraRole::Rgb).is_some(),
         )?;
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        bulk::available()?;
         let ir1_path = dev
             .camera(CameraRole::Ir1)
             .ok_or_else(|| io::Error::other("IR1 camera missing"))?
@@ -582,7 +673,22 @@ impl OrbbecSession {
         // Do not change the separately tested 1.4.8/1.5.9 transport and marker controls.
         let fw = OrbbecXuClient::parse_fw_version(&dev.firmware_version);
         let drive_policy = fw == (1, 5, 7) && dev.info.driver_id == "creality-raptor";
+        let laser_mode = mode_spec.work_mode == WorkMode::LaserLines;
+        // Freeze transport and control settling policy for both cameras before starting workers.
+        let trial = std::env::var("ODS_RAPTOR_IR_TEST").unwrap_or_default();
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        let direct = bulk::requested(&trial, &dev.info.driver_id, fw,
+            (mode_spec.width, mode_spec.height, mode_spec.fps),
+            laser_mode && cfg.scan_mode == ScanMode::BlueLaser7Line && spec.xu_unit_id == 4)?;
+        #[cfg(not(all(target_os = "linux", feature = "experimental-ir1-bulk")))]
+        let direct = false;
+        if trial == "BULK" && !direct { return Err(io::ErrorKind::Unsupported.into()); }
+        if direct && client.get_int(62)? != 2 { return Err(io::Error::other("Automatic cooling required")); }
         let mut session = Self {
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            bulk_control: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            bulk_packets: None,
             stop,
             finalized: false,
             emitter_io: Default::default(),
@@ -605,7 +711,16 @@ impl OrbbecSession {
             recorder: Arc::new(Mutex::new(None)),
         };
 
-        let laser_mode = mode_spec.work_mode == WorkMode::LaserLines;
+        let fourcc = ir_format(
+            laser_mode,
+            fw,
+            &dev.info.driver_id,
+            (mode_spec.width, mode_spec.height),
+            matches!(trial.as_str(), "GREY" | "GREY30"),
+        );
+        let grey_trial = laser_mode && !drive_policy && fourcc == FOURCC_GREY;
+        let fps = trial_fps(grey_trial, trial == "GREY30", mode_spec.fps);
+        let reduced_trial = fps != mode_spec.fps;
 
         // Dedicated async USB control worker so exposure/gain XU/V4L2 ioctls never block tracking.
         // Keeps device handles open and stamps `ctrl_settle_until_us` AFTER each ioctl completes
@@ -614,11 +729,13 @@ impl OrbbecSession {
             let ir1_ctrl = ir1_path.clone();
             let ir2_ctrl = ir2_path.clone();
             let unit_id = spec.xu_unit_id;
-            let settle_us: i64 = if mode_spec.fps <= 30 { 140_000 } else { 90_000 };
+            let settle_us: i64 = if fps <= 30 { 140_000 } else { 90_000 };
             let health = Arc::clone(&session.health);
             let stop = session.stop.clone();
             let emitter_io = session.emitter_io.clone();
             let confirmed = session.emitter_off_confirmed.clone();
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            let bulk_control = session.bulk_control.clone();
             session.workers.push(
                 thread::Builder::new()
                     .name("raptor-usb-ctrl".into())
@@ -631,12 +748,14 @@ impl OrbbecSession {
                             let mut latest_gain = None;
                             let mut latest_led = None;
                             let mut latest_white_led = None;
+                            let mut temperature = None;
                             let mut stop_now = false;
                             let mut apply = |cmd: UsbCtrlCmd| match cmd {
                                 UsbCtrlCmd::ExposureUs(us) => latest_exp = Some(us),
                                 UsbCtrlCmd::Gain(g) => latest_gain = Some(g),
                                 UsbCtrlCmd::LedLevel(lvl) => latest_led = Some(lvl),
                                 UsbCtrlCmd::WhiteLedLevel(lvl) => latest_white_led = Some(lvl),
+                                UsbCtrlCmd::Temperature(reply) => temperature = Some(reply),
                                 UsbCtrlCmd::Stop => stop_now = true,
                             };
                             apply(first);
@@ -645,6 +764,33 @@ impl OrbbecSession {
                             }
                             if stop_now || stop.load(Ordering::Acquire) {
                                 break;
+                            }
+                            if let Some(reply) = temperature {
+                                let _guard = emitter_io.lock().unwrap();
+                                if stop.load(Ordering::Acquire) { break; }
+                                let result = (|| {
+                                    use scan_cal::raptor_temperature::CURRENT;
+                                    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+                                    if let Some(ctrl) = bulk_control.get() {
+                                        return ctrl.client().get_struct_ext(CURRENT);
+                                    }
+                                    let xu = XuHandle::open(&ir1_ctrl)?;
+                                    OrbbecXuClient::with_unit(&xu, unit_id).get_struct_ext(CURRENT)
+                                })();
+                                let _ = reply.try_send(result);
+                                if latest_exp.is_none() && latest_gain.is_none() && latest_led.is_none() && latest_white_led.is_none() {
+                                    continue;
+                                }
+                            }
+                            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+                            if let Some(ctrl) = bulk_control.get() {
+                                let _guard = emitter_io.lock().unwrap();
+                                if stop.load(Ordering::Acquire) { break; }
+                                control_result(&health, "direct IR", ctrl.update(latest_exp, latest_gain, latest_led, latest_white_led));
+                                if latest_exp.is_some() || latest_gain.is_some() {
+                                    ctrl_settle_until_us.fetch_max(monotonic_us() + settle_us, Ordering::Release);
+                                }
+                                continue;
                             }
                             let mut exp_wrote = false;
                             if let Some(us) = latest_exp {
@@ -730,9 +876,13 @@ impl OrbbecSession {
                             }
                         }
                         // This executes on the capture side even while the backend is busy.
-                        let _guard = emitter_io.lock().unwrap();
-                        let off = XuHandle::open(&ir1_ctrl)
-                            .and_then(|xu| OrbbecXuClient::with_unit(&xu, unit_id).try_stop_emitters());
+                        let _guard = emitter_io.lock().unwrap_or_else(|e| e.into_inner());
+                        let off = (|| {
+                            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+                            if let Some(ctrl) = bulk_control.get() { return ctrl.shutdown(); }
+                            XuHandle::open(&ir1_ctrl)
+                                .and_then(|xu| OrbbecXuClient::with_unit(&xu, unit_id).try_stop_emitters())
+                        })();
                         match off {
                             Ok(()) => confirmed.store(true, Ordering::Release),
                             Err(e) => health.lock().unwrap().fatal_error = Some(format!("Emitter shutdown not confirmed: {e}")),
@@ -749,6 +899,11 @@ impl OrbbecSession {
         {
             let _guard = session.emitter_io.lock().unwrap();
             ensure_running(&session.stop)?;
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            if direct {
+                bulk::initialize_off(&client, "before mode switch")?;
+                ensure_running(&session.stop)?;
+            }
             if drive_policy {
                 if client.current_work_mode_name().map_or(true, |name| name == mode_spec.work_mode.as_str()) {
                     let hop = if laser_mode { WorkMode::ChipScaleSpeckle } else { WorkMode::LaserLines };
@@ -791,55 +946,79 @@ impl OrbbecSession {
             ensure_running(&session.stop)?;
             client.set_int(prop, value)?;
         }
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if direct {
+            ensure_running(&session.stop)?;
+            bulk::initialize_off(&client, "after mode setup")?;
+        }
         }
 
-        let paths = vec![(true, ir1_path), (false, ir2_path)];
+        if grey_trial {
+            eprintln!("Raptor 1.5.9: experimental dual-GREY requested at {fps} Hz (ODS_RAPTOR_IR_TEST)");
+        }
+        drop(xu);
+        let use_hid = cfg.enable_imu && spec.capabilities.has_imu;
+        let open_hid = || {
+            let path = dev.hidraw_path.as_ref()
+                .ok_or_else(|| io::Error::other("HID IMU/buttons missing"))?;
+            HidImu::open_readonly(path)
+        };
+        // Avoid opening hidraw under full stereo load or with UVC detached.
+        let prepared_hid = if direct && use_hid {
+            ensure_running(&session.stop)?;
+            let start = Instant::now();
+            let hid = open_hid()?;
+            eprintln!("Raptor HID open before BULK: {:?}", start.elapsed());
+            ensure_running(&session.stop)?;
+            Some(hid)
+        } else { None };
+        let paths = if direct { Vec::new() } else { vec![(true, ir1_path), (false, ir2_path)] };
         let (ready_tx, ready_rx) = mpsc::channel();
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if direct { session.start_bulk(dev, ready_tx.clone(), cfg.gain)?; }
 
         for (ir1, path) in paths {
-            let cam = V4l2Camera::open(&path)?;
+            let cam = V4l2Camera::open_streaming(&path)?;
             if !laser_mode && ir1 {
                 let _ = cam.set_exposure_absolute(cfg.exposure_us.clamp(100, 3000));
             }
             if cfg.gain > 0 {
                 let _ = cam.set_gain(cfg.gain);
             }
-            // LaserLines 1920x1200 @ 50 fps: uncompressed GREY on both IR sensors.
-            // Evidence (captures/black_test.raptor-raw, 2026-12-07): GREY streams
-            // 50 fps on IR1 AND IR2 with |dt| p50 = 0.03 ms — every frame pairs
-            // inside the 5 ms stereo tolerance. Hardware MJPG instead delivers
-            // IR2 at only 25 fps with a ~5.6 ms phase offset (captures/
-            // laser-fps-test.raptor-raw, 2026-12-08: 0/151 frames pairable),
-            // collapsing stereo pairing to a few fps. The old "~2 MB/s MJPG"
-            // rationale was wrong: IR1 RLE alone is ~1.6 MB/frame (~80 MB/s),
-            // and USB3 (5 Gbps) carries the 230 MB/s GREY dual-IR load fine.
-            let fourcc = if laser_mode && !drive_policy { FOURCC_MJPG } else { FOURCC_GREY };
+            // The 1.5.7 GREY result does not establish support on later firmware.
             let actual = cam.set_format(mode_spec.width, mode_spec.height, fourcc)?;
             if actual.width != mode_spec.width
                 || actual.height != mode_spec.height
                 || actual.pixelformat != fourcc
+                || (grey_trial
+                    && (actual.bytesperline != actual.width
+                        || actual.sizeimage < actual.width * actual.height))
             {
                 return Err(io::Error::other(
                     "Camera negotiated a different format than calibration requires",
                 ));
             }
-            cam.set_fps(mode_spec.fps)?;
+            let time_per_frame = cam.set_fps(fps)?;
+            if grey_trial {
+                let stream = if ir1 { 1 } else { 2 };
+                eprintln!("GREY IR{stream}: V4L2 interval {}/{} s", time_per_frame.0, time_per_frame.1);
+            }
+            if reduced_trial {
+                verify_trial_interval(time_per_frame)?;
+            }
             let stop = Arc::clone(&session.stop);
             let health = Arc::clone(&session.health);
             let recorder = Arc::clone(&session.recorder);
             let tx = tx.clone();
             let ready = ready_tx.clone();
             let (w, h) = (mode_spec.width, mode_spec.height);
-            let fps = mode_spec.fps;
+            // Both workers inherit the same requested rate.
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
-                let mut cadence = Ir1Cadence::default();
-                let result = cam.stream_loop(&stop, |frame| {
-                    if !record_camera_frame(&recorder, &health, if ir1 { 1 } else { 2 }, &frame) {
-                        return;
-                    }
+                let mut cadence = Ir1Cadence::new(time_per_frame, fps);
+                let result = cam.stream_recycling(&stop, |frame| {
                     let Some(gray8) =
-                        decode_camera_gray(&recorder, &health, if ir1 { 1 } else { 2 }, &frame)
+                        decode_camera_gray(&recorder, &health, if ir1 { 1 } else { 2 }, frame)
                     else {
                         return;
                     };
@@ -848,9 +1027,10 @@ impl OrbbecSession {
                         first = false;
                     }
                     let packet = if ir1 {
-                        let missing = cadence.observe(frame.timestamp_us, fps);
+                        let missing = cadence.observe(frame.timestamp_us);
                         if missing > 0 {
-                            health.lock().unwrap().ir1_missing_estimate += missing;
+                            let mut h = health.lock().unwrap();
+                            h.ir1_missing_estimate = h.ir1_missing_estimate.saturating_add(missing);
                         }
                         SessionPacket::Ir1 {
                             sequence: frame.sequence,
@@ -883,7 +1063,7 @@ impl OrbbecSession {
                 .ok_or_else(|| io::Error::other("RGB camera missing"))?
                 .dev_path
                 .clone();
-            let cam = V4l2Camera::open(&path)?;
+            let cam = V4l2Camera::open_streaming(&path)?;
             let fmt = cam.set_format(1280, 800, FOURCC_YUYV)?;
             if fmt.width != 1280 || fmt.height != 800 || fmt.pixelformat != FOURCC_YUYV {
                 return Err(io::Error::other(
@@ -898,11 +1078,13 @@ impl OrbbecSession {
             let ready = ready_tx.clone();
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
-                let result = cam.stream_loop(&stop, |frame| {
-                    if !record_camera_frame(&recorder, &health, 3, &frame) {
+                let result = cam.stream_recycling(&stop, |frame| {
+                    let Some(rgb) = process_camera_frame(&recorder, &health, 3, frame, |f| {
+                        packed_frame(f, 2).then(|| yuyv_to_rgb8(&f.data, 1280, 800))
+                    }) else {
                         return;
-                    }
-                    if frame.data.len() != 1280 * 800 * 2 {
+                    };
+                    let Some(rgb8) = rgb else {
                         reject_frame(
                             &recorder,
                             &health,
@@ -912,7 +1094,7 @@ impl OrbbecSession {
                             1,
                         );
                         return;
-                    }
+                    };
                     if first {
                         let _ = ready.send(());
                         first = false;
@@ -924,7 +1106,7 @@ impl OrbbecSession {
                             width: 1280,
                             height: 800,
                             timestamp_us: frame.timestamp_us,
-                            rgb8: yuyv_to_rgb8(&frame.data, 1280, 800),
+                            rgb8,
                         }),
                         Some((&recorder, 3, frame.sequence, frame.host_receipt_us)),
                     );
@@ -935,7 +1117,7 @@ impl OrbbecSession {
             }));
         }
 
-        let expected_cams = 2 + usize::from(stream_rgb);
+        let expected_cams = 2 - usize::from(direct) + usize::from(stream_rgb);
         for got in 0..expected_cams {
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -964,16 +1146,26 @@ impl OrbbecSession {
                 client.set_int(PROP_ACCEL_FULL_SCALE, 2)
             })?;
         }
-        if cfg.gain > 0 {
+        if !direct && cfg.gain > 0 {
             let _ = session.set_gain(cfg.gain);
         }
 
-        if cfg.enable_imu && spec.capabilities.has_imu {
-            let path = dev
-                .hidraw_path
-                .as_ref()
-                .ok_or_else(|| io::Error::other("HID IMU/buttons missing"))?;
-            let mut hid = HidImu::open_readonly(path)?;
+        if use_hid {
+            let mut hid = match prepared_hid {
+                Some(hid) => hid,
+                None => open_hid()?,
+            };
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            let retirement = direct.then(|| session.bulk_control.clone());
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            if direct {
+                let mut buf = [0u8; 256];
+                let n = bulk::drain_setup_hid(|| {
+                    ensure_running(&session.stop)?;
+                    hid.read_packet_timeout(&mut buf, 0).map(|p| p.is_some())
+                })?;
+                eprintln!("Raptor HID pre-roll reports: {n}");
+            }
             let stop = Arc::clone(&session.stop);
             let health = Arc::clone(&session.health);
             let recorder = Arc::clone(&session.recorder);
@@ -1009,9 +1201,16 @@ impl OrbbecSession {
                         Ok(None) => {}
                         Err(e) => {
                             health.lock().unwrap().fatal_error = Some(format!("HID capture: {e}"));
+                            if direct { stop.store(true, Ordering::Release); }
                             break;
                         }
                     }
+                }
+                // The worker has stopped producing records. Only the inert descriptor
+                // crosses into guarded cleanup, never the reader or the recorder.
+                #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+                if let Some(ctrl) = retirement.as_ref().and_then(|c| c.get()) {
+                    *ctrl.retired_hid.lock().unwrap_or_else(|e| e.into_inner()) = Some(hid);
                 }
             }));
         }
@@ -1021,12 +1220,19 @@ impl OrbbecSession {
         } else {
             EmitterState::Scanning
         })?;
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Some(packets) = session.bulk_packets.as_ref() {
+            ensure_running(&session.stop)?;
+            packets.begin_delivery(monotonic_us());
+        }
         Ok(session)
     }
 
     fn with_xu<T>(&self, f: impl FnOnce(&OrbbecXuClient<'_>) -> io::Result<T>) -> io::Result<T> {
         let _guard = self.emitter_io.lock().unwrap();
         ensure_running(&self.stop)?;
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Some(ctrl) = self.bulk_control.get() { return f(&ctrl.client()); }
         let xu = XuHandle::open(&self.ir1_dev_path)?;
         let client = OrbbecXuClient::with_unit(&xu, self.xu_unit_id);
         f(&client)
@@ -1159,6 +1365,18 @@ fn emitter_led_props(active: bool, laser: bool, ring: RingLedState) -> [(u32, i3
 }
 
 impl ScannerSession for OrbbecSession {
+    fn request_temperature(&self, reply: mpsc::SyncSender<io::Result<Vec<u8>>>) -> io::Result<()> {
+        self.queue_control(UsbCtrlCmd::Temperature(reply))
+    }
+    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+    fn precision_geometry(&self) -> Option<crate::traits::PrecisionGeometry> {
+        self.bulk_packets.as_ref()?.geometry
+    }
+    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+    fn take_ir1_precision(&self, sequence: u32, timestamp_us: i64) -> Option<Vec<u8>> {
+        self.bulk_packets.as_ref()?.take_precision(sequence, timestamp_us)
+    }
+
     fn try_recv_timed(&self) -> Option<(SessionPacket, Instant)> {
         ensure_running(&self.stop).ok()?;
         if let Ok((button, queued)) = self.buttons.try_recv() {
@@ -1167,6 +1385,8 @@ impl ScannerSession for OrbbecSession {
         if let Ok(imu) = self.imu_rx.try_recv() {
             return Some(imu);
         }
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Some(pkt) = self.bulk_packets.as_ref().and_then(bulk::Packets::next) { return Some(pkt); }
         self.rx.try_recv().ok()
     }
 
@@ -1249,6 +1469,12 @@ impl ScannerSession for OrbbecSession {
     }
 
     fn set_record_sink(&self, sink: Option<RecordSink>) {
+        self.set_record_batch_sink(sink.map(|mut writer| -> RecordBatchSink {
+            Box::new(move |batch| batch.into_iter().try_for_each(&mut writer))
+        }));
+    }
+
+    fn set_record_batch_sink(&self, sink: Option<RecordBatchSink>) {
         *self.recorder.lock().unwrap() = sink;
     }
 
@@ -1260,10 +1486,26 @@ impl ScannerSession for OrbbecSession {
         if std::mem::replace(&mut self.finalized, true) { return; }
         self.stop.store(true, Ordering::Release);
         let _ = self.ctrl_tx.try_send(UsbCtrlCmd::Stop);
+        let stop_start = Instant::now();
         for handle in self.workers.drain(..) {
+            let name = handle.thread().name().unwrap_or("HID/video").to_owned();
+            let start = Instant::now();
             if handle.join().is_err() {
                 self.health.lock().unwrap().fatal_error.get_or_insert("Capture worker panicked".into());
             }
+            eprintln!("Capture stop: {name} join={:?}, elapsed={:?}", start.elapsed(), stop_start.elapsed());
+        }
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Some(ctrl) = self.bulk_control.get() {
+            match ctrl.shutdown() {
+                Ok(()) => self.emitter_off_confirmed.store(true, Ordering::Release),
+                Err(e) => self.health.lock().unwrap().fatal_error = Some(format!("Emitter shutdown not confirmed: {e}; Scanner sofort von der Stromversorgung trennen!")),
+            }
+            self.bulk_packets.take();
+            bulk::release(std::mem::take(&mut self.bulk_control));
+            eprintln!("Raptor stop after release wait: {:?}", stop_start.elapsed());
+            self.set_record_sink(None);
+            return;
         }
         if !self.emitter_off_confirmed.load(Ordering::Acquire) {
             let shutdown = XuHandle::open(&self.ir1_dev_path)
@@ -1418,6 +1660,10 @@ mod tests {
         let (_, rx) = mpsc::channel();
         let (_, buttons) = mpsc::channel();
         (OrbbecSession {
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            bulk_control: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            bulk_packets: None,
             stop: Arc::new(AtomicBool::new(false)), finalized: true, emitter_io: Default::default(),
             emitter_off_confirmed: Default::default(), ir1_dev_path:PathBuf::new(), xu_unit_id:0,
             work_mode:mode, fw:(1,5,9), drive_policy:false, enable_blue_markers:true,
@@ -1429,16 +1675,43 @@ mod tests {
     }
 
     #[test]
+    fn ir1_cadence_uses_negotiated_seconds_per_frame_without_rounding_fps() {
+        let mut cadence = Ir1Cadence::new((1, 25), 50);
+        assert_eq!(cadence.observe(1_000_000), 0);
+        assert_eq!(cadence.observe(1_040_000), 0);
+        assert_eq!(cadence.observe(1_120_000), 1);
+
+        let mut fractional = Ir1Cadence::new((1001, 30_000), 30);
+        assert_eq!(fractional.observe(1_000_000), 0);
+        assert_eq!(fractional.observe(1_050_000), 0);
+        assert_eq!(fractional.observe(1_100_050), 1);
+
+        for invalid in [(0, 25), (1, 0)] {
+            let mut fallback = Ir1Cadence::new(invalid, 50);
+            assert_eq!(fallback.observe(1_000_000), 0);
+            assert_eq!(fallback.observe(1_040_000), 1);
+        }
+    }
+
+    #[test]
+    fn ir1_cadence_does_not_count_a_clock_regression_as_a_gap_on_recovery() {
+        let mut cadence = Ir1Cadence::new((1, 50), 50);
+        assert_eq!(cadence.observe(1_000_000), 0);
+        assert_eq!(cadence.observe(100_000), 0);
+        assert_eq!(cadence.observe(1_020_000), 0);
+    }
+
+    #[test]
     fn ir1_cadence_counts_missing_intervals_not_fragment_buffers() {
-        let mut cadence = Ir1Cadence::default();
-        assert_eq!(cadence.observe(9059955696, 50), 0);
+        let mut cadence = Ir1Cadence::new((1, 50), 50);
+        assert_eq!(cadence.observe(9059955696), 0);
         // Only decoded frames advance the clock. 38 rejected buffers in between.
-        assert_eq!(cadence.observe(9060015716, 50), 2);
-        assert_eq!(cadence.observe(9060035716, 50), 0);
-        assert_eq!(cadence.observe(9060075727, 50), 1);
-        assert_eq!(cadence.observe(9060075727, 50), 0);
-        assert_eq!(cadence.observe(0, 50), 0);
-        assert_eq!(cadence.observe(9123456789, 50), 0);
+        assert_eq!(cadence.observe(9060015716), 2);
+        assert_eq!(cadence.observe(9060035716), 0);
+        assert_eq!(cadence.observe(9060075727), 1);
+        assert_eq!(cadence.observe(9060075727), 0);
+        assert_eq!(cadence.observe(0), 0);
+        assert_eq!(cadence.observe(9123456789), 0);
     }
 
     #[test]
@@ -1546,6 +1819,10 @@ mod tests {
         let (_, rx) = mpsc::channel();
         let (_, buttons) = mpsc::channel();
         let session = OrbbecSession {
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            bulk_control: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+            bulk_packets: None,
             // Prevent Drop from issuing any hardware calls in this offline fixture.
             stop: Arc::new(AtomicBool::new(false)), finalized: true, emitter_io: Default::default(),
             emitter_off_confirmed: Default::default(), ir1_dev_path:PathBuf::new(), xu_unit_id:0,
@@ -1564,9 +1841,35 @@ mod tests {
     }
 
     #[test]
+    fn grey30_requires_both_negotiated_rates_and_rejects_silent_fallback() {
+        assert_eq!(trial_fps(false, true, 50), 50);
+        assert_eq!(trial_fps(true, false, 50), 50);
+        assert_eq!(trial_fps(true, true, 50), 30);
+        assert_eq!(trial_fps(true, true, 25), 25);
+        assert!(verify_trial_interval((1, 30)).is_ok());
+        assert!(verify_trial_interval((333333, 10_000_000)).is_ok());
+        for rate in [(0, 0), (0, 30), (1, 0), (1, 50), (1, 25)] {
+            assert!(verify_trial_interval(rate).is_err());
+        }
+    }
+
+    #[test]
+    fn grey_ab_only_changes_raptor_159_laser_transport_on_request() {
+        let choose = |fw, name, test| ir_format(true, fw, name, (1920, 1200), test);
+        let r = "creality-raptor";
+        assert_eq!(choose((1, 5, 9), r, false), FOURCC_MJPG);
+        assert_eq!(choose((1, 5, 9), r, true), FOURCC_GREY);
+        assert_eq!(choose((1, 5, 7), r, false), FOURCC_GREY);
+        assert_eq!(choose((1, 4, 8), r, true), FOURCC_MJPG);
+        assert_eq!(choose((1, 5, 9), "other", true), FOURCC_MJPG);
+        assert_eq!(ir_format(true, (1, 5, 9), r, (960, 600), true), FOURCC_MJPG);
+        assert_eq!(ir_format(false, (1, 5, 9), r, (960, 600), false), FOURCC_GREY);
+    }
+
+    #[test]
     fn p7_ir2_fragment_is_not_reported_as_corrupt_ir1_rle() {
         use crate::transport::v4l2::{CapturedFrame, StreamFormat};
-        let frame = CapturedFrame {
+        let mut frame = CapturedFrame {
             format: StreamFormat { width: 1920, height: 1200, pixelformat: FOURCC_MJPG,
                 bytesperline: 0, sizeimage: 128 },
             sequence: 2, timestamp_us: 4000, host_receipt_us: 4125, transport_flags: 0,
@@ -1574,7 +1877,7 @@ mod tests {
         };
         let sink: SharedSink = Arc::new(Mutex::new(None));
         let health = Mutex::new(SessionHealth::default());
-        assert!(decode_camera_gray(&sink, &health, 2, &frame).is_none());
+        assert!(decode_camera_gray(&sink, &health, 2, &mut frame).is_none());
         let h = health.lock().unwrap();
         assert_eq!(h.rejected_frames, 1);
         assert!(h.last_decode_error.as_deref().unwrap().contains("IR2 #2: missing JPEG"));
@@ -1583,7 +1886,7 @@ mod tests {
     #[test]
     fn short_ir1_fragment_is_archived_then_rejection_is_reported() {
         use crate::transport::v4l2::{CapturedFrame, StreamFormat};
-        let frame = CapturedFrame {
+        let mut frame = CapturedFrame {
             format: StreamFormat {
                 width: 1920,
                 height: 1200,
@@ -1600,23 +1903,27 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let copy = captured.clone();
         let sink: SharedSink = Arc::new(Mutex::new(Some(Box::new(move |r| {
-            copy.lock().unwrap().push(r);
+            copy.lock().unwrap().extend(r);
             Ok(())
         }))));
         let health = Mutex::new(SessionHealth::default());
-        assert!(record_camera_frame(&sink, &health, 1, &frame));
-        assert!(decode_camera_gray(&sink, &health, 1, &frame).is_none());
+        let original = frame.data.clone();
+        assert!(decode_camera_gray(&sink, &health, 1, &mut frame).is_none());
         let records = captured.lock().unwrap();
-        assert_eq!(records[0].payload, frame.data);
+        assert_eq!(records[0].payload, original);
         assert_eq!(records[2].kind, 12);
         assert_eq!(&records[2].payload[..1], &[1]);
-        assert_eq!(health.lock().unwrap().rejected_frames, 1);
+        let h = health.lock().unwrap();
+        assert_eq!((h.rejected_frames, h.decode_errors, h.ir1_missing_estimate), (1, 1, 0));
+        let detail = h.last_decode_error.as_deref().unwrap();
+        assert!(detail.contains("3 wire bytes, minimum 63498"));
+        assert!(detail.contains("v4l2_us=4000 receipt_us=4125 flags=0x00000000"), "{detail}");
     }
 
     #[test]
     fn original_camera_bytes_and_honest_timing_survive_before_preview_drop() {
         use crate::transport::v4l2::{CapturedFrame, StreamFormat};
-        let frame = CapturedFrame {
+        let mut frame = CapturedFrame {
             format: StreamFormat {
                 width: 1920,
                 height: 1200,
@@ -1633,14 +1940,15 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let copy = captured.clone();
         let sink: SharedSink = Arc::new(Mutex::new(Some(Box::new(move |r| {
-            copy.lock().unwrap().push(r);
+            copy.lock().unwrap().extend(r);
             Ok(())
         }))));
         let health = Mutex::new(SessionHealth::default());
-        assert!(!record_camera_frame(&sink, &health, 1, &frame));
+        let original = frame.data.clone();
+        assert!(decode_camera_gray(&sink, &health, 1, &mut frame).is_none());
         let records = captured.lock().unwrap();
         assert_eq!(records[0].kind, 1);
-        assert_eq!(records[0].payload, frame.data);
+        assert_eq!(records[0].payload, original);
         assert_eq!(records[0].timestamp_us, 4_000);
         assert_eq!(records[1].kind, 13);
         assert_eq!(&records[1].payload[..4], &[1, 1, 1, 0]);
@@ -1649,6 +1957,125 @@ mod tests {
         assert_eq!(&records[1].payload[24..28], &0x2040u32.to_le_bytes());
         assert_eq!(records[2].kind, 12);
         assert_eq!(health.lock().unwrap().rejected_frames, 1);
+    }
+
+    #[test]
+    fn ir_watchdog_only_advances_on_decoded_frames_of_its_own_stream() {
+        use crate::v4l2::{CapturedFrame, StreamFormat};
+        let (session, _) = offline_session(WorkMode::LaserLines);
+        let mut frame = CapturedFrame {
+            format: StreamFormat { width: 2, height: 1, pixelformat: FOURCC_GREY,
+                bytesperline: 2, sizeimage: 2 },
+            sequence: 1, timestamp_us: 4000, host_receipt_us: 4125,
+            transport_flags: 0, data: vec![5, 6],
+        };
+        let decode = |stream, frame: &mut CapturedFrame| {
+            decode_camera_gray(&session.recorder, &session.health, stream, frame)
+        };
+        assert!(decode(1, &mut frame).is_some());
+        frame.host_receipt_us += 800_000;
+        frame.data = vec![1];
+        assert!(decode(1, &mut frame).is_none());
+        frame.data = vec![1, 2];
+        frame.transport_flags = 0x40;
+        assert!(decode(1, &mut frame).is_none());
+        frame.transport_flags = 0;
+        assert!(decode(2, &mut frame).is_some());
+        assert_eq!(session.health().last_decoded_ir_us, [4125, 804125]);
+    }
+
+    #[test]
+    fn camera_batch_is_indivisible_and_either_setter_detaches() {
+        use crate::v4l2::{CapturedFrame, StreamFormat};
+        let (session, _) = offline_session(WorkMode::LaserLines);
+        let mut frame = CapturedFrame {
+            format: StreamFormat { width: 2, height: 1, pixelformat: FOURCC_GREY,
+                bytesperline: 2, sizeimage: 2 },
+            sequence: 42, timestamp_us: 4000, host_receipt_us: 4125,
+            transport_flags: 0, data: vec![5, 6],
+        };
+        let (tx, rx) = mpsc::channel();
+        session.set_record_batch_sink(Some(Box::new(move |batch| {
+            tx.send(batch).unwrap();
+            Ok(())
+        })));
+        assert_eq!(decode_camera_gray(&session.recorder, &session.health, 1, &mut frame).unwrap(), [5, 6]);
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch.iter().map(|r| (r.kind, r.sequence)).collect::<Vec<_>>(), [(1, 42), (13, 42)]);
+        session.set_record_sink(None);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        let (tx, rx) = mpsc::channel();
+        session.set_record_sink(Some(Box::new(move |r| {
+            tx.send(r.kind).unwrap();
+            Ok(())
+        })));
+        frame.data = vec![5, 6];
+        assert_eq!(decode_camera_gray(&session.recorder, &session.health, 1, &mut frame).unwrap(), [5, 6]);
+        session.set_record_batch_sink(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 13]);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn camera_ownership_moves_wire_to_archive_or_grey_to_preview() {
+        use crate::v4l2::{CapturedFrame, StreamFormat};
+        let (session, _) = offline_session(WorkMode::LaserLines);
+        let mut frame = CapturedFrame {
+            format: StreamFormat { width: 16, height: 8, pixelformat: FOURCC_GREY,
+                bytesperline: 16, sizeimage: 128 },
+            sequence: 42, timestamp_us: 4000, host_receipt_us: 4125,
+            transport_flags: 0, data: vec![5; 128],
+        };
+        let wire = frame.data.as_ptr();
+        let gray = decode_camera_gray(&session.recorder, &session.health, 1, &mut frame).unwrap();
+        assert_eq!(gray.as_ptr(), wire);
+        let (tx, rx) = mpsc::channel();
+        session.set_record_batch_sink(Some(Box::new(move |batch| {
+            tx.send(batch).unwrap();
+            Ok(())
+        })));
+        frame.format.pixelformat = FOURCC_MJPG;
+        frame.data = vec![70, 255, 70, 225, 0, 0];
+        let wire = frame.data.as_ptr();
+        let gray = decode_camera_gray(&session.recorder, &session.health, 1, &mut frame).unwrap();
+        assert_eq!(gray, [70; 128]);
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch[0].payload.as_ptr(), wire);
+        assert_eq!(batch[1].kind, 13);
+    }
+
+    #[test]
+    fn bad_grey_buffers_are_archived_without_poisoning_next_preview() {
+        use crate::v4l2::{CapturedFrame, StreamFormat};
+        let (session, _) = offline_session(WorkMode::LaserLines);
+        let (tx, rx) = mpsc::channel();
+        session.set_record_batch_sink(Some(Box::new(move |batch| {
+            tx.send(batch).unwrap();
+            Ok(())
+        })));
+        for (sequence, (len, flags, stride)) in
+            [(3, 0, 2), (5, 0, 2), (4, 0x40, 2), (0, 0, 2), (4, 0, 3), (4, 0, 2)]
+                .into_iter().enumerate()
+        {
+            let mut frame = CapturedFrame {
+                format: StreamFormat { width: 2, height: 2, pixelformat: FOURCC_GREY,
+                    bytesperline: stride, sizeimage: 6 },
+                sequence: sequence as u32, timestamp_us: 4000, host_receipt_us: 4125,
+                transport_flags: flags, data: vec![sequence as u8; len],
+            };
+            let preview = decode_camera_gray(&session.recorder, &session.health, 1, &mut frame);
+            let batch = rx.try_recv().unwrap();
+            assert_eq!(batch[0].payload, vec![sequence as u8; len]);
+            assert_eq!(batch[1].kind, 13);
+            if sequence == 5 {
+                assert_eq!(preview.unwrap(), [5; 4]);
+            } else {
+                assert!(preview.is_none(), "bad frame {sequence}");
+                assert_eq!(rx.try_recv().unwrap()[0].kind, 12);
+            }
+        }
+        let h = session.health();
+        assert_eq!((h.rejected_frames, h.decode_errors), (5, 3));
     }
 
     #[test]
@@ -1669,7 +2096,7 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let copy = captured.clone();
         let sink: SharedSink = Arc::new(Mutex::new(Some(Box::new(move |r| {
-            copy.lock().unwrap().push(r);
+            copy.lock().unwrap().extend(r);
             Ok(())
         }))));
         send_packet(&tx, &health, SessionPacket::Imu(ImuSample::default()), Some((&sink, 4, 17, 1000)));

@@ -112,6 +112,7 @@ pub struct LaserReplay {
     ir1: HashSet<FrameKey>,
     ir2: HashSet<FrameKey>,
     cal: scan_cal::ScannerCalibration,
+    thermal: scan_cal::raptor_temperature::History,
 }
 impl LaserReplay {
     pub fn source(&self) -> &Source {
@@ -129,11 +130,22 @@ impl LaserReplay {
         }
         let (mut ir1, mut ir2) = (HashSet::new(), HashSet::new());
         let mut active = None;
+        let mut thermal = scan_cal::raptor_temperature::History::default();
+        let mut initial_sample = None;
         let mut sealed = false;
         let mut configured = false;
         while let Some(r) = reader.next_record().map_err(err)? {
             match r.kind {
+                StreamKind::CalibBlob if r.sequence == scan_cal::raptor_temperature::CURRENT => {
+                    initial_sample = Some(r.payload);
+                }
+                StreamKind::CalibBlob if r.sequence == scan_cal::raptor_temperature::UPDATE => {
+                    thermal.push(r.timestamp_us, &r.payload)?;
+                }
                 StreamKind::CalibBlob if r.sequence == ACTIVE_CALIBRATION_RECORD_ID => {
+                    if let Some(sample) = initial_sample.take() {
+                        thermal.start(&sample, decode_active_calibration(&r.payload)?)?;
+                    }
                     if active.replace(r.payload).is_some() {
                         return Err("ambiguous active calibration".into());
                     }
@@ -181,6 +193,7 @@ impl LaserReplay {
             ir1,
             ir2,
             cal,
+            thermal,
         })
     }
     pub fn fuse(&mut self, voxel_mm: f32, mode: LaserMode) -> Result<LaserResult, String> {
@@ -231,7 +244,10 @@ impl LaserReplay {
         let (mut left, mut right) = (HashSet::new(), HashSet::new());
         while let Some((DerivedRecord::Frame(f), laser)) = reader.next_observed().map_err(err)? {
             let l = laser.ok_or("missing seven-line provenance (legacy or other mode)")?;
-            if l.calibration_sha256 != self.source.calibration_sha256 {
+            let expected = self.thermal.at(f.timestamp_us).map_or(self.source.calibration_sha256, |cal| {
+                Sha256::digest(scan_cal::capture::encode_active_calibration(cal)).into()
+            });
+            if l.calibration_sha256 != expected {
                 return Err("active calibration mismatch".into());
             }
             if !self.ir1.contains(&(f.frame_seq, f.timestamp_us))

@@ -9,12 +9,16 @@ struct CameraUniform {
     eye_pos: vec4<f32>,
     // x = shading_mode (0..6), y = point_size_px, z = dev_range_mm, w = world_point_radius_mm
     params: vec4<f32>,
-    // xy = viewport_size_px, z = proj_y_scale (1 / tan(fov_y / 2)), w = unused
+    // xy = viewport_size_px, z = vertical projection scale, w = unused
     viewport: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> u_cam: CameraUniform;
+
+fn to_eye(p: vec3<f32>) -> vec3<f32> {
+    return u_cam.eye_pos.xyz - p * u_cam.eye_pos.w;
+}
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
@@ -56,7 +60,7 @@ fn heatmap_color(dev_mm: f32, range_mm: f32) -> vec3<f32> {
 
 fn studio_lighting(world_pos: vec3<f32>, n_in: vec3<f32>, albedo_linear: vec3<f32>) -> vec3<f32> {
     let n = normalize(n_in);
-    let v = normalize(u_cam.eye_pos.xyz - world_pos);
+    let v = normalize(to_eye(world_pos));
     // Two-sided lighting so backfaces of open scans stay readable
     let nn = select(-n, n, dot(n, v) >= 0.0);
 
@@ -150,7 +154,7 @@ fn vs_point(
     // Keep the disc in the measured tangent plane, even at grazing incidence.
     // Only points without a usable normal face the camera (MISSING_NORMAL_OCT).
     let oriented = inst.normal_oct != 0x80008000u && dot(raw_wn, raw_wn) > 1e-8;
-    let wn = normalize(select(u_cam.eye_pos.xyz - wp, raw_wn, oriented));
+    let wn = normalize(select(to_eye(wp), raw_wn, oriented));
     let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.y) > 0.9);
     let tangent = normalize(cross(up_ref, wn));
     let bitangent = cross(wn, tangent);
@@ -158,7 +162,7 @@ fn vs_point(
     // World-space surfel radius coupled to voxel spacing, with screen-space floor/ceiling
     // so zoomed-out scans stay solid and zoomed-in views bound overdraw.
     let vp_h = max(u_cam.viewport.y, 1.0);
-    let proj_y = max(u_cam.viewport.z, 1.0);
+    let proj_y = max(u_cam.viewport.z, 1e-8);
     let center_w = u_cam.view_proj[0].w * wp.x
         + u_cam.view_proj[1].w * wp.y
         + u_cam.view_proj[2].w * wp.z
@@ -207,7 +211,7 @@ fn fs_point(in: PointVertexOut) -> @location(0) vec4<f32> {
     if mode == 4u {
         // Analytical studio matcap (ceramic blue-silver)
         let n = normalize(in.world_normal);
-        let v = normalize(u_cam.eye_pos.xyz - in.world_pos);
+        let v = normalize(to_eye(in.world_pos));
         let nn = select(-n, n, dot(n, v) >= 0.0);
         let r = reflect(-v, nn);
         let up = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
@@ -285,7 +289,7 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
     if mode == 4u {
         // Analytical studio matcap (ceramic blue-silver)
         let n = normalize(in.world_normal);
-        let v = normalize(u_cam.eye_pos.xyz - in.world_pos);
+        let v = normalize(to_eye(in.world_pos));
         let nn = select(-n, n, dot(n, v) >= 0.0);
         let r = reflect(-v, nn);
         let up = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
@@ -304,6 +308,13 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
         let c = (i32(floor(in.uv.x * 16.0)) + i32(floor(in.uv.y * 16.0))) & 1;
         let albedo = select(vec3<f32>(0.24, 0.30, 0.38), vec3<f32>(0.72, 0.80, 0.90), c == 0);
         return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, albedo), 1.0);
+    }
+    if mode == 6u && in.color.a < 0.0 {
+        // Match the UI palette on the sRGB target, without lighting or gamma approximation.
+        let c = in.color.rgb;
+        let linear = select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+                            c / 12.92, c <= vec3<f32>(0.04045));
+        return vec4<f32>(linear, 1.0);
     }
     if mode == 2u {
         // Captured per-vertex RGB color
@@ -354,7 +365,7 @@ fn vs_marker(
     );
     let c = cell_corners[corner];
     let uv = ((vec2<f32>(f32(gx), f32(gy)) + c) / f32(GRID_N)) * 2.0 - vec2<f32>(1.0, 1.0);
-    let view_vec = u_cam.eye_pos.xyz - inst.position;
+    let view_vec = to_eye(inst.position);
     let view_dir = normalize(select(vec3<f32>(0.0, 0.0, 1.0), view_vec, length(view_vec) > 1e-4));
     let n_len = length(inst.normal);
     let n = select(view_dir, inst.normal / max(n_len, 1e-6), n_len > 1e-4);
@@ -441,9 +452,9 @@ fn vs_laser(
 
     // Slight offset toward camera prevents z-fighting with point cloud surfels directly underneath
     // while keeping lines on the far side of an object occluded by the depth buffer.
-    let v0 = u_cam.eye_pos.xyz - inst.start_mm;
+    let v0 = to_eye(inst.start_mm);
     let d0 = normalize(select(vec3<f32>(0.0, 0.0, 1.0), v0, length(v0) > 1e-4));
-    let v1 = u_cam.eye_pos.xyz - inst.end_mm;
+    let v1 = to_eye(inst.end_mm);
     let d1 = normalize(select(vec3<f32>(0.0, 0.0, 1.0), v1, length(v1) > 1e-4));
 
     let p0 = inst.start_mm + d0 * 0.55;

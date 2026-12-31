@@ -40,6 +40,21 @@ fn marker_modes(ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool, idle: bool)
             }
         });
     });
+    if snap.reference_count >= 4 {
+        let mut leveled = snap.turntable_plane_rms_mm.is_some();
+        let enabled = idle && snap.marker_mode != MarkerMode::Local;
+        let hint = tr(de,
+            "Nur für neue Referenz- und Hybridscans. Alle Vorlagenmarker bestimmen XY, ihr Schwerpunkt ist der Ursprung. Max. Abweichung 1 mm. Die Datei bleibt unverändert.",
+            "New reference and hybrid scans only. All template markers define XY, with their centroid as origin. Maximum deviation 1 mm. File unchanged.");
+        if ui.add_enabled(enabled, egui::Checkbox::new(&mut leveled,
+            tr(de, "Drehteller als Z = 0", "Turntable as Z = 0")))
+            .on_hover_text(hint).on_disabled_hover_text(hint).changed() {
+            ctx.commands.push(UiCommand::Capture(CaptureCmd::SetTurntablePlane(leveled)));
+        }
+        if let Some(rms) = snap.turntable_plane_rms_mm {
+            ui.small(format!("{}: {rms:.3} mm", tr(de, "Ebenen-RMS", "Plane RMS")));
+        }
+    }
     if snap.reference_count < 4 {
         ui.small(tr(
             de,

@@ -906,7 +906,8 @@ pub fn triangulate_stereo_laser(
 /// Triangulated 3D laser point tagged with its calibrated laser plane index and IR1 image row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TriangulatedLaserPoint {
-    /// Absolute IR2 column mismatch of the accepted match, in pixels (not depth σ).
+    /// Legacy: absolute IR2 column mismatch. Joint fits: RMS of both cameras'
+    /// reprojection distances. Both are pixels, not depth σ.
     pub match_error_px: f32,
     pub plane_index: u8,
     pub row: u32,
@@ -949,6 +950,239 @@ pub fn triangulate_stereo_laser_masked_labeled(
     cal: &ScannerCalibration,
     z_min_mm: f64,
     z_max_mm: f64,
+) -> Vec<TriangulatedLaserPoint> {
+    labeled::<false, false, false, false, false>(
+        left,
+        right,
+        left_blobs,
+        right_blobs,
+        cal,
+        z_min_mm,
+        z_max_mm,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        None,
+    )
+}
+
+mod joint;
+mod recovery;
+pub(crate) use joint::{refine as refine_joint, secondary_hit};
+pub mod uncertainty;
+
+/// Same matches and order as [`triangulate_stereo_laser_masked_labeled`].
+/// Refine on the calibrated laser sheet using both observations, retaining
+/// the original point and score whenever the fit is uncertain.
+pub fn triangulate_stereo_laser_masked_labeled_joint(
+    left: &[Vec<VerticalStripePeak>],
+    right: &[Vec<VerticalStripePeak>],
+    left_blobs: &[crate::board::DetectedBlob],
+    right_blobs: &[crate::board::DetectedBlob],
+    cal: &ScannerCalibration,
+    z_min_mm: f64,
+    z_max_mm: f64,
+) -> Vec<TriangulatedLaserPoint> {
+    labeled::<true, false, false, false, false>(
+        left,
+        right,
+        left_blobs,
+        right_blobs,
+        cal,
+        z_min_mm,
+        z_max_mm,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        None,
+    )
+}
+
+/// Resolve ambiguous stereo matches against frozen stripe anchors before joint fitting.
+pub fn triangulate_stereo_laser_masked_labeled_lines_v2(
+    left: &[Vec<VerticalStripePeak>],
+    right: &[Vec<VerticalStripePeak>],
+    left_blobs: &[crate::board::DetectedBlob],
+    right_blobs: &[crate::board::DetectedBlob],
+    cal: &ScannerCalibration,
+    z_min_mm: f64,
+    z_max_mm: f64,
+) -> Vec<TriangulatedLaserPoint> {
+    labeled::<true, false, false, false, true>(
+        left,
+        right,
+        left_blobs,
+        right_blobs,
+        cal,
+        z_min_mm,
+        z_max_mm,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        None,
+    )
+}
+
+/// Offline audit: project a raw calibration-IR2 pixel through one sheet into
+/// raw calibration-IR1 coordinates. Caller resolves transport swap first.
+/// Depth limits are optical Z in the primary camera, in millimetres.
+/// Returns the projected pixel and its sheet intersection in primary mm.
+pub fn reverse_sheet_pixel(
+    cal: &ScannerCalibration,
+    plane: &LaserPlane,
+    [x, y]: [f64; 2],
+    depth: [f64; 2],
+) -> Option<([f64; 2], [f64; 3])> {
+    let raw = |u: f64, k: &CameraIntrinsics| {
+        if cal.frame_mapping.flip_x {
+            k.width as f64 - 1. - u
+        } else {
+            u
+        }
+    };
+    let visible = |u, v, k: &CameraIntrinsics| {
+        (0.0..k.width as f64).contains(&u) && (0.0..k.height as f64).contains(&v)
+    };
+    let k = &cal.ir2_intrinsics;
+    if !visible(x, y, k) {
+        return None;
+    }
+    let p = joint::secondary_hit(plane, cal, raw(x, k), y)?;
+    if !(depth[0]..=depth[1]).contains(&p[2]) {
+        return None;
+    }
+    let k = &cal.ir1_intrinsics;
+    let (u, v) = project_point(p, k, &cal.ir1_distortion)?;
+    let x = raw(u, k);
+    visible(x, v, k).then_some(([x, v], p))
+}
+
+/// Raw image coordinates in calibration order. A single secondary row is repeated.
+#[derive(Clone, Copy, Debug)]
+pub struct JointSources {
+    pub primary: VerticalStripePeak,
+    pub secondary: [(u32, u64); 2], // row, raw column bits
+}
+
+/// Offline audit; one source record per output including primary fallbacks.
+pub fn joint_sources(
+    rows: [&[Vec<VerticalStripePeak>]; 2],
+    masks: [&[crate::board::DetectedBlob]; 2],
+    cal: &ScannerCalibration,
+    depth: [f64; 2],
+) -> (Vec<TriangulatedLaserPoint>, Vec<JointSources>) {
+    let mut sources = Vec::new();
+    let points = labeled::<true, true, false, false, false>(
+        rows[0],
+        rows[1],
+        masks[0],
+        masks[1],
+        cal,
+        depth[0],
+        depth[1],
+        &mut sources,
+        &mut Vec::new(),
+        None,
+    );
+    (points, sources)
+}
+
+/// First failed check of the furthest candidate, or final acceptance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PeakStage {
+    Intersection,
+    Depth,
+    Projection,
+    Support,
+    Residual,
+    Ambiguous,
+    Reused,
+    Continuity,
+    Accepted,
+}
+
+/// The plane is present once a best stereo candidate exists.
+pub type PeakOutcome = (PeakStage, Option<u8>);
+
+/// Offline unmasked comparison in mapped primary input order, before sorting.
+pub fn trace_joint(
+    rows: [&[Vec<VerticalStripePeak>]; 2],
+    cal: &ScannerCalibration,
+    depth: [f64; 2],
+) -> (Vec<TriangulatedLaserPoint>, Vec<JointSources>, Vec<PeakOutcome>) {
+    let mut trace = Vec::new();
+    let mut sources = Vec::new();
+    let points = labeled::<true, true, true, false, false>(
+        rows[0], rows[1], &[], &[], cal, depth[0], depth[1], &mut sources, &mut trace,
+        None,
+    );
+    (points, sources, trace)
+}
+
+/// Offline only: compare three-row paths with legacy serial continuity.
+pub fn trace_joint_paths(
+    rows: [&[Vec<VerticalStripePeak>]; 2],
+    cal: &ScannerCalibration,
+    depth: [f64; 2],
+) -> (Vec<TriangulatedLaserPoint>, Vec<JointSources>, Vec<PeakOutcome>) {
+    let mut trace = Vec::new();
+    let mut sources = Vec::new();
+    let points = labeled::<true, true, true, true, false>(
+        rows[0], rows[1], &[], &[], cal, depth[0], depth[1], &mut sources, &mut trace,
+        None,
+    );
+    (points, sources, trace)
+}
+
+/// Offline comparison without masks. Match on the original rows, then use
+/// refined secondary columns only for the joint fit. Peak order must be preserved.
+/// Reject inconsistent input rather than silently dropping observations.
+pub fn joint_fixed_secondary(
+    rows: [&[Vec<VerticalStripePeak>]; 2],
+    secondary: &[Vec<VerticalStripePeak>],
+    cal: &ScannerCalibration,
+    depth: [f64; 2],
+) -> Option<Vec<TriangulatedLaserPoint>> {
+    let original = rows[usize::from(!cal.frame_mapping.swap_cameras)];
+    if original.len() != secondary.len() {
+        return None;
+    }
+    let mut cols = std::collections::HashMap::new();
+    for (old, new) in original.iter().zip(secondary) {
+        if old.len() != new.len() {
+            return None;
+        }
+        for (a, b) in old.iter().zip(new) {
+            let key = (a.row, a.subpixel_col.to_bits());
+            if a.row != b.row || a.peak_intensity != b.peak_intensity
+                || !a.subpixel_col.is_finite() || !b.subpixel_col.is_finite()
+                || cols.insert(key, b.subpixel_col).is_some_and(|x| x != b.subpixel_col)
+            {
+                return None;
+            }
+        }
+    }
+    Some(labeled::<true, false, false, false, false>(
+        rows[0], rows[1], &[], &[], cal, depth[0], depth[1],
+        &mut Vec::new(), &mut Vec::new(), Some(&cols),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn labeled<
+    const JOINT: bool,
+    const AUDIT: bool,
+    const TRACE: bool,
+    const PATHS: bool,
+    const RECOVER: bool,
+>(
+    left: &[Vec<VerticalStripePeak>],
+    right: &[Vec<VerticalStripePeak>],
+    left_blobs: &[crate::board::DetectedBlob],
+    right_blobs: &[crate::board::DetectedBlob],
+    cal: &ScannerCalibration,
+    z_min_mm: f64,
+    z_max_mm: f64,
+    sources: &mut Vec<JointSources>,
+    trace: &mut Vec<PeakOutcome>,
+    refined: Option<&std::collections::HashMap<(u32, u64), f64>>,
 ) -> Vec<TriangulatedLaserPoint> {
     let (ir1_rows, ir2_rows, ir1_blobs, ir2_blobs) = if cal.frame_mapping.swap_cameras {
         (right, left, right_blobs, left_blobs)
@@ -1063,6 +1297,13 @@ pub fn triangulate_stereo_laser_masked_labeled(
 
     let ir1_lut = crate::geometry::UndistortLut::build(&cal.ir1_intrinsics, &cal.ir1_distortion);
     let mut matches = Vec::with_capacity(ir1_rows.len() * 4);
+    // Keep the legacy vector layout, tie ordering and stripe continuity test
+    // untouched. Only joint mode allocates observation storage.
+    let mut observations = std::collections::HashMap::new();
+    let mut pending = Vec::new();
+    let mut provenance = std::collections::HashMap::new();
+    let identity =
+        |p: &TriangulatedLaserPoint| (p.plane_index, p.row, p.point_mm.map(f64::to_bits));
     for row in ir1_rows {
         for peak in row {
             if !ir1_masks.is_empty() && is_masked(peak.subpixel_col, peak.row as f64, &ir1_masks) {
@@ -1072,17 +1313,23 @@ pub fn triangulate_stereo_laser_masked_labeled(
             let ray = ir1_lut.undistort(u1, peak.row as f64);
             type LaserCandidate = (f64, u8, [f64; 3], (u32, u64));
             let mut best: Option<LaserCandidate> = None;
+            let mut support = None;
+            let mut observation = None;
+            let start = pending.len();
             let mut second_score = f64::INFINITY;
+            let mut stage = PeakStage::Intersection;
             for plane in &cal.laser_planes {
                 let Some(p) = intersect_ray_plane(ray, plane) else {
                     continue;
                 };
+                stage = stage.max(PeakStage::Depth);
                 if !(z_min_mm..=z_max_mm).contains(&p[2]) {
                     continue;
                 }
                 if !marker_spheres_3d.is_empty() && is_masked_3d(p) {
                     continue;
                 }
+                stage = stage.max(PeakStage::Projection);
                 let Some((u_proj, v)) = project_point(
                     cal.ir1_to_ir2.transform_point(p),
                     &cal.ir2_intrinsics,
@@ -1090,6 +1337,7 @@ pub fn triangulate_stereo_laser_masked_labeled(
                 ) else {
                     continue;
                 };
+                stage = PeakStage::Support;
                 let u = map_u(u_proj, cal.ir2_intrinsics.width);
                 if !ir2_masks.is_empty() && is_masked(u, v, &ir2_masks) {
                     continue;
@@ -1115,6 +1363,8 @@ pub fn triangulate_stereo_laser_masked_labeled(
                             .total_cmp(&(b.subpixel_col - u).abs())
                     })
                 };
+                let mut interpolated = None;
+                let mut endpoints = None;
                 let matched = match (lo_row, hi_row) {
                     (Some((r0, s0)), Some((r1, s1))) => match (nearest_in(s0), nearest_in(s1)) {
                         (Some(q0), Some(q1))
@@ -1124,6 +1374,14 @@ pub fn triangulate_stereo_laser_masked_labeled(
                             let u_interp =
                                 q0.subpixel_col * (1.0 - alpha) + q1.subpixel_col * alpha;
                             let res = (u_interp - u).abs();
+                            interpolated = Some(refined.map_or(u_interp, |cols| {
+                                let [a, b] = [q0, q1].map(|q| cols[&(q.row, q.subpixel_col.to_bits())]);
+                                a * (1.0 - alpha) + b * alpha
+                            }));
+                            if AUDIT {
+                                endpoints =
+                                    Some([q0, q1].map(|q| (q.row, q.subpixel_col.to_bits())));
+                            }
                             let key_q = if alpha < 0.5 { q0 } else { q1 };
                             Some((res, (key_q.row, key_q.subpixel_col.to_bits())))
                         }
@@ -1156,6 +1414,37 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     _ => None,
                 };
                 if let Some((residual, key)) = matched {
+                    if JOINT && (RECOVER || best.is_none_or(|b| residual < b.0)) {
+                        if AUDIT {
+                            support = Some(endpoints.unwrap_or([key; 2]));
+                        }
+                        // A single row only measures the projected row if coincident.
+                        let col = interpolated.or_else(|| {
+                            ((v - key.0 as f64).abs() < 1e-6)
+                                .then(|| refined.map_or(f64::from_bits(key.1), |cols| cols[&key]))
+                        });
+                        let obs =
+                            col.map(|u2| (plane, u1, map_u(u2, cal.ir2_intrinsics.width), v));
+                        if best.is_none_or(|b| residual < b.0) {
+                            observation = obs;
+                        }
+                        if RECOVER
+                            && residual <= 0.9
+                            && let Some(obs) = obs
+                        {
+                            pending.push(recovery::Candidate {
+                                group: start,
+                                key,
+                                obs,
+                                point: TriangulatedLaserPoint {
+                                    match_error_px: residual as f32,
+                                    plane_index: plane.index,
+                                    row: peak.row,
+                                    point_mm: p,
+                                },
+                            });
+                        }
+                    }
                     match best {
                         None => best = Some((residual, plane.index, p, key)),
                         Some((best_res, _, _, _)) if residual < best_res => {
@@ -1169,19 +1458,46 @@ pub fn triangulate_stereo_laser_masked_labeled(
                     }
                 }
             }
+            if TRACE {
+                trace.push(match best {
+                    None => (stage, None),
+                    Some((score, line, ..)) => {
+                        let gate = if score <= 0.9 {
+                            PeakStage::Ambiguous
+                        } else {
+                            PeakStage::Residual
+                        };
+                        (gate, Some(line))
+                    }
+                });
+            }
             if let Some((score, plane_index, point, key)) = best
                 && score <= 0.9
                 && second_score - score > 0.8
             {
-                matches.push((
-                    key,
-                    TriangulatedLaserPoint {
-                        match_error_px: score as f32,
-                        plane_index,
-                        row: peak.row,
-                        point_mm: point,
-                    },
-                ));
+                let accepted = TriangulatedLaserPoint {
+                    match_error_px: score as f32,
+                    plane_index,
+                    row: peak.row,
+                    point_mm: point,
+                };
+                if JOINT && let Some(obs) = observation {
+                    observations.insert(identity(&accepted), obs);
+                }
+                if AUDIT {
+                    if TRACE {
+                        trace.last_mut().unwrap().0 = PeakStage::Reused;
+                    }
+                    let source = JointSources {
+                        primary: *peak,
+                        secondary: support.unwrap(),
+                    };
+                    provenance.insert(identity(&accepted), (source, trace.len().saturating_sub(1)));
+                }
+                if RECOVER {
+                    pending.truncate(start);
+                }
+                matches.push((key, accepted));
             }
         }
     }
@@ -1189,18 +1505,134 @@ pub fn triangulate_stereo_laser_masked_labeled(
     for (key, _) in &matches {
         *counts.entry(*key).or_insert(0usize) += 1;
     }
-    let unique: Vec<TriangulatedLaserPoint> = matches
+    let mut unique: Vec<TriangulatedLaserPoint> = matches
         .into_iter()
         .filter(|(key, _)| counts[key] == 1)
         .map(|(_, point)| point)
         .collect();
+    if TRACE {
+        for point in &unique {
+            trace[provenance[&identity(point)].1].0 = PeakStage::Continuity;
+        }
+    }
 
     // Multi-row frames: reject isolated 1-2 row stereo coincidences / occlusion ghosts
     // by requiring each laser plane point to belong to a contiguous 3D stripe run (>= 3 rows).
-    if ir1_rows.len() < 3 {
+    if ir1_rows.len() >= 3 {
+        unique = if PATHS {
+            stripe_paths(unique, 12, 5.)
+        } else {
+            filter_contiguous_laser_stripes(unique, 12, 5.0, 3)
+        };
+    }
+    if !JOINT {
         return unique;
     }
-    filter_contiguous_laser_stripes(unique, 12, 5.0, 3)
+    if RECOVER && !pending.is_empty() {
+        let anchors = unique
+            .iter()
+            .map(|p| (*p, observations.get(&identity(p)).copied()));
+        let added = recovery::resolve(&pending, anchors, &counts, cal);
+        for candidate in added {
+            observations.insert(identity(&candidate.point), candidate.obs);
+            unique.push(candidate.point);
+        }
+    }
+    for point in &mut unique {
+        if AUDIT {
+            let (source, index) = provenance[&identity(point)];
+            sources.push(source);
+            if TRACE {
+                trace[index].0 = PeakStage::Accepted;
+            }
+        }
+        if let Some(&(plane, u1, u2, v2)) = observations.get(&identity(point))
+            && let Some((fit, pixels)) = joint::refine(*point, plane, cal, u1, u2, v2)
+            && (z_min_mm..=z_max_mm).contains(&fit.point_mm[2])
+            && !is_masked_3d(fit.point_mm)
+            && !is_masked(
+                map_u(pixels[0], cal.ir1_intrinsics.width),
+                pixels[1],
+                &ir1_masks,
+            )
+            && !is_masked(
+                map_u(pixels[2], cal.ir2_intrinsics.width),
+                pixels[3],
+                &ir2_masks,
+            )
+        {
+            *point = fit;
+        }
+    }
+    unique
+}
+
+#[test]
+fn competing_stripes_need_three_distinct_rows_per_path() {
+    let peak = |row, z| TriangulatedLaserPoint {
+        plane_index: 0,
+        row,
+        match_error_px: 0.1,
+        point_mm: [0., 0., z],
+    };
+    let mut pts = vec![];
+    for r in [4, 8, 12] {
+        pts.extend([peak(r, 230.), peak(r, 260.)]);
+    }
+    assert!(filter_contiguous_laser_stripes(pts.clone(), 12, 5., 3).is_empty());
+    let mut inputs = pts.clone();
+    inputs.extend([peak(8, 320.), peak(8, 321.), peak(8, 322.)]);
+    inputs.extend([peak(30, 230.), peak(34, 230.)]);
+    inputs.push(TriangulatedLaserPoint {
+        plane_index: 1,
+        ..peak(38, 230.)
+    });
+    assert_eq!(stripe_paths(inputs, 12, 5.), pts);
+}
+
+// Keep every vertex on a path through three strictly increasing rows.
+// A second surface on the same sheet must not interrupt its neighbour.
+fn stripe_paths(
+    mut points: Vec<TriangulatedLaserPoint>,
+    gap: u32,
+    step: f64,
+) -> Vec<TriangulatedLaserPoint> {
+    points.sort_by_key(|p| (p.plane_index, p.row));
+    let mut before = vec![0u8; points.len()];
+    let mut after = before.clone();
+    let predecessors = |i: usize| {
+        let points = points.as_slice();
+        let p = points[i];
+        (0..i)
+            .rev()
+            .take_while(move |&j| {
+                let q = points[j];
+                q.plane_index == p.plane_index && p.row - q.row <= gap
+            })
+            .filter(move |&j| {
+                let q = points[j];
+                p.row != q.row
+                    && (0..3)
+                        .map(|k| (p.point_mm[k] - q.point_mm[k]).powi(2))
+                        .sum::<f64>()
+                        <= step * step
+            })
+    };
+    for i in 0..points.len() {
+        for j in predecessors(i) {
+            before[i] = before[i].max((before[j] + 1).min(2));
+        }
+    }
+    for i in (0..points.len()).rev() {
+        for j in predecessors(i) {
+            after[j] = after[j].max((after[i] + 1).min(2));
+        }
+    }
+    points
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, p)| (before[i] + after[i] >= 2).then_some(p))
+        .collect()
 }
 
 fn filter_contiguous_laser_stripes(
@@ -1245,6 +1677,239 @@ fn filter_contiguous_laser_stripes(
 #[cfg(test)]
 mod stereo_regressions {
     use super::*;
+    #[test]
+    fn lines_v2_recovers_only_bracketed_measured_matches() {
+        for swap in [false, true] {
+            for flip in [false, true] {
+                let mut c = calibration();
+                c.frame_mapping.swap_cameras = swap;
+                c.frame_mapping.flip_x = flip;
+                c.laser_planes = vec![
+                    LaserPlane::new(4, 1., 0., 0., -10.),
+                    LaserPlane::new(5, 1., 0., 0., -5.),
+                ];
+                let peak = |row, u| VerticalStripePeak {
+                    row,
+                    subpixel_col: if flip { 127. - u } else { u },
+                    peak_intensity: 200,
+                };
+                for center in [29, 32, 35] {
+                    let a: Vec<_> = (29..=35).map(|r| vec![peak(r, 69.)]).collect();
+                    let mut b: Vec<_> = (29..=35).map(|r| vec![peak(r, 67.)]).collect();
+                    b[center - 29].push(peak(center as u32, 57.));
+                    let (l, r) = if swap { (&b, &a) } else { (&a, &b) };
+                    let old = triangulate_stereo_laser_masked_labeled_joint(
+                        l,
+                        r,
+                        &[],
+                        &[],
+                        &c,
+                        80.,
+                        550.,
+                    );
+                    let new = triangulate_stereo_laser_masked_labeled_lines_v2(
+                        l,
+                        r,
+                        &[],
+                        &[],
+                        &c,
+                        80.,
+                        550.,
+                    );
+                    assert_eq!(old.len(), 6);
+                    assert_eq!(new.len(), if center == 32 { 7 } else { 6 });
+                    assert!(
+                        new.iter()
+                            .all(|p| p.plane_index == 4 && (p.point_mm[2] - 200.).abs() < 1e-6)
+                    );
+                    if center == 32 {
+                        let check_gap = |a: &[Vec<_>], b: &[Vec<_>]| {
+                            let (l, r) = if swap { (b, a) } else { (a, b) };
+                            let result = triangulate_stereo_laser_masked_labeled_lines_v2(
+                                l,
+                                r,
+                                &[],
+                                &[],
+                                &c,
+                                80.,
+                                550.,
+                            );
+                            assert_eq!(result.len(), 6);
+                            assert!(result.iter().all(|p| p.row != 32));
+                        };
+                        let mut competing = a.clone();
+                        competing[3].push(peak(32, 69.001));
+                        check_gap(&competing, &b);
+                        let mut step = a.clone();
+                        for r in 33..=35 {
+                            step[r - 29] = vec![peak(r as u32, 69.1)];
+                            b[r - 29] = vec![peak(r as u32, 66.9)];
+                        }
+                        check_gap(&step, &b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joint_recovers_reference_from_interpolated_stripe_in_raw_order() {
+        // X=10, Z=200 projects to 69 and 67. Equal column biases give
+        // opposite depth errors on either side of the sheet.
+        for swap in [false, true] {
+            for flip in [false, true] {
+                let mut c = calibration();
+                c.frame_mapping.swap_cameras = swap;
+                c.frame_mapping.flip_x = flip;
+                c.laser_planes.push(LaserPlane::new(4, 1., 0., 0., -10.));
+                let peak = |row, u| VerticalStripePeak {
+                    row,
+                    subpixel_col: if flip { 127. - u } else { u },
+                    peak_intensity: 200,
+                };
+                let a = [vec![peak(32, 69.1)]];
+                let b = [vec![peak(31, 66.8)], vec![peak(34, 67.7)]];
+                let (l, r) = if swap {
+                    (&b[..], &a[..])
+                } else {
+                    (&a[..], &b[..])
+                };
+                let old = triangulate_stereo_laser_masked_labeled(l, r, &[], &[], &c, 100., 550.);
+                let new =
+                    triangulate_stereo_laser_masked_labeled_joint(l, r, &[], &[], &c, 100., 550.);
+                assert_eq!(old.len(), 1);
+                let shifted = [vec![peak(31, 66.9)], vec![peak(34, 67.8)]];
+                let frozen = joint_fixed_secondary([l, r], &shifted, &c, [100., 550.]).unwrap();
+                assert_eq!(frozen.len(), 1);
+                assert_eq!((frozen[0].plane_index, frozen[0].row), (4, 32));
+                assert!(frozen[0].point_mm[2] > new[0].point_mm[2]);
+                assert_eq!(new.len(), 1);
+                eprintln!("swap={swap} flip={flip}: {:?} -> {:?}", old[0], new[0]);
+                assert!((old[0].point_mm[2] - 1000. / 5.1).abs() < 1e-4);
+                assert_eq!((new[0].plane_index, new[0].row), (4, 32));
+                assert!((new[0].point_mm[2] - 200.).abs() < 0.01);
+                assert!((new[0].match_error_px - 0.1).abs() < 0.001);
+            }
+        }
+    }
+    #[test]
+    fn joint_keeps_legacy_for_degenerate_or_unsupported_observations() {
+        let mut c = calibration();
+        c.laser_planes.push(LaserPlane::new(4, 1., 0., 0., -10.));
+        let rows = |u, offset| {
+            [30, 31, 32, 50].map(|row| {
+                vec![VerticalStripePeak {
+                    row: row + offset,
+                    subpixel_col: u,
+                    peak_intensity: 200,
+                }]
+            })
+        };
+        let left = rows(69., 0u32);
+        // Coincident cameras, sheet through the secondary centre, and
+        // one-sided row support (the isolated fourth point never survives).
+        // At baseline 11 the near-parallel second ray would hit at 250 mm.
+        for (baseline, u) in [(0., 77.2), (10., 72.2), (11., 71.6), (20., 67.2)] {
+            c.ir1_to_ir2.translation[0] = -baseline;
+            let right = rows(u, 0);
+            let r = if baseline == 20. {
+                &right[2..3]
+            } else {
+                &right[..]
+            };
+            let l = if baseline == 20. {
+                &left[1..2]
+            } else {
+                &left[..]
+            };
+            let old = triangulate_stereo_laser_masked_labeled(l, r, &[], &[], &c, 100., 550.);
+            let new = triangulate_stereo_laser_masked_labeled_joint(l, r, &[], &[], &c, 100., 550.);
+            assert_eq!(old.len(), if baseline == 20. { 1 } else { 3 });
+            assert_eq!(old, new);
+        }
+    }
+
+    #[test]
+    fn reverse_sheet_pixel_uses_calibration_order_and_raw_flip() {
+        let mut c = calibration();
+        let plane = LaserPlane::new(4, 1., 0., 0., -10.);
+        for flip in [false, true] {
+            c.frame_mapping.flip_x = flip;
+            let raw = |x| if flip { 127. - x } else { x };
+            let pixel = [raw(67.), 32.];
+            let ([u, v], hit) = reverse_sheet_pixel(&c, &plane, pixel, [135., 520.]).unwrap();
+            assert!((hit[2] - 200.).abs() < 1e-8);
+            assert!((u - raw(69.)).abs() < 1e-8 && (v - 32.).abs() < 1e-8);
+            assert!(reverse_sheet_pixel(&c, &plane, pixel, [210., 520.]).is_none());
+            assert!(reverse_sheet_pixel(&c, &plane, [f64::NAN, 32.], [135., 520.]).is_none());
+        }
+    }
+
+    #[test]
+    fn joint_respects_rotated_camera_and_curved_sheet() {
+        let mut c = calibration();
+        let (s, co) = 0.08_f64.sin_cos();
+        c.ir1_to_ir2.rotation = [[co, 0., s], [0., 1., 0.], [-s, 0., co]];
+        c.ir1_to_ir2.translation = [-20., 4., 1.];
+        c.ir2_intrinsics.fx = 160.;
+        c.ir2_distortion.k1 = 0.03;
+        let plane = LaserPlane::with_curvature(6, 1., 0., 0., -11., 0.01);
+        c.laser_planes.push(plane);
+        let target = [10., 10., 200.];
+        let (u, v) = project_point(
+            c.ir1_to_ir2.transform_point(target),
+            &c.ir2_intrinsics,
+            &c.ir2_distortion,
+        )
+        .unwrap();
+        let hit = joint::secondary_hit(&plane, &c, u, v).unwrap();
+        for i in 0..3 {
+            assert!((hit[i] - target[i]).abs() < 1e-8);
+        }
+        let row = |r, col| {
+            vec![VerticalStripePeak {
+                row: r,
+                subpixel_col: col,
+                peak_intensity: 200,
+            }]
+        };
+        let left = [row(37, 69.12)];
+        let right = [row(v.floor() as u32, u), row(v.ceil() as u32, u)];
+        let old = triangulate_stereo_laser_masked_labeled(&left, &right, &[], &[], &c, 100., 550.);
+        let new =
+            triangulate_stereo_laser_masked_labeled_joint(&left, &right, &[], &[], &c, 100., 550.);
+        assert_eq!(old.len(), 1);
+        assert_eq!(new.len(), 1);
+        eprintln!("bowed sheet: {:?} -> {:?}", old[0], new[0]);
+        let [x, y, z] = new[0].point_mm;
+        assert!((x + 0.01 * y * y - 11.).abs() < 1e-9);
+        assert!((z - 200.).abs() < (old[0].point_mm[2] - 200.).abs() * 0.5);
+    }
+
+    #[test]
+    fn joint_never_reselects_matches_or_refilters_the_fitted_stripe() {
+        let mut c = calibration();
+        c.laser_planes.push(LaserPlane::new(4, 1., 0., 0., -10.));
+        let peak = |row, subpixel_col| VerticalStripePeak {
+            row,
+            subpixel_col,
+            peak_intensity: 200,
+        };
+        let mut left = [30, 32, 34, 36, 38].map(|r| vec![peak(r, 69.)]);
+        left[3].push(peak(36, 69.05)); // duplicate IR2 key
+        let right = [30, 32, 34, 36, 38].map(|r| vec![peak(r, if r == 32 { 67.3 } else { 67. })]);
+        let old = triangulate_stereo_laser_masked_labeled(&left, &right, &[], &[], &c, 100., 550.);
+        let new =
+            triangulate_stereo_laser_masked_labeled_joint(&left, &right, &[], &[], &c, 100., 550.);
+        assert_eq!(old.len(), 3);
+        assert_eq!(old.len(), new.len());
+        for (a, b) in old.iter().zip(&new) {
+            assert_eq!((a.row, a.plane_index), (b.row, b.plane_index));
+        }
+        assert!((new[1].point_mm[2] - new[0].point_mm[2]).abs() > 5.);
+        assert!(filter_contiguous_laser_stripes(new, 12, 5., 3).is_empty());
+    }
+
     fn calibration() -> ScannerCalibration {
         let k = CameraIntrinsics {
             width: 128,
@@ -1340,6 +2005,45 @@ mod stereo_regressions {
         let labeled = triangulate_stereo_laser_masked_labeled(std::slice::from_ref(&left), &[shifted], &[], &[], &c, 100., 550.);
         assert!(!labeled.is_empty());
         assert!(labeled.iter().all(|p| (p.match_error_px - 0.25).abs() < 0.001));
+        let inputs = [std::slice::from_ref(&left), std::slice::from_ref(&right)];
+        let expected = triangulate_stereo_laser_masked_labeled_joint(
+            inputs[0], inputs[1], &[], &[], &c, 100., 550.,
+        );
+        let (actual, sources) = joint_sources(inputs, [&[], &[]], &c, [100., 550.]);
+        let fixed = |secondary: &[Vec<VerticalStripePeak>]| {
+            joint_fixed_secondary(inputs, secondary, &c, [100., 550.])
+        };
+        assert_eq!(fixed(inputs[1]).unwrap(), expected);
+        assert!(fixed(&[]).is_none());
+        let mut refined = right.clone();
+        for p in &mut refined {
+            p.subpixel_col += 0.1;
+        }
+        let fitted = fixed(std::slice::from_ref(&refined)).unwrap();
+        assert_eq!(fitted.len(), expected.len());
+        assert!(fitted.iter().zip(&expected).all(|(a, b)| {
+            (a.row, a.plane_index) == (b.row, b.plane_index)
+        }));
+        // All these sheets pass through camera 2 at X=20: no independent hit.
+        assert_eq!(fitted, expected);
+        refined[0].subpixel_col = f64::NAN;
+        assert!(fixed(&[refined]).is_none());
+        let (points, _, trace) = trace_joint(inputs, &c, [100., 550.]);
+        assert_eq!(points, expected);
+        assert_eq!(trace.len(), left.len());
+        assert_eq!(trace.iter().filter(|x| x.0 == PeakStage::Accepted).count(), 3);
+        assert_eq!(trace.iter().filter(|x| x.0 == PeakStage::Ambiguous).count(), 1);
+        let (_, _, trace) = trace_joint(inputs, &c, [0., 0.]);
+        assert!(trace.iter().all(|x| x.0 == PeakStage::Depth));
+        assert_eq!(actual, expected);
+        assert_eq!(sources.len(), 3);
+        for source in sources {
+            let i = left.iter().position(|p| *p == source.primary).unwrap();
+            assert_eq!(
+                source.secondary,
+                [(right[i].row, right[i].subpixel_col.to_bits()); 2]
+            );
+        }
         let pts = triangulate_stereo_laser(&[left], &[right], &c);
         // One ray has two equally plausible plane projections in this synthetic layout.
         assert_eq!(pts.len(), 3);

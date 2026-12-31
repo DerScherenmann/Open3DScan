@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::drivers;
 use crate::profiles::{load_builtin_orbbec_specs, load_orbbec_profiles_from_path};
 use crate::traits::{DiscoveredScanner, ScannerDriver};
-use crate::transport::usb::{UsbDeviceInfo, enumerate_usb_devices};
+use crate::transport::usb::{UsbDeviceInfo, enumerate_matching_at};
 
 pub struct ScannerRegistry {
     drivers: Vec<Box<dyn ScannerDriver>>,
@@ -74,16 +74,22 @@ impl ScannerRegistry {
         found
     }
 
+    fn usb_candidates(&self, root: &Path) -> io::Result<Vec<UsbDeviceInfo>> {
+        enumerate_matching_at(root, |vid, pid| {
+            self.drivers.iter().any(|d| d.accepts_usb_id(vid, pid))
+        })
+    }
+
     /// Passive hotplug discovery, including interface changes while udev settles.
     pub fn list_attached(&self) -> io::Result<Vec<DiscoveredScanner>> {
-        Ok(enumerate_usb_devices()?.iter().filter_map(|usb| {
+        Ok(self.usb_candidates(Path::new("/sys/bus/usb/devices"))?.iter().filter_map(|usb| {
             self.drivers.iter().find(|d| d.matches(usb)).map(|d| d.describe(usb))
         }).collect())
     }
 
     /// Probe connected scanners, including active device version queries.
     pub fn discover_all(&self) -> io::Result<Vec<DiscoveredScanner>> {
-        let usb = enumerate_usb_devices()?;
+        let usb = self.usb_candidates(Path::new("/sys/bus/usb/devices"))?;
         Ok(self.discover_from_usb(&usb))
     }
 }
@@ -108,6 +114,23 @@ mod tests {
             video_nodes: Vec::new(),
             hid_nodes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn usb_prefilter_skips_unrelated_devices_before_descriptor_reads() {
+        let reg = ScannerRegistry::with_builtin_drivers();
+        let root = std::env::temp_dir().join(format!("usb-filter-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for (port, vid, pid) in [("usb1", "1d6b", "0002"), ("6-4", "2bc5", "06a8"), ("1-2", "2bc5", "ffff")] {
+            let dir = root.join(port);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("idVendor"), vid).unwrap();
+            std::fs::write(dir.join("idProduct"), pid).unwrap();
+        }
+        let devices = reg.usb_candidates(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!((devices[0].vid, devices[0].pid), (RAPTOR_VID, RAPTOR_PID));
     }
 
     #[test]

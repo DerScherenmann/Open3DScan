@@ -36,6 +36,7 @@ fn independent() -> (
     snap.scene[0].visible = false;
     snap.active_node = Some(snap.scene[1].id);
     snap.cloud_sources.push(CloudSourceInfo {
+        retained_fields: 1,
         node: snap.scene[0].id,
         revision: 41,
         kind: CloudSourceKind::Original,
@@ -87,6 +88,22 @@ fn choose(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
     app_frame(app, ctx);
     press(app, ctx, "Result 11 · #11");
     app_frame(app, ctx);
+}
+#[test]
+fn quality_merge_requires_multiple_fields_and_binds_hidden_input() {
+    let (mut app, ctx, _, _) = independent();
+    press(&mut app, &ctx, "Vernetzen");
+    choose(&mut app, &ctx, "Punktwolke wählen");
+    assert!(!app_frame(&mut app, &ctx).contains("Qualitätsnetz als Kopie"));
+    let (mut app, ctx, state, sink) = independent();
+    state.lock().unwrap().cloud_sources[0].retained_fields = 2;
+    press(&mut app, &ctx, "Vernetzen");
+    choose(&mut app, &ctx, "Punktwolke wählen");
+    press(&mut app, &ctx, "Qualitätsnetz als Kopie");
+    let c = sink.lock().unwrap();
+    assert!(
+        matches!(c.edits.as_slice(),[UiCommand::WithCloudSource{source:SceneNodeId(11),revision:41,command,..}] if matches!(command.as_ref(),UiCommand::Mesh(MeshCmd::QualityMerge{source:SceneNodeId(11),..})))
+    );
 }
 #[test]
 fn smoothing_preview_displays_hidden_input_and_discard_is_bound() {
@@ -142,6 +159,12 @@ fn fusion_import_uses_its_own_revision_preview_and_model() {
     };
     app.execute_tool(FusionCloud, &snap, &mut vec![], &mut None);
     choose(&mut app, &ctx, "Punktwolke wählen");
+    let mut v2 = app.edit_panel.parameters(FusionCloud);
+    v2["v2"] = serde_json::json!({"radius_mm":0.35,"isolated":true,"outliers":true});
+    assert!(app.edit_panel.restore(FusionCloud, &v2));
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("V2 benötigt") && !frame.contains("Einzelfläche voranzeigen"), "{frame}");
+    press(&mut app, &ctx, "V1 (Vergleich)");
     press(&mut app, &ctx, "Einzelfläche voranzeigen");
     let request = match &sink.lock().unwrap().edits[0] {
         UiCommand::WithCloudSource {
@@ -169,6 +192,8 @@ fn fusion_import_uses_its_own_revision_preview_and_model() {
         pairs: 0,
         quality: 0.,
         evidence: [0.; 4],
+        isolated_removed: 0,
+        outliers_removed: 0,
     }));
     app_frame(&mut app, &ctx);
     assert_eq!(app.viewport.offline_preview, Some(SceneNodeId(11)));

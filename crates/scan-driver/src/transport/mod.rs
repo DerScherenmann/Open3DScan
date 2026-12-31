@@ -2,6 +2,7 @@
 
 pub mod hid;
 pub mod orbbec_xu;
+pub mod raptor_bulk;
 pub mod rle;
 pub mod sync;
 pub mod texture;

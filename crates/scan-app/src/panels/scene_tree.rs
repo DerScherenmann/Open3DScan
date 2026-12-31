@@ -1,12 +1,19 @@
 //! Scene Outliner (anchored at top of left sidebar):
-//! Clean rows with Eye visibility toggle, colored type badge, formatted point/tri count,
-//! and vector Focus / Rename / Delete actions.
+//! Scene order, visibility, feature glyphs and per-object context actions.
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use scan_api::{AppStateSnapshot, SceneCmd, SceneNodeId, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
+mod cuts;
+pub(crate) mod cad;
 mod details;
+mod merge;
+mod overlap;
+mod rebuild;
+pub(crate) use rebuild::blocked as rebuild_blocked;
+#[cfg(test)]
+pub(crate) mod rebuild_tests;
 pub(crate) use details::feature_tree;
 use details::node_details;
 use super::export::can_request_export;
@@ -43,7 +50,7 @@ mod tests {
                 egui::Shape::Text(t) => Some(t.galley.text()),
                 _ => None,
             }).collect::<Vec<_>>();
-            assert!(labels.iter().any(|t| t.starts_with(title)), "{labels:?}");
+            assert!(!labels.iter().any(|t| t.starts_with(title) || *t == "PTS"), "{labels:?}");
             assert!(labels.contains(&"Messung"));
         }
     }
@@ -119,7 +126,7 @@ mod tests {
                 if right {
                     feature_tree(ui, &snap, &mut vec![], de);
                 } else {
-                    for n in &snap.scene { ui.push_id(n.id.0, |ui| node_details(ui, &snap, n, &mut vec![])); }
+                    for n in &snap.scene { ui.push_id(n.id.0, |ui| node_details(ui, &snap, n, &mut vec![], de)); }
                 }
             });
             out.textures_delta.clear();
@@ -131,7 +138,7 @@ mod tests {
         let english = render(true,false);
         assert!(features.contains("PROJEKTBAUM 1"), "{features}");
         assert!(english.contains("PROJECT TREE 1"), "{english}");
-        assert!(features.contains("PLN") && english.contains("PLN"));
+        assert!(!features.contains("PLN") && !english.contains("PLN"));
         assert!(english.contains("Deviation") && english.contains("Bores") && !english.contains("Abweichung"));
         assert!(features.contains("Abweichung") && features.contains("mm"),"{features}");
         assert!(features.contains("Auflage") && features.contains("Bohrungen"));
@@ -144,6 +151,12 @@ mod tests {
 
 #[derive(Default)]
 pub struct SceneTreePanel {
+    editor: Option<rebuild::Editor>,
+    cut: Option<cuts::Editor>,
+    merge: Option<merge::Editor>,
+    hide_cuts: bool,
+    other_editor: bool,
+    pub(crate) paint_request: Option<usize>,
     renaming: Option<(SceneNodeId, String)>,
     export_request: Option<(u64, SceneNodeId)>,
 }
@@ -169,32 +182,34 @@ fn tree_header(ui: &mut egui::Ui, title: &str, count: usize) {
     });
 }
 
-fn type_badge(ui: &mut egui::Ui, badge: &str, badge_col: Color32) {
-    Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(
-            badge_col.r(),
-            badge_col.g(),
-            badge_col.b(),
-            28,
-        ))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(4, 1))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(badge)
-                    .monospace()
-                    .size(9.5)
-                    .strong()
-                    .color(badge_col),
-            );
-        });
+fn object_icon(ui: &mut egui::Ui, kind: SceneNodeKind, merged: bool, status: Option<cad::Status>, de: bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+    let (icon, color, label) = match kind {
+        SceneNodeKind::PointCloud if merged => (Icon::MergeClouds, ACCENT_CYAN, ["Zusammenführung", "Merged cloud"]),
+        SceneNodeKind::PointCloud => (Icon::CloudPoints, ACCENT_CYAN, ["Punktwolke", "Point cloud"]),
+        SceneNodeKind::Mesh => (Icon::Mesh, STATUS_GREEN, ["Netz", "Mesh"]),
+        SceneNodeKind::CadReference => (Icon::SolidCopy, STATUS_BLUE, ["CAD-Referenz", "CAD reference"]),
+        SceneNodeKind::FittedPrimitive => (Icon::Metrology, STATUS_YELLOW, ["Formelement", "Fitted primitive"]),
+        SceneNodeKind::CrossSection => (Icon::LaserLines, STATUS_YELLOW, ["Schnitt", "Cross section"]),
+    };
+    crate::icons::paint_icon(ui.painter(), rect, icon, color);
+    let name = label[usize::from(!de)];
+    if let Some(status) = status {
+        status.draw(ui, rect);
+        response.on_hover_text(format!("{name} · {}", status.label(de)));
+    } else { response.on_hover_text(name); }
+}
+
+fn type_badge(ui: &mut egui::Ui, icon: Icon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+    crate::icons::paint_icon(ui.painter(), rect, icon, color);
 }
 
 pub(crate) fn feature_row(
     ui: &mut egui::Ui,
     id: egui::Id,
     title: &str,
-    badge: (&str, Color32),
+    badge: (Icon, Color32),
     eye: impl FnOnce(&mut egui::Ui),
     body: impl FnOnce(&mut egui::Ui),
 ) {
@@ -225,7 +240,40 @@ pub(crate) fn feature_row(
     header.body(body);
 }
 
+fn history_blocked(s: &AppStateSnapshot, busy: bool, de: bool) -> Option<&'static str> {
+    let tr = |a, b| if de { a } else { b };
+    if crate::app::capture_active(s) || s.active_job.is_some() {
+        Some(tr(
+            "Aufnahme oder Berechnung läuft.",
+            "Capture or job in progress.",
+        ))
+    } else if busy
+        || s.rebuild_preview.is_some()
+        || s.fusion_preview.is_some()
+        || s.smoothing_preview.is_some()
+        || s.precision_preview.is_some()
+        || s.timeline_preview.is_some()
+    {
+        Some(tr(
+            "Andere Bearbeitung zuerst beenden.",
+            "Finish the other edit first.",
+        ))
+    } else {
+        None
+    }
+}
+
 impl SceneTreePanel {
+    pub(crate) fn cut_open(&self) -> bool {
+        self.cut.is_some() || self.merge.is_some()
+    }
+
+    pub(crate) fn set_cut_context(&mut self, studio: bool, other_editor: bool) {
+        self.hide_cuts = !studio;
+        self.other_editor = other_editor;
+        if !studio { self.cut = None; self.merge = None; }
+    }
+
     pub(crate) fn take_export_request(&mut self, snap: &AppStateSnapshot) -> bool {
         self.export_request.take().is_some_and(|(epoch, id)| {
             epoch == snap.project_epoch && can_request_export(snap, id)
@@ -241,6 +289,8 @@ impl SceneTreePanel {
         scan: Option<&super::scan::ScanPanel>,
     ) {
         let tr = |de_text, en_text| if de { de_text } else { en_text };
+        let show_cuts = scan.is_none() && !self.hide_cuts;
+        let busy = self.other_editor || self.editor.is_some() || crate::paint::open(ui.ctx());
         card(ui, |ui| {
             tree_header(ui, tr("Szene", "Scene"), ctx.snap.scene.len());
 
@@ -267,20 +317,9 @@ impl SceneTreePanel {
                 .max_height(limit)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    for (kind, title) in [
-                        (SceneNodeKind::PointCloud, tr("Punktwolken", "Point clouds")),
-                        (SceneNodeKind::Mesh, tr("Vernetzungen", "Meshes")),
-                        (SceneNodeKind::CadReference, tr("CAD-Referenzen", "CAD references")),
-                        (SceneNodeKind::CrossSection, tr("Schnitte", "Cross sections")),
-                        (SceneNodeKind::FittedPrimitive, tr("Formelemente", "Fitted primitives")),
-                    ] {
-                        let nodes = ctx.snap.scene.iter().filter(|n| n.kind == kind);
-                        let count = nodes.clone().count();
-                        if count == 0 { continue; }
-                        egui::CollapsingHeader::new(format!("{title} ({count})"))
-                            .id_salt((ctx.snap.project_epoch, std::mem::discriminant(&kind))).default_open(true)
-                            .show(ui, |ui| {
-                    for node in nodes {
+                    for node in &ctx.snap.scene {
+                        let recipe = (scan.is_none() && node.kind == SceneNodeKind::Mesh)
+                            .then(|| ctx.snap.parametric.iter().find(|r| r.target == node.id)).flatten();
                         let is_active = ctx.snap.active_node == Some(node.id);
                         let row_fill = if is_active {
                             ACCENT_ACTIVE_BG
@@ -293,8 +332,15 @@ impl SceneTreePanel {
                             Stroke::NONE
                         };
 
-                        let id = ui.make_persistent_id(("scene-node", node.id.0));
-                        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                        let history = (show_cuts && node.kind == SceneNodeKind::PointCloud)
+                            .then(|| ctx.snap.cuts.iter().find(|h| h.target == node.id && !h.steps.is_empty())).flatten();
+                        let merge = (show_cuts && node.kind == SceneNodeKind::PointCloud)
+                            .then(|| ctx.snap.merges.iter().find(|r| r.target == node.id)).flatten();
+                        let id = ui.make_persistent_id(("scene-node", ctx.snap.project_epoch, node.id.0, history.is_some() || merge.is_some()));
+                        let quality = (scan.is_none() && node.kind == SceneNodeKind::Mesh)
+                            .then(|| ctx.snap.overlap_maps.iter().find(|m| m.node == node.id)).flatten();
+                        let original = ctx.snap.cloud_originals.iter().find(|o| o.node == node.id && node.kind == SceneNodeKind::PointCloud);
+                        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, recipe.is_some() || quality.is_some() || history.is_some() || merge.is_some() || original.is_some())
                             .show_header(ui, |ui| {
                         Frame::new()
                             .fill(row_fill)
@@ -334,18 +380,16 @@ impl SceneTreePanel {
                                         ));
                                     }
 
-                                    // Compact colored kind pill
-                                    let (badge, badge_col) = match node.kind {
-                                        SceneNodeKind::PointCloud => ("PTS", ACCENT_CYAN),
-                                        SceneNodeKind::Mesh => ("MSH", STATUS_GREEN),
-                                        SceneNodeKind::CadReference => ("CAD", STATUS_BLUE),
-                                        SceneNodeKind::FittedPrimitive => ("PRM", STATUS_YELLOW),
-                                        SceneNodeKind::CrossSection => ("2D", STATUS_YELLOW),
-                                    };
-                                    type_badge(ui, badge, badge_col);
-
-                                    // Name or inline rename input
-                                    let name_width = (ui.available_width() - 112.0).max(38.0);
+                                    let status = if recipe.is_some_and(|r| !r.enabled) {
+                                        Some(cad::Status::Invalid)
+                                    } else if merge.is_some_and(|r| r.stale)
+                                        || recipe.is_some_and(|r| r.pending_merge.is_some() || ctx.snap.merges.iter().any(|m| m.target == r.source && m.stale))
+                                        || history.is_some_and(|h| h.steps.iter().any(|v| v.enabled && v.registration.as_ref().is_some_and(|f| f.needs_review))) {
+                                        Some(cad::Status::Review)
+                                    } else { None };
+                                    object_icon(ui, node.kind, merge.is_some(), status, de);
+                                    let compact = ui.available_width() < 125.;
+                                    let name_width = (ui.available_width() - if compact { 5. } else { 51. }).max(38.0);
                                     if let Some((rid, buf)) = &mut self.renaming
                                         && *rid == node.id
                                     {
@@ -373,19 +417,21 @@ impl SceneTreePanel {
                                         } else {
                                             TEXT_MUTED
                                         };
-                                        let name_resp = ui
-                                            .add_sized(
-                                                [name_width, 20.0],
-                                                egui::Label::new(
-                                                    RichText::new(&node.name)
-                                                        .size(12.0)
-                                                        .color(name_col),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(format!("{}\n{}", node.name, tr("Klick: isolieren · Rechtsklick: Aktionen", "Click to isolate · Right-click for actions")));
-                                        if name_resp.clicked() {
+                                        let (rect, response) = ui.allocate_exact_size(Vec2::new(name_width, 20.), egui::Sense::click());
+                                        let text = egui::WidgetText::from(RichText::new(&node.name).size(12.).color(name_col))
+                                            .into_galley(ui, Some(egui::TextWrapMode::Truncate), name_width, egui::TextStyle::Body);
+                                        let origin = rect.left_center() - Vec2::new(0., text.size().y * 0.5);
+                                        ui.painter().galley(origin, text, name_col);
+                                        let name_resp = response.on_hover_text(format!("{}\n{}", node.name, if recipe.is_some() {
+                                            tr("Doppelklick: bearbeiten · Rechtsklick: Aktionen", "Double-click to edit · Right-click for actions")
+                                        } else { tr("Klick: isolieren · Rechtsklick: Aktionen", "Click to isolate · Right-click for actions") }));
+                                        if let Some(r) = recipe {
+                                            if name_resp.double_clicked() && !crate::paint::open(ui.ctx()) && rebuild::blocked(ctx.snap, r, de).is_none() {
+                                                self.editor = Some(rebuild::Editor::mesh(ctx.snap, r));
+                                            } else if name_resp.clicked() {
+                                                ctx.commands.push(UiCommand::Scene(SceneCmd::SelectNode(Some(node.id))));
+                                            }
+                                        } else if name_resp.clicked() {
                                             ctx.commands.push(UiCommand::Scene(
                                                 SceneCmd::SelectNode(Some(node.id)),
                                             ));
@@ -406,6 +452,20 @@ impl SceneTreePanel {
                                         let node_visible = node.visible;
                                         let node_kind = node.kind;
                                         name_resp.context_menu(|ui| {
+                                            if let Some(r) = recipe {
+                                                rebuild::menu(ui, ctx.snap, r, &mut self.editor, de);
+                                                ui.separator();
+                                            }
+                                            if node_kind == SceneNodeKind::PointCloud && ctx.snap.cloud_originals.iter().any(|o| o.node == node_id) {
+                                                let enabled = ctx.snap.active_job.is_none() && !crate::app::capture_active(ctx.snap);
+                                                if ui.add_enabled(enabled, egui::Button::new(tr("Klonen", "Clone")))
+                                                    .on_hover_text(tr("Unveränderten Ausgangsstand als Arbeitskopie anlegen und bearbeitete Wolke ausblenden.", "Clone the original and hide the edited cloud."))
+                                                    .on_disabled_hover_text(tr("Aufnahme oder Berechnung läuft.", "Capture or job in progress.")).clicked() {
+                                                    ctx.commands.push(UiCommand::Project(scan_api::ProjectCmd::CloneOriginal { node: node_id, epoch: ctx.snap.project_epoch }));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
                                             ui.label(
                                                 RichText::new(&node_name)
                                                     .strong()
@@ -500,44 +560,11 @@ impl SceneTreePanel {
                                         });
                                     }
 
-                                    // Right-aligned action icons + compact count
+                                    // Keep the count separate from the context menu.
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            if icon_button(
-                                                ui,
-                                                Icon::Trash,
-                                                STATUS_RED,
-                                                tr("Objekt löschen", "Delete node"),
-                                            )
-                                            .clicked()
-                                            {
-                                                ctx.commands.push(UiCommand::Scene(
-                                                    SceneCmd::DeleteNode(node.id),
-                                                ));
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                Icon::Rename,
-                                                TEXT_MUTED,
-                                                tr("Objekt umbenennen", "Rename node"),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.renaming = Some((node.id, node.name.clone()));
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                Icon::Focus,
-                                                TEXT_MUTED,
-                                                tr("Kamera auf Objekt ausrichten", "Frame camera on node"),
-                                            )
-                                            .clicked()
-                                            {
-                                                *ctx.fit_node = Some(node.id);
-                                            }
-
+                                            if compact { return; }
                                             let count = if node.triangle_count > 0 {
                                                 format_count(node.triangle_count)
                                             } else {
@@ -554,25 +581,28 @@ impl SceneTreePanel {
                                     );
                                 });
                             });
-                            }).body(|ui| node_details(ui, ctx.snap, node, ctx.commands));
-                        if node.kind == SceneNodeKind::PointCloud
-                            && let Some(original) = ctx.snap.cloud_originals.iter().find(|o| o.node == node.id) {
-                            ui.push_id(("original", ctx.snap.project_epoch, node.id.0), |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add_space(18.0);
-                                    let name = if original.from_scan { "Original" } else if de { "Ausgangsstand" } else { "Baseline" };
-                                    ui.label(RichText::new(format!("{name} · {} · {}", original.points, if de { "schreibgeschützt" } else { "read-only" })).size(11.0).color(TEXT_MUTED));
-                                    let enabled = ctx.snap.active_job.is_none() && !crate::app::capture_active(ctx.snap);
-                                    if ui.add_enabled(enabled, egui::Button::new(if de { "Klonen" } else { "Clone" }))
-                                        .on_hover_text(if de { "Unveränderten Ausgangsstand als neue aktive Arbeitskopie anlegen; bearbeitete Wolke ausblenden." } else { "Create an active working copy of the unchanged source; hide the edited cloud." })
-                                        .on_disabled_hover_text(if de { "Kein Ausgangsstand verfügbar oder Vorgang läuft." } else { "No source available or an operation is running." }).clicked() {
-                                        ctx.commands.push(UiCommand::Project(scan_api::ProjectCmd::CloneOriginal { node: node.id, epoch: ctx.snap.project_epoch }));
+                            }).body(|ui| {
+                                if let Some(o) = original {
+                                    let name = if o.from_scan { "Original" } else { tr("Ausgangsstand", "Baseline") };
+                                    cad::row(ui, Icon::ReadOnly, &format!("{name} · {} · {}", format_count(o.points), tr("schreibgeschützt", "read-only")), cad::Status::Locked, true, de);
+                                }
+                                if let Some(r) = merge {
+                                    merge::branch(ui, ctx.snap, r, &mut self.merge, busy || self.cut.is_some(), de);
+                                }
+                                if let Some(h) = history {
+                                    cuts::branch(ui, ctx.snap, h, &mut self.cut, busy || self.merge.is_some(), de);
+                                }
+                                if let Some(r) = recipe {
+                                    rebuild::branch(ui, ctx.snap, r, &mut self.editor, de);
+                                    if let Some(index) = crate::paint::tree(ui, ctx.snap, r, de) {
+                                        self.paint_request = Some(index);
                                     }
-                                });
+                                }
+                                if let Some(map) = quality {
+                                    overlap::branch(ui, ctx.snap, map, ctx.commands, de);
+                                }
+                                node_details(ui, ctx.snap, node, ctx.commands, de);
                             });
-                        }
-                    }
-                        });
                     }
                 });
 
@@ -619,5 +649,17 @@ impl SceneTreePanel {
             }
             let _ = Vec2::ZERO;
         });
+        if show_cuts {
+            merge::dialog(ui.ctx(), ctx, &mut self.merge, busy || self.cut.is_some(), de);
+            cuts::dialog(ui.ctx(), ctx, &mut self.cut, busy || self.merge.is_some(), de);
+        } else {
+            self.cut = None;
+            self.merge = None;
+        }
+        if scan.is_none() {
+            rebuild::dialog(ui.ctx(), ctx, &mut self.editor, de);
+        } else {
+            self.editor = None;
+        }
     }
 }

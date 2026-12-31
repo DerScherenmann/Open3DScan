@@ -8,6 +8,9 @@ mod cloud_support;
 mod cold;
 use cold::Chunk;
 mod composite;
+mod face_normals;
+pub use composite::OverlapStats;
+pub use face_normals::{area_face_normals, equal_face_normals};
 pub mod live_adaptive;
 #[cfg(test)]
 #[path = "tsdf/live_adaptive_tests.rs"]
@@ -515,6 +518,9 @@ impl TsdfMesh {
 /// Extracted surface vertices (without triangle indices) for a single `CHUNK_SIZE^3` TSDF chunk.
 #[derive(Debug, Clone, Default)]
 pub struct TsdfChunkSurface {
+    /// Per dual vertex: local cell index plus the three sign-changing outgoing
+    /// edges. Lets display code recover supported faces without a second TSDF pass.
+    pub preview_cells: Vec<u16>,
     pub vertices: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub colors: Vec<[u8; 3]>,
@@ -532,6 +538,13 @@ pub struct TsdfVolume {
     chunks: HashMap<[i32; 3], Chunk>,
     voxel_count: usize,
     dirty_chunks: HashSet<[i32; 3]>,
+}
+
+#[derive(Clone, Copy)]
+enum ReplayModifier<'a> {
+    Frozen(&'a TsdfVolume),
+    Soft { inverse_half_mm: f64 },
+    Radial { inverse_half_squared: f64, support: Option<&'a [f32]> },
 }
 
 // Surface Nets requires all eight samples of the cell containing the hit.
@@ -911,7 +924,171 @@ impl TsdfVolume {
         report: Option<&mut SplatReport>,
     ) -> Result<(), TsdfIntegrationError> {
         self.integrate_frame_inner(points, normals, colors, view_dirs, sigmas_mm,
-            truncation_voxels, weighting, report, false)
+            truncation_voxels, weighting, report, false, None, None, None)
+    }
+
+    /// V2 offline replay: integrate oriented measurements with a metric lateral
+    /// footprint, independently of voxel pitch, view ray and signed-distance band.
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_frame_v2(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        rays: &[[f64; 3]],
+        band_voxels: f32,
+        radius_mm: f32,
+        weighting: &FusionWeighting,
+        report: Option<&mut SplatReport>,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_inner(points, normals, colors, Some(rays), None,
+            band_voxels, weighting, report, false, Some(radius_mm), None, None)
+    }
+
+    /// Smooth normal-distance weighting inside an unchanged metric band. Use a
+    /// positive minimum weight below the smallest contribution during extraction.
+    pub fn integrate_frame_soft(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        rays: &[[f64; 3]],
+        band_voxels: f32,
+        radius_mm: f32,
+        half_voxels: f32,
+    ) -> Result<(), TsdfIntegrationError> {
+        if !(1.0..=8.0).contains(&band_voxels) || !(0.5..=band_voxels).contains(&half_voxels) {
+            return Err(TsdfIntegrationError::InvalidWeighting("invalid soft band"));
+        }
+        let inverse_half_mm = 1. / (f64::from(self.voxel_size_mm) * f64::from(half_voxels));
+        self.integrate_frame_inner(points, normals, None, Some(rays), None,
+            band_voxels, &FusionWeighting::UNIFORM, None, false, Some(radius_mm), None,
+            Some(ReplayModifier::Soft { inverse_half_mm }))
+    }
+
+    /// Experimental distance to the sample, not just its tangent plane.
+    /// Keep the V2 footprint, observation counts and signed metric unchanged.
+    pub fn integrate_frame_radial(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        rays: &[[f64; 3]],
+        band_voxels: f32,
+        radius_mm: f32,
+        half_voxels: f32,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.radial_pass(points, normals, rays, band_voxels, radius_mm, half_voxels, None,
+            None, &FusionWeighting::UNIFORM, None)
+    }
+
+    /// Blend from radial weighting at unsupported hits to uniform at full plane support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_frame_supported(
+        &mut self, points: &[[f64; 3]], normals: &[[f64; 3]], rays: &[[f64; 3]],
+        band_voxels: f32, radius_mm: f32, half_voxels: f32, support: &[f32],
+    ) -> Result<(), TsdfIntegrationError> {
+        self.radial_pass(points, normals, rays, band_voxels, radius_mm, half_voxels, Some(support),
+            None, &FusionWeighting::UNIFORM, None)
+    }
+
+    /// Final replay: one-voxel radial half width, preserving RGB and user weighting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_frame_v2_supported(
+        &mut self, points: &[[f64; 3]], normals: &[[f64; 3]], colors: Option<&[[u8; 3]]>,
+        rays: &[[f64; 3]], band_voxels: f32, radius_mm: f32, weighting: &FusionWeighting,
+        report: Option<&mut SplatReport>, support: &[f32],
+    ) -> Result<(), TsdfIntegrationError> {
+        self.radial_pass(points, normals, rays, band_voxels, radius_mm, 1., Some(support),
+            colors, weighting, report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn radial_pass(
+        &mut self, points: &[[f64; 3]], normals: &[[f64; 3]], rays: &[[f64; 3]],
+        band_voxels: f32, radius_mm: f32, half_voxels: f32, support: Option<&[f32]>,
+        colors: Option<&[[u8; 3]]>, weighting: &FusionWeighting, report: Option<&mut SplatReport>,
+    ) -> Result<(), TsdfIntegrationError> {
+        if support.is_some_and(|s| s.len() != points.len() || s.iter().any(|v| !(0.0..=1.0).contains(v))) {
+            return Err(TsdfIntegrationError::InvalidWeighting("invalid plane support"));
+        }
+        if !(0.5..=8.0).contains(&band_voxels) || !(0.5..=band_voxels.max(1.)).contains(&half_voxels) {
+            return Err(TsdfIntegrationError::InvalidWeighting("invalid radial band"));
+        }
+        let half_mm = f64::from(self.voxel_size_mm) * f64::from(half_voxels);
+        let inverse_half_squared = 1. / half_mm.powi(2);
+        self.integrate_frame_inner(points, normals, colors, Some(rays), None,
+            band_voxels, weighting, report, false, Some(radius_mm), None,
+            Some(ReplayModifier::Radial { inverse_half_squared, support }))
+    }
+
+    /// Experimental second pass over identical samples and footprints (three-cell band).
+    /// The reference affects residuals only, never observation counts or voxel support.
+    pub fn integrate_frame_frozen(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        rays: &[[f64; 3]],
+        prior: &Self,
+        radius_mm: f32,
+        delta_mm: f32,
+    ) -> Result<(), TsdfIntegrationError> {
+        if prior.voxel_count == 0 || prior.voxel_size_mm != self.voxel_size_mm
+            || prior.trunc_dist_mm != 3. * self.voxel_size_mm || delta_mm < 1e-6
+        {
+            return Err(TsdfIntegrationError::InvalidWeighting("invalid frozen pass grid or delta"));
+        }
+        let weighting = FusionWeighting {
+            mode: WeightingMode::Huber { delta_mm },
+            ..FusionWeighting::UNIFORM
+        };
+        self.integrate_frame_inner(points, normals, None, Some(rays), None,
+            3., &weighting, None, false, Some(radius_mm), None, Some(ReplayModifier::Frozen(prior)))
+    }
+
+    /// Experimental offline tangent footprints in mm. One frame, one contribution
+    /// stream: no interpolation points are inserted or counted as observations.
+    pub fn integrate_frame_local(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        rays: &[[f64; 3]],
+        band_voxels: f32,
+        radii_mm: &[f32],
+        weighting: &FusionWeighting,
+    ) -> Result<(), TsdfIntegrationError> {
+        if radii_mm.len() != points.len() {
+            return Err(TsdfIntegrationError::LengthMismatch {
+                field: "radii_mm",
+                expected: points.len(),
+                actual: radii_mm.len(),
+            });
+        }
+        self.integrate_frame_inner(points, normals, None, Some(rays), None,
+            band_voxels, weighting, None, false, None, Some((radii_mm, None)), None)
+    }
+
+    /// Offline uniform replay. Major axis follows the view projected into the
+    /// tangent plane. A frontal view has no such axis: use the smaller disc.
+    pub fn integrate_frame_elliptic(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        rays: &[[f64; 3]],
+        band_voxels: f32,
+        major: &[f32],
+        minor: &[f32],
+    ) -> Result<(), TsdfIntegrationError> {
+        for (field, axes) in [("major", major), ("minor", minor)] {
+            if axes.len() != points.len() {
+                return Err(TsdfIntegrationError::LengthMismatch {
+                    field, expected: points.len(), actual: axes.len(),
+                });
+            }
+        }
+        if minor.iter().zip(major).any(|(&b, &a)| !(0.05..=a).contains(&b)) {
+            return Err(TsdfIntegrationError::InvalidWeighting("invalid minor radius"));
+        }
+        self.integrate_frame_inner(points, normals, None, Some(rays), None,
+            band_voxels, &FusionWeighting::UNIFORM, None, false, None, Some((major, Some(minor))), None)
     }
 
     /// One offline surface, not a series of independent observations. Vary
@@ -924,7 +1101,7 @@ impl TsdfVolume {
         truncation_voxels: f32,
     ) -> Result<(), TsdfIntegrationError> {
         self.integrate_frame_inner(points, normals, colors, None, None,
-            truncation_voxels, &FusionWeighting::UNIFORM, None, true)
+            truncation_voxels, &FusionWeighting::UNIFORM, None, true, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -939,7 +1116,21 @@ impl TsdfVolume {
         weighting: &FusionWeighting,
         mut report: Option<&mut SplatReport>,
         oriented_cloud: bool,
+        radius_mm: Option<f32>,
+        axes: Option<(&[f32], Option<&[f32]>)>,
+        modifier: Option<ReplayModifier<'_>>,
     ) -> Result<(), TsdfIntegrationError> {
+        let frozen = match modifier {
+            Some(ReplayModifier::Frozen(prior)) => Some(prior),
+            _ => None,
+        };
+        let local_mm = axes.map(|(major, _)| major);
+        let minor = axes.and_then(|(_, minor)| minor);
+        if radius_mm.iter().chain(local_mm.unwrap_or_default()).any(|&r| {
+            !(0.05..=1.).contains(&r) || r > self.voxel_size_mm * 8.
+        }) {
+            return Err(TsdfIntegrationError::InvalidWeighting("invalid V2 tangent radius"));
+        }
         let trunc = self.validate_world_integration(
             points,
             normals,
@@ -981,8 +1172,23 @@ impl TsdfVolume {
             {
                 continue;
             }
-            let footprint = footprints.as_ref()
-                .map_or(cloud_support::Footprint::round(vs * 1.25), |r| r[idx]);
+            let mut footprint = footprints.as_ref().map_or_else(
+                || cloud_support::Footprint::round(local_mm.map(|r| r[idx]).or(radius_mm).map_or(vs * 1.25, f64::from)),
+                |r| r[idx],
+            );
+            if let (Some(short), Some(rays)) = (minor, view_dirs) {
+                let b = f64::from(short[idx]);
+                if b < footprint.radius {
+                    let axis = cross(*nw, rays[idx]);
+                    let len = norm(axis);
+                    if len > 1e-10 {
+                        let factor = ((footprint.radius / b).powi(2) - 1.).sqrt();
+                        footprint.along = scale(axis, factor / len);
+                    } else {
+                        footprint.radius = b;
+                    }
+                }
+            }
             let radius = footprint.radius;
             let r_tan2 = radius * radius;
             let reach = if radius > vs * 1.25 { trunc.hypot(radius) } else { trunc };
@@ -1019,7 +1225,7 @@ impl TsdfVolume {
                             continue;
                         }
                         let mut d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
-                        if oriented_cloud {
+                        if oriented_cloud || minor.is_some() {
                             d_perp2 += dot(footprint.along, [vx, vy, vz]).powi(2);
                         }
                         if d_perp2 > r_tan2 && !covers_hit_cell(vs, vx, vy, vz) {
@@ -1049,7 +1255,7 @@ impl TsdfVolume {
                         // are compared to the persisted local estimate in metric units.
                         // Synthetic marker-hole fills never count as a prior
                         // measurement and must not veto an actual observation.
-                        let previous = self.get_voxel(key).filter(|v| !v.synthetic);
+                        let previous = frozen.unwrap_or(self).get_voxel(key).filter(|v| !v.synthetic);
                         let w_robust = match (robust, previous) {
                             (_, None) | (WeightingMode::Uniform, _) => 1.0,
                             (WeightingMode::Huber { delta_mm }, Some(previous)) => {
@@ -1075,6 +1281,17 @@ impl TsdfVolume {
                             )
                         } else {
                             w_robust * sigma_ref2 / scale2
+                        };
+                        let w_i = match modifier {
+                            Some(ReplayModifier::Radial { inverse_half_squared, support }) => {
+                                let s = support.map_or(0., |values| f64::from(values[idx]));
+                                let divisor = 1. + ((vx * vx + dyz2) * inverse_half_squared).powi(2);
+                                w_i * s + w_i * (1. - s) / divisor
+                            }
+                            Some(ReplayModifier::Soft { inverse_half_mm }) => {
+                                w_i / (1. + (signed_d * inverse_half_mm).powi(4))
+                            }
+                            _ => w_i,
                         };
                         if w_i <= f64::EPSILON {
                             if let Some(stats) = report.as_deref_mut() {
@@ -1287,6 +1504,32 @@ impl TsdfVolume {
             method: SurfaceMethod::SurfaceNets,
             edit_mask: None,
         })
+    }
+
+    /// Count default Surface Nets vertices before allocating the global mesh.
+    /// Reuse a single chunk buffer; includes sign changes across chunk boundaries.
+    pub fn surface_net_cell_count(&self) -> usize {
+        self.mesh_cell_count(&ExtractOptions::default(), || false)
+            .expect("non-cancellable count")
+    }
+
+    /// Count before extraction with identical support and edit settings.
+    pub fn mesh_cell_count(
+        &self,
+        opts: &ExtractOptions<'_>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<usize> {
+        let mut scratch = Vec::new();
+        let mut count = 0usize;
+        for &key in self.chunks.keys() {
+            scratch.clear();
+            if cancelled() {
+                return None;
+            }
+            self.extract_chunk_dual_cells(key, opts, &mut scratch);
+            count = count.saturating_add(scratch.len());
+        }
+        Some(count)
     }
 
     /// Full offline extraction: Surface Nets or Dual Contouring (QEF) vertex placement,
@@ -1735,6 +1978,14 @@ impl TsdfVolume {
                         vs,
                         self.trunc_dist_mm,
                     ) {
+                        const { assert!(CHUNK_SIZE == 8) };
+                        let mut cell = lx | (ly << 3) | (lz << 6);
+                        for axis in 0..3 {
+                            if (corners[0].sdf < 0.) != (corners[1 << axis].sdf < 0.) {
+                                cell |= 1 << (9 + axis);
+                            }
+                        }
+                        out.preview_cells.push(cell as u16);
                         out.vertices.push(pos);
                         out.normals.push(nrm);
                         out.colors.push(col);
@@ -1748,8 +1999,8 @@ impl TsdfVolume {
 
     /// Bridge circular holes left by masked retro-reflective markers by fitting a local
     /// signed-distance plane to the surrounding scanned surface ring and filling only
-    /// unobserved (`weight < min_weight`) or previously synthetic voxels inside each marker
-    /// footprint.
+    /// empty or previously synthetic voxels. `min_weight` selects ring support, not
+    /// permission to overwrite weaker measurements inside the marker footprint.
     ///
     /// Returns the number of voxels filled across all markers. Floating markers without
     /// sufficient surrounding surface coverage are left untouched.
@@ -1876,7 +2127,9 @@ impl TsdfVolume {
             let inner_r = (marker.inner_diameter_mm * 0.5).clamp(1.0, 6.0);
             let outer_r = inner_r * (5.0 / 3.0);
             let hole_r = (outer_r + 1.5 * vs).max(inner_r + 2.0 * vs);
-            let sample_r_min = inner_r * 0.85;
+            // The reflective dot and its printed border can both have real returns.
+            // Never use the sticker itself as evidence for the surface beneath it.
+            let sample_r_min = outer_r;
             let sample_r_max = hole_r + (3.0 * vs).max(2.5);
             let search_h = (trunc * 1.5 + 1.5).max(3.5);
             let clear_r = hole_r + trunc + vs;
@@ -2132,7 +2385,6 @@ impl TsdfVolume {
             ];
             let avg_res = (res_sum / w_sum).clamp(0.0, 1.0) as f32;
             let fill_weight = min_weight.max(2.0);
-            let min_frames = min_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
             let p0 = sub(marker.center_mm, scale(n_fit, d_fit));
 
             // Remove any previously written synthetic voxels from an older orientation/position.
@@ -2149,9 +2401,7 @@ impl TsdfVolume {
                     for ix in fmin[0]..=fmax[0] {
                         let key = [ix, iy, iz];
                         let existing = self.get_voxel(key);
-                        if existing.is_some_and(|v| {
-                            !v.synthetic && v.weight >= min_weight && v.obs_frames >= min_frames
-                        }) {
+                        if existing.is_some_and(|v| !v.synthetic && v.weight > 0.0) {
                             continue;
                         }
                         let vc = [
@@ -2572,6 +2822,45 @@ fn extract_cell_vertex(
     ))
 }
 
+#[test]
+#[ignore = "diagnostic: measure live surface row spacing without camera noise"]
+fn audit_tilted_cell_rows() {
+    let pitch = 0.5_f32;
+    for slope in [0_f32, 0.05, 0.1, 0.2] {
+        let mut row = Vec::new();
+        let mut max_err = 0_f32;
+        for x in 0..100 {
+            for y in -2..24 {
+                let corners = std::array::from_fn(|i| {
+                    let px = (x as f32 + (i & 1) as f32 + 0.5) * pitch;
+                    let py = (y as f32 + ((i >> 1) & 1) as f32 + 0.5) * pitch;
+                    Voxel {
+                        sdf: (py - 0.017 - slope * px) / (1. + slope * slope).sqrt(),
+                        ..Default::default()
+                    }
+                });
+                if let Some((p, _, _, _)) = extract_cell_vertex(x, y, 0, &corners, pitch, 1.) {
+                    row.push(p[0]);
+                    max_err = max_err.max((p[1] - 0.017 - slope * p[0]).abs());
+                }
+            }
+        }
+        row.sort_by(f32::total_cmp);
+        let narrow: Vec<_> = row
+            .windows(2)
+            .filter(|w| w[1] - w[0] < 0.3)
+            .map(|w| 0.5 * (w[0] + w[1]))
+            .collect();
+        eprintln!(
+            "slope={slope} rows={} narrow={} first={:?} max_height_error={max_err}",
+            row.len(),
+            narrow.len(),
+            &narrow[..narrow.len().min(5)]
+        );
+        assert!(!row.is_empty() && max_err < 0.00001);
+    }
+}
+
 fn tangent_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let ref_axis = if n[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
@@ -2625,6 +2914,79 @@ mod tests {
             Err(TsdfIntegrationError::InvalidSigma { index: 0 })
         ));
         assert_eq!(volume.voxel_count(), 0);
+    }
+
+    #[test]
+    fn soft_band_preserves_voxels_and_metric_distance() {
+        let p = [[0.05, 0.05, 0.05]];
+        let n = [[0., 0., 1.]];
+        let mut plain = TsdfVolume::new(0.1);
+        plain.integrate_frame_v2(&p, &n, None, &n, 3., 0.15, &FusionWeighting::UNIFORM, None).unwrap();
+        let mut soft = TsdfVolume::new(0.1);
+        for half in [0., f32::NAN, 4.] {
+            assert!(soft.integrate_frame_soft(&p, &n, &n, 3., 0.15, half).is_err());
+        }
+        assert_eq!(soft.voxel_count(), 0);
+        soft.integrate_frame_soft(&p, &n, &n, 3., 0.15, 1.).unwrap();
+        assert_eq!(soft.voxel_count(), plain.voxel_count());
+        let mut radial = TsdfVolume::new(0.1);
+        radial.integrate_frame_radial(&p, &n, &n, 3., 0.15, 1.).unwrap();
+        assert_eq!(radial.voxel_count(), plain.voxel_count());
+        let mut adaptive = TsdfVolume::new(0.1);
+        for invalid in [&[][..], &[f32::NAN], &[-0.1], &[1.1]] {
+            assert!(adaptive.integrate_frame_supported(&p, &n, &n, 3., 0.15, 1., invalid).is_err());
+        }
+        assert_eq!(adaptive.voxel_count(), 0);
+        for (support, expected) in [(0., 0.2), (0.5, 0.6), (1., 1.)] {
+            let mut mixed = TsdfVolume::new(0.1);
+            mixed.integrate_frame_supported(&p, &n, &n, 3., 0.15, 1., &[support]).unwrap();
+            assert_eq!(mixed.voxel_count(), plain.voxel_count());
+            assert!((mixed.get_voxel([1, 0, 1]).unwrap().weight - expected).abs() < 1e-5);
+            let mut final_pass = TsdfVolume::new(0.1);
+            let mut stats = SplatReport::default();
+            final_pass.integrate_frame_v2_supported(
+                &p, &n, Some(&[[31, 52, 73]]), &n, 3., 0.15,
+                &FusionWeighting::UNIFORM, Some(&mut stats), &[support],
+            ).unwrap();
+            let hit = final_pass.get_voxel([1, 0, 1]).unwrap();
+            assert_eq!(hit.weight, mixed.get_voxel([1, 0, 1]).unwrap().weight);
+            assert_eq!(hit.obs_frames, 1);
+            assert_eq!(hit.rgb, [31., 52., 73.]);
+            assert_eq!(stats.accepted as usize, plain.voxel_count());
+            assert_eq!(stats.rejected, 0);
+        }
+        for (key, weight) in [([1, 0, 0], 0.5), ([0, 0, 1], 0.5), ([1, 0, 1], 0.2)] {
+            let v = radial.get_voxel(key).unwrap();
+            assert!((v.weight - weight).abs() < 1e-5);
+            assert_eq!(v.sdf, plain.get_voxel(key).unwrap().sdf);
+        }
+        for (z, weight) in [(0, 1.), (1, 0.5), (-1, 0.5), (2, 1. / 17.)] {
+            let v = soft.get_voxel([0, 0, z]).unwrap();
+            assert!((v.weight - weight).abs() < 1e-5);
+            assert_eq!(v.sdf, plain.get_voxel([0, 0, z]).unwrap().sdf);
+            assert_eq!(v.obs_frames, 1);
+        }
+    }
+
+    #[test]
+    fn frozen_huber_uses_the_same_reference_for_every_hit() {
+        let mut prior = TsdfVolume::new(0.1);
+        let n = [[0., 0., 1.]];
+        let p = [[0.05, 0.05, 0.05]];
+        prior.integrate_frame_v2(&p, &n, None, &n, 3., 0.15, &FusionWeighting::UNIFORM, None).unwrap();
+        for zs in [[0.25, 0.05], [0.05, 0.25]] {
+            let mut out = TsdfVolume::new(0.1);
+            for z in zs {
+                out.integrate_frame_frozen(&[[0.05, 0.05, z]], &n, &n, &prior, 0.15, 0.05).unwrap();
+            }
+            let v = out.get_voxel([0; 3]).unwrap();
+            assert!((v.weight - 1.25).abs() < 1e-5);
+            assert!((v.sdf * 0.3 + 0.04).abs() < 1e-5);
+            assert_eq!(v.obs_frames, 2);
+        }
+        let mut bad = TsdfVolume::new(0.2);
+        assert!(bad.integrate_frame_frozen(&p, &n, &n, &prior, 0.15, 0.05).is_err());
+        assert_eq!(bad.voxel_count(), 0);
     }
 
     #[test]
@@ -2903,6 +3265,53 @@ mod saturation_tests {
             q12 > q1 + 0.5,
             "expected quality growth: q1={q1}, q12={q12}"
         );
+    }
+
+    #[test]
+    fn marker_fill_requires_external_support_and_preserves_weak_measurements() {
+        let marker = MarkerHole {
+            center_mm: [0.; 3],
+            normal: [0., 0., 1.],
+            inner_diameter_mm: 6.,
+        };
+        for external in [false, true] {
+            let mut vol = TsdfVolume::new(0.25);
+            for x in -30..30 {
+                for y in -30..30 {
+                    let r = (x as f64 + 0.5).hypot(y as f64 + 0.5) * 0.25;
+                    if !(if external { 5.5..7.0 } else { 3.0..4.5 }).contains(&r) {
+                        continue;
+                    }
+                    for z in -2..2 {
+                        vol.insert_voxel(
+                            [x, y, z],
+                            Voxel {
+                                sdf: (z as f32 + 0.5) * 0.25 / vol.trunc_dist_mm,
+                                weight: 3.,
+                                obs_frames: 3,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            vol.insert_voxel(
+                [0; 3],
+                Voxel {
+                    sdf: -0.25,
+                    weight: 0.5,
+                    obs_frames: 1,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                vol.fill_marker_holes(std::slice::from_ref(&marker), 2.) > 0,
+                external
+            );
+            let weak = vol.get_voxel([0; 3]).unwrap();
+            assert!(!weak.synthetic);
+            assert_eq!((weak.sdf, weak.weight, weak.obs_frames), (-0.25, 0.5, 1));
+        }
     }
 
     #[test]
@@ -3258,6 +3667,24 @@ mod saturation_tests {
         assert!(vol.get_voxel([10, 0, 0]).is_none());
         assert!(vol.get_voxel([0, 0, 0]).is_some());
         assert!(vol.get_voxel([5, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn projected_disc_expands_only_along_view_tangent() {
+        let p = [[0.05; 3]];
+        let n = [[0., 0., 1.]];
+        let mut vol = TsdfVolume::new(0.1);
+        let ray = [[0.8, 0., 0.6]];
+        for bad in [&[][..], &[0.5], &[f32::NAN]] {
+            assert!(vol.integrate_frame_elliptic(&p, &n, &ray, 3., &[0.4], bad).is_err());
+            assert_eq!(vol.voxel_count(), 0);
+        }
+        vol.integrate_frame_elliptic(&p, &n, &ray, 3., &[0.4], &[0.24]).unwrap();
+        assert!(vol.get_voxel([3, 0, 0]).is_some());
+        assert!(vol.get_voxel([0, 3, 0]).is_none());
+        assert!(vol.get_voxel([0, 2, 0]).is_some());
+        assert!(vol.get_voxel([0, 0, 4]).is_none());
+        assert!(vol.get_voxel([3, 2, 0]).is_none());
     }
 
     #[test]

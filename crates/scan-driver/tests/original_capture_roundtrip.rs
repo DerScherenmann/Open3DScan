@@ -1,8 +1,12 @@
 //! Offline wire fixtures exercising the production raw container and decoders.
 //! Including the std-only container avoids a driver -> scan-io runtime dependency.
+// Resolve child modules as in scan-io (a path on the .rs file changes their base).
 #[allow(dead_code)]
-#[path = "../../scan-io/src/raw_recording.rs"]
-mod raw_recording;
+#[path = "../../scan-io/src"]
+pub mod io_source {
+    pub mod raw_recording;
+}
+use io_source::raw_recording;
 
 use raw_recording::{CaptureTiming, RawReader, RawRecord, RawWriter, StreamKind};
 use scan_driver::transport::{hid::ImuSample, rle::decode_mjpg_gray, texture::yuyv_to_rgb8};
@@ -66,6 +70,7 @@ fn original_rle_jpeg_yuyv_and_ten_sample_hid_roundtrip_without_transcoding() {
                     host_receipt_us: 2_000_100 + index as i64 * 1_000,
                     transport_timestamp_us: 2_000_000 + index as i64 * 1_000,
                     transport_flags: 0x2000,
+                    uvc_pts: None,
                 }
                 .to_record();
                 writer.write_record(&timing).unwrap();

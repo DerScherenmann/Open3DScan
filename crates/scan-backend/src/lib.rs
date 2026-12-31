@@ -5,6 +5,7 @@
 
 pub mod auto_exposure;
 pub mod benchmark_worker;
+pub mod board_qr;
 mod capture_session;
 pub mod calibration_worker;
 mod fusion_worker;

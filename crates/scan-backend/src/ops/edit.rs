@@ -37,6 +37,11 @@ fn commit_filter<'a>(
     &store.clouds[&target]
 }
 
+fn floor_up(state: &AppStateSnapshot, target: scan_api::SceneNodeId) -> [f64; 3] {
+    state.scene.iter().find(|node| node.id == target)
+        .map_or([0., 0., 1.], |node| node.floor_up_local().map(f64::from))
+}
+
 pub(super) fn handle_point_edit_cmd(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
@@ -97,7 +102,7 @@ pub(super) fn handle_point_edit_cmd(
                 }
                 EditCmd::AutoRemoveFloor { distance_mm, .. } => {
                     let Some((_, keep)) =
-                        editing::remove_dominant_plane(&pts(), distance_mm.max(0.2) as f64, 120)
+                        editing::remove_floor_plane(&pts(), distance_mm.max(0.2) as f64, 120, floor_up(state, target))
                     else {
                         return Ok(());
                     };
@@ -172,7 +177,33 @@ pub(super) fn handle_point_edit_cmd(
                     }
                 })
                 .collect();
+            let history = if matches!(*command, EditCmd::AutoRemoveFloor { .. } | EditCmd::RemoveFloorPlane { .. }) {
+                let mut removed = vec![false; buf.positions.len()];
+                for (&index, retained) in selected.iter().zip(retain) {
+                    removed[index] = !retained;
+                }
+                super::cuts::prepare_mask(store, state, target, &removed)
+            } else {
+                None
+            };
             commit_filter(store, state, events, target, &keep, true);
+            if let Some(history) = history {
+                super::cuts::bind(store, state, history);
+            }
+        }
+        EditCmd::SelectBody { target, epoch, revision, seed, gap_mm, additive, deselect } => {
+            let buf = store.clouds.get(&target).ok_or("Missing cloud")?;
+            if state.project_epoch != epoch || state.active_node != Some(target)
+                || buf.revision != revision
+                || !state.scene.iter().any(|n| n.id == target && n.visible && !n.locked)
+            {
+                return Err("Punktwolke geändert / Point cloud changed".into());
+            }
+            let indices = editing::connected_body(&buf.positions, seed, gap_mm)
+                .ok_or("Ungültiger Startpunkt oder Abstand / Invalid seed or gap")?;
+            return handle_point_edit_cmd(store, state, events, EditCmd::SelectPoints {
+                target, indices, additive, deselect,
+            });
         }
         EditCmd::SelectPoints {
             target,
@@ -278,13 +309,26 @@ pub(super) fn handle_point_edit_cmd(
                 .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                 .collect();
             let before = pts64.len();
-            if let Some((_plane, keep)) =
-                editing::remove_dominant_plane(&pts64, distance_mm.max(0.2) as f64, 120)
+            if let Some((plane, keep)) =
+                editing::remove_floor_plane(&pts64, distance_mm.max(0.2) as f64, 120, floor_up(state, target))
             {
                 if keep.len() == buf_arc.positions.len() && !buf_arc.selected.iter().any(|&s| s) {
                     return Ok(());
                 }
-                let buf = commit_filter(store, state, events, target, &keep, false);
+                // Freeze the fitted plane, not the RANSAC search. Only record a
+                // reduced-precision plane if it preserves every boundary decision.
+                let plane_normal = [plane[0] as f32, plane[1] as f32, plane[2] as f32];
+                let plane_d = plane[3] as f32;
+                let tolerance = distance_mm.max(0.2);
+                let history = super::cuts::prepare(store, state, &EditCmd::RemoveFloorPlane {
+                    target, plane_normal, plane_d, distance_mm: tolerance, remove_below: false,
+                }).filter(|_| editing::remove_plane(&pts64, plane_normal.map(f64::from),
+                    plane_d.into(), tolerance.into(), false) == keep);
+                commit_filter(store, state, events, target, &keep, false);
+                if let Some(h) = history {
+                    super::cuts::bind(store, state, h);
+                }
+                let buf = &store.clouds[&target];
                 push_log(
                     state,
                     events,
@@ -574,9 +618,13 @@ pub(super) fn handle_point_edit_cmd(
                 );
             }
         }
+        EditCmd::ReviseCut { epoch, history, index, step } => {
+            return super::cuts::revise(store, state, events, epoch, history, index, step);
+        }
         EditCmd::AlignToCoordSystem { .. }
         | EditCmd::AlignScans { .. }
         | EditCmd::AlignPairByPoints { .. }
+        | EditCmd::RebuildMerge { .. }
         | EditCmd::MergeCloudInputs { .. }
         | EditCmd::MergeScans { .. } => unreachable!("routed to align module"),
     }

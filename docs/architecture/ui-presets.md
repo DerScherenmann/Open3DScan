@@ -27,4 +27,10 @@ When changing the library, lock the stable sidecar, reread the current file unde
 
 ## Different lifetimes
 
+**Scan settings / Scan-Einstellungen** opens a Scan-only modal from Capture profile or Scan presets. Start with the current snapshot. The gallery and expert editor share one draft. Tile selection, image selection and saving a new tile never start or configure a scan. Apply sends the settings for the next scan. Escape or Cancel drops the draft but does not undo an explicit save. Dismiss on device or project change and on capture; suppress application shortcuts and cancel physical start permission while open.
+
+Store portable choices in the existing `open3dscan/scan_presets.ini` under the user configuration root. `capture_v1` holds profile, mode, tracking, marker policy, color, white LEDs, line mask, marker light, hybrid assistance and optional live bounds/manual flag. Never store marker coordinates or scanner identifiers. A legacy preset retains the current acquisition options and supplies its fixed live pitch. The built-in turntable tile selects Hybrid only with at least four reference markers; otherwise it starts local. Never silently downgrade a saved reference requirement. `thumbnail` is the optional 160 × 80 RGB preview encoded in hex, not the original path. Save edits under a distinct name.
+
+The five bars are ordinal guidance, not calibrated accuracy. Show the actual live and mesh settings alongside them. Below 0.10 mm flag the experimental range separately. Keep the two columns independently scrollable and the footer reachable at 960 × 620. Regression: `cargo test -p scan-app scan_gallery` plus a mock save, restart, apply and reopen.
+
 An inspector draft is temporary and tool-specific, even if tools share panel fields. Cancel restores the starting values; a named preset survives reopening. Existing Scan profiles use `ScanPreset` and `PresetStore` in [the Scan preset module](../../crates/scan-app/src/panels/presets.rs). Device settings remain separate. Do not interpret a profile as a workspace snapshot or use it to bypass the [Scan boundary](ui-workspaces.md).

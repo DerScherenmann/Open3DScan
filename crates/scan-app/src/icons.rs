@@ -32,6 +32,15 @@ pub enum Icon {
     Metrology,
     Export,
     // Scene & actions
+    BodySelect,
+    CloudPoints,
+    Trim,
+    Axes,
+    Filter,
+    ReadOnly,
+    MergeClouds,
+    DatumPlane,
+    Cylinder,
     Eye,
     EyeOff,
     Focus,
@@ -50,6 +59,7 @@ pub enum Icon {
     BoxSelect,
     LassoSelect,
     BrushSelect,
+    PaintRegion,
     Grid,
     Markers,
     LaserLines,
@@ -174,6 +184,61 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 st,
             ));
             painter.line_segment([pt(0.2, 0.12), pt(0.2, 0.9)], st);
+        }
+        Icon::DatumPlane => {
+            painter.add(egui::Shape::closed_line(vec![pt(-0.95, 0.55), pt(-0.4, -0.55),
+                pt(0.95, -0.55), pt(0.4, 0.55)], st));
+        }
+        Icon::Cylinder => {
+            for y in [-0.6, 0.6] {
+                painter.add(egui::Shape::closed_line((0..20).map(|i| {
+                    let a = std::f32::consts::TAU * i as f32 / 20.;
+                    pt(0.7 * a.cos(), y + 0.3 * a.sin())
+                }).collect(), st));
+            }
+            for x in [-0.7, 0.7] {
+                painter.line_segment([pt(x, -0.6), pt(x, 0.6)], st);
+            }
+        }
+        Icon::Trim => {
+            for k in [-1.,1.] {
+                painter.circle_stroke(pt(-0.57,0.5*k), r*0.29, st);
+                painter.line_segment([pt(-0.35,0.31*k),pt(0.9,-0.65*k)],st);
+            }
+        }
+        Icon::Axes => {
+            for (x,y) in [(0.,-0.95),(-0.85,0.65),(0.85,0.4)] {
+                painter.line_segment([c,pt(x,y)],st);
+                painter.circle_filled(pt(x,y),r*0.16,color);
+            }
+        }
+        Icon::Filter => {
+            painter.add(egui::Shape::closed_line(vec![pt(-0.9,-0.75),pt(0.9,-0.75),pt(0.18,0.1),pt(0.18,0.7),pt(-0.18,0.9),pt(-0.18,0.1)],st));
+        }
+        Icon::ReadOnly => {
+            painter.rect_stroke(Rect::from_min_max(pt(-0.68,-0.12),pt(0.68,0.86)),2.,st,egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(vec![pt(-0.4,-0.15),pt(-0.4,-0.62),pt(-0.23,-0.84),pt(0.23,-0.84),pt(0.4,-0.62),pt(0.4,-0.15)],st));
+        }
+        Icon::MergeClouds => {
+            for k in [-1.,1.] {
+                painter.circle_stroke(pt(0.35*k,0.),r*0.62,st);
+                for y in [-0.2,0.2] { painter.circle_filled(pt(0.54*k,y),r*0.11,color); }
+            }
+        }
+        Icon::BodySelect => {
+            let chain = [pt(-0.82, 0.35), pt(-0.32, -0.5), pt(0.23, 0.42), pt(0.8, -0.26)];
+            for pair in chain.windows(2) {
+                painter.line_segment([pair[0], pair[1]], st);
+            }
+            for p in chain {
+                painter.circle_filled(p, r * 0.19, color);
+            }
+        }
+        Icon::CloudPoints => {
+            for (x, y) in [(-0.8, 0.), (-0.5, -0.55), (0., -0.85), (0.62, -0.53),
+                (-0.15, -0.08), (0.79, 0.1), (0.3, 0.34), (-0.6, 0.59), (0., 0.86)] {
+                painter.circle_filled(pt(x, y), r * 0.16, color);
+            }
         }
         Icon::Mesh => {
             // Triangulated hexagon / wireframe diamond
@@ -364,6 +429,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::LassoSelect => {
             painter.circle_stroke(pt(0.0, -0.1), r * 0.65, st);
             painter.line_segment([pt(0.25, 0.48), pt(0.65, 0.85)], st);
+        }
+        Icon::PaintRegion => {
+            painter.line_segment([pt(-0.15, 0.15), pt(0.75, -0.75)], Stroke::new(r * 0.38, color));
+            painter.circle_filled(pt(-0.45, 0.45), r * 0.32, color);
+            painter.line_segment([pt(-0.86, 0.76), pt(0.62, 0.76)], st);
         }
         Icon::BrushSelect => {
             painter.circle_stroke(c, r * 0.7, st);

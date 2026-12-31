@@ -221,7 +221,7 @@ impl LiveScannerBackend {
         self.marker_map_preloaded = true;
         self.resuming = true;
         self.gravity_locked = true;
-        self.gravity_rot = Pose3::identity().r;
+        self.gravity_rot = Z_UP;
         self.world_origin_mm = Some([0.; 3]);
         self.scan_start_rot = Some(Pose3::identity().r);
         let cloud = &self.store.clouds[&p.id];
@@ -236,7 +236,7 @@ impl LiveScannerBackend {
         }
         let binding = p.log.lock().unwrap().binding;
         let excluded: Vec<_> = self.store.exclusions(p.id, &binding).into_iter()
-            .map(|[x, y, z]| [x, -y, -z]).collect();
+            .map(super::scan_markers::optical).collect();
         self.marker_map.exclude_positions(&excluded);
         self.state.markers = cloud.markers.clone();
         self.state.device.total_points = cloud.positions.len();

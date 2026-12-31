@@ -15,7 +15,7 @@ impl TrimSchedule {
                 MeshCmd::SetResolution { .. } | MeshCmd::DetachPrecision { .. }
             ),
             UiCommand::Project(p) => !matches!(p, ProjectCmd::EstimateProject { .. }),
-            UiCommand::Edit(EditCmd::MergeScans { .. } | EditCmd::MergeCloudInputs { .. })
+            UiCommand::Edit(EditCmd::MergeScans { .. } | EditCmd::MergeCloudInputs { .. } | EditCmd::RebuildMerge { .. })
             | UiCommand::Capture(CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. })
             | UiCommand::Scene(SceneCmd::DeleteNode(_)) => true,
             _ => false,

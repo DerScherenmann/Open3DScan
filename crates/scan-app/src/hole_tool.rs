@@ -298,7 +298,6 @@ impl HoleTool {
             .interact_pointer_pos()
             .filter(|_| response.clicked_by(egui::PointerButton::Primary));
         let mut nearest = None;
-        let eye = camera.eye();
         let project =
             |p| project_to_screen(camera, rect, aspect, transform_point(node.transform, p));
         for (i, rim) in rims
@@ -324,7 +323,7 @@ impl HoleTool {
                     let d = cursor.distance(pa.lerp(pb, t));
                     let at = std::array::from_fn(|k| a[k] + t * (b[k] - a[k]));
                     let world = transform_point(node.transform, at);
-                    let depth = (0..3).map(|k| (world[k] - eye[k]).powi(2)).sum::<f32>();
+                    let depth = camera.pick_depth_squared(world);
                     let candidate = (d, depth, i);
                     if d <= 9.0 && nearest.is_none_or(|old| nearer(candidate, old)) {
                         nearest = Some(candidate);

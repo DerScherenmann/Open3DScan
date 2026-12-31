@@ -4,6 +4,14 @@ use egui::Ui;
 pub fn navigation(ui: &mut Ui, c: &mut Controls, de: bool) {
     let t = |g, e| if de { g } else { e };
     let n = &mut c.navigation;
+    ui.label(t("Projektion", "Projection"));
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut n.orthographic, false, t("Perspektivisch", "Perspective"));
+        ui.selectable_value(&mut n.orthographic, true, t("Orthogonal", "Orthographic"));
+    });
+    ui.weak(t("Orthogonal: Die Größe in der Ansicht ist unabhängig vom Abstand.",
+              "Orthographic: The view scale is independent of depth."));
+    ui.add_space(10.0);
     ui.label(t("Voreinstellungen", "Presets"));
     ui.horizontal_wrapped(|ui| {
         for (name, orbit, pan) in [
@@ -24,6 +32,7 @@ pub fn navigation(ui: &mut Ui, c: &mut Controls, de: bool) {
                     orbit,
                     pan,
                     zoom: 1.0,
+                    orthographic: n.orthographic,
                 };
             }
         }

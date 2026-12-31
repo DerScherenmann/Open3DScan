@@ -1226,6 +1226,1405 @@ fn archive_integrity_failed_save_and_export_preserve_existing_destinations() {
     }
 }
 
+#[test]
+fn revise_orientation_replays_plane_and_volume_after_open() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = vec![];
+    let id = plane(&mut store, &mut state);
+    store.retain_original(&mut state, id, true);
+    let original = store.clouds[&id].clone();
+    let action = scan_api::CoordAlignAction::Transform {
+        rot_deg: [0., 0., 90.],
+        translate_mm: [3., 0., 0.],
+    };
+    for cmd in [
+        EditCmd::AlignToCoordSystem { target: id, action },
+        EditCmd::RemoveFloorPlane {
+            target: id,
+            plane_normal: [1., 0., 0.],
+            plane_d: 0.,
+            distance_mm: 0.1,
+            remove_below: true,
+        },
+    ] {
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+    }
+    assert_eq!(state.cuts.len(), 1);
+    assert_eq!(state.cuts[0].steps.len(), 2);
+    let path = std::env::temp_dir().join(format!("orientation-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    state.cuts.clear();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(path);
+    let history = state.cuts[0].clone();
+    let mut step = history.steps[0].clone();
+    step.enabled = false;
+    let cmd = EditCmd::ReviseCut {
+        epoch: state.project_epoch,
+        history,
+        index: 0,
+        step,
+    };
+    handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+    let expected: Vec<_> = original
+        .positions
+        .iter()
+        .copied()
+        .filter(|p| p[0] > 0.1)
+        .collect();
+    assert_eq!(store.clouds[&id].positions, expected);
+    let fields = store.shared_sources(id);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].owners, expected);
+    assert_eq!(fields[0].support, expected);
+    let p = fields[0].pose.transform_point([1., 2., 3.]);
+    assert!(
+        p.into_iter()
+            .zip([1., 2., 3.])
+            .all(|(a, b)| (a - b).abs() < 1e-5)
+    );
+    for (index, enabled) in [(1, false), (0, true)] {
+        let history = state.cuts[0].clone();
+        let mut step = history.steps[index].clone();
+        step.enabled = enabled;
+        let cmd = EditCmd::ReviseCut {
+            epoch: state.project_epoch,
+            history,
+            index,
+            step,
+        };
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+    }
+    let restored = store.shared_sources(id);
+    assert_eq!(restored[0].support, original.positions);
+    assert_eq!(restored[0].owners, store.clouds[&id].positions);
+    assert_ne!(restored[0].owners, original.positions);
+    for (&point, &owner) in restored[0].support.iter().zip(&restored[0].owners) {
+        assert_eq!(
+            restored[0]
+                .pose
+                .transform_point(point.map(f64::from))
+                .map(|v| v as f32),
+            owner
+        );
+    }
+}
+
+#[test]
+fn auto_registration_rejects_tiny_overlap_even_with_zero_plane_error() {
+    for reverse in [false, true] {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = vec![];
+        let a = plane(&mut store, &mut state);
+        let b = plane(&mut store, &mut state);
+        let c = plane(&mut store, &mut state);
+        let cloud = Arc::make_mut(store.clouds.get_mut(&c).unwrap());
+        let count = cloud.positions.len();
+        for p in &mut cloud.positions[count / 20..] {
+            p[0] += 150.;
+        }
+        let before = [a, b, c].map(|id| store.clouds[&id].clone());
+        let sources = if reverse { vec![c, b] } else { vec![a, b, c] };
+        let cmd = EditCmd::AlignScans {
+            sources,
+            method: scan_api::AlignMethod::AutoFeature,
+        };
+        let err = handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap_err();
+        assert!(err.contains("Pair Align") && err.contains('%'), "{err}");
+        for (id, old) in [a, b, c].into_iter().zip(before) {
+            assert!(Arc::ptr_eq(&old, &store.clouds[&id]));
+        }
+        assert!(events.is_empty() && !state.can_undo);
+    }
+}
+
+#[test]
+fn auto_registration_reports_both_directions_for_matching_clouds() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let a = plane_with_ripple(&mut store, &mut state, 0.3);
+    let b = plane_with_ripple(&mut store, &mut state, 0.3);
+    store.retain_original(&mut state, b, true);
+    let cmd = EditCmd::AlignScans {
+        sources: vec![a, b],
+        method: scan_api::AlignMethod::GlobalBundleRefine,
+    };
+    handle_edit_cmd(&mut store, &mut state, &mut vec![], cmd).unwrap();
+    assert!(state.logs.iter().any(|entry| entry.message.contains("100.0% / 100.0%")));
+    assert_eq!(state.cuts.len(), 1);
+    let fit = state.cuts[0].steps[0].registration.as_ref().unwrap();
+    assert_eq!(fit.reference, a);
+    assert_eq!(fit.method, scan_api::AlignMethod::GlobalBundleRefine);
+    assert!(store.undo(&mut state, &mut vec![]));
+    assert!(state.cuts.is_empty());
+    assert!(store.redo(&mut state, &mut vec![]));
+    assert_eq!(state.cuts[0].target, b);
+}
+
+#[test]
+fn registration_history_survives_reload_and_preserves_cut() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = vec![];
+    let reference = plane(&mut store, &mut state);
+    let moving = plane(&mut store, &mut state);
+    store.retain_original(&mut state, moving, true);
+    let cut = EditCmd::RemoveFloorPlane {
+        target: moving, plane_normal: [1., 0., 0.], plane_d: 0.,
+        distance_mm: 0.1, remove_below: true,
+    };
+    handle_edit_cmd(&mut store, &mut state, &mut events, cut).unwrap();
+    let trimmed = store.clouds[&moving].positions.clone();
+    let cmd = EditCmd::AlignPairByPoints {
+        reference, moving, refine_icp: false,
+        pairs: vec![([5.,0.,0.],[0.,0.,0.]), ([6.,0.,0.],[1.,0.,0.]), ([5.,2.,0.],[0.,2.,0.])],
+    };
+    handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+    assert_eq!(state.cuts[0].steps.len(), 2);
+    let aligned = store.clouds[&moving].positions.clone();
+    assert_ne!(trimmed, aligned);
+    let path = std::env::temp_dir().join(format!("registration-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::SaveProject(path.clone())).unwrap();
+    handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::OpenProject(path.clone())).unwrap();
+    let _ = std::fs::remove_file(path);
+    for enabled in [false, true] {
+        let history = state.cuts[0].clone();
+        let mut step = history.steps[1].clone();
+        step.enabled = enabled;
+        step.orientation = Some(scan_api::CoordAlignAction::Transform {
+            rot_deg: [0.;3], translate_mm: [0.,2.,0.],
+        });
+        let cmd = EditCmd::ReviseCut {epoch: state.project_epoch, history, index: 1, step};
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        let points = &store.clouds[&moving].positions;
+        if enabled {
+            assert!(points.iter().zip(&aligned).all(|(p,q)| (p[1]-q[1]-2.).abs()<1e-5 && p[0]==q[0]));
+        } else {
+            assert_eq!(points, &trimmed);
+        }
+    }
+}
+
+#[test]
+fn registration_dependency_marks_chain_not_siblings_and_survives_reload() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = vec![];
+    let [a,b,c,d] = std::array::from_fn(|_| {
+        let id = plane(&mut store, &mut state);
+        store.retain_original(&mut state, id, true);
+        id
+    });
+    for (reference, moving) in [(a,b),(b,c),(a,d)] {
+        let cmd = EditCmd::AlignScans {sources:vec![reference,moving], method:scan_api::AlignMethod::AutoFeature};
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+    }
+    let flags = |s:&AppStateSnapshot| [b,c,d].map(|id| s.cuts.iter().find(|h|h.target==id).unwrap().steps[0].registration.as_ref().unwrap().needs_review);
+    assert_eq!(flags(&state), [false;3]);
+    let shift = |target| EditCmd::AlignToCoordSystem {target,action:scan_api::CoordAlignAction::Transform{rot_deg:[0.;3],translate_mm:[1.,0.,0.]}};
+    handle_edit_cmd(&mut store, &mut state, &mut events, shift(b)).unwrap();
+    assert_eq!(flags(&state), [false,true,false]);
+    assert!(store.undo(&mut state,&mut events));
+    assert_eq!(flags(&state), [false;3]);
+    handle_edit_cmd(&mut store, &mut state, &mut events, shift(a)).unwrap();
+    assert_eq!(flags(&state), [true;3]);
+    let path=std::env::temp_dir().join(format!("dependency-{}.raptor-proj",std::process::id()));
+    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::SaveProject(path.clone())).unwrap();
+    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::OpenProject(path.clone())).unwrap();
+    let _=std::fs::remove_file(path);
+    assert_eq!(flags(&state), [true;3]);
+    let history = state.cuts.iter().find(|h| h.target==b).unwrap().clone();
+    let mut step = history.steps[0].clone();
+    Arc::make_mut(step.registration.as_mut().unwrap()).needs_review=false;
+    let original=store.clouds[&b].clone();
+    let cmd=EditCmd::ReviseCut{epoch:state.project_epoch,history,index:0,step};
+    handle_edit_cmd(&mut store,&mut state,&mut events,cmd).unwrap();
+    assert_eq!(flags(&state), [false,true,true]);
+    assert!(Arc::ptr_eq(&original,&store.clouds[&b]));
+    assert!(store.undo(&mut state,&mut events));
+    assert_eq!(flags(&state), [true;3]);
+}
+
+#[test]
+fn merge_history_rebuild_after_open_preserves_identity_and_undo() {
+    let mut store=SceneStore::new();
+    let mut state=AppStateSnapshot::default();
+    let mut events=vec![];
+    let a=plane(&mut store,&mut state);
+    let b=plane(&mut store,&mut state);
+    let merge=EditCmd::MergeScans {sources:vec![a,b],voxel_mm:0.5};
+    handle_edit_cmd(&mut store,&mut state,&mut events,merge).unwrap();
+    let target=state.active_node.unwrap();
+    assert_eq!(state.merges.len(),1);
+    let shift=EditCmd::AlignToCoordSystem{target:b,action:scan_api::CoordAlignAction::Transform{rot_deg:[0.;3],translate_mm:[10.,0.,0.]}};
+    handle_edit_cmd(&mut store,&mut state,&mut events,shift).unwrap();
+    assert!(state.merges[0].stale);
+    let path=std::env::temp_dir().join(format!("merge-history-{}.raptor-proj",std::process::id()));
+    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::SaveProject(path.clone())).unwrap();
+    state.merges.clear();
+    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::OpenProject(path.clone())).unwrap();
+    let _=std::fs::remove_file(path);
+    let old=store.clouds[&target].clone();
+    let cmd=|s:&AppStateSnapshot,store:&SceneStore,variant| EditCmd::RebuildMerge{
+        project_epoch:s.project_epoch,recipe:s.merges.iter().find(|r|r.target==target).unwrap().clone(),
+        sources:vec![(a,store.clouds[&a].revision),(b,store.clouds[&b].revision)],voxel_mm:1.,variant,
+    };
+    let update=cmd(&state,&store,false);
+    assert!(state.merges[0].stale);
+    handle_edit_cmd(&mut store,&mut state,&mut events,update.clone()).unwrap();
+    assert_eq!(state.scene.len(),3);
+    assert_eq!(state.active_node,Some(target));
+    assert!(!state.merges[0].stale && !state.merges[0].edited);
+    assert_ne!(old.positions,store.clouds[&target].positions);
+    assert_eq!(store.shared_sources(target).len(),2);
+    assert!(handle_edit_cmd(&mut store,&mut state,&mut events,update).is_err());
+    assert!(store.undo(&mut state,&mut events));
+    assert!(state.merges[0].stale);
+    assert_eq!(store.clouds[&target].positions,old.positions);
+    let copy=cmd(&state,&store,true);
+    handle_edit_cmd(&mut store,&mut state,&mut events,copy).unwrap();
+    assert_eq!(state.merges.len(),2);
+    assert_ne!(state.active_node,Some(target));
+    assert_eq!(store.clouds[&target].positions,old.positions);
+}
+
+#[test]
+fn merge_history_protects_manual_marker_roles_and_invalidates_children() {
+    let mut store=SceneStore::new();
+    let mut state=AppStateSnapshot::default();
+    let mut events=vec![];
+    let [a,b,c]=std::array::from_fn(|_|plane(&mut store,&mut state));
+    let merge=|x,y|EditCmd::MergeScans{sources:vec![x,y],voxel_mm:0.5};
+    handle_edit_cmd(&mut store,&mut state,&mut events,merge(a,b)).unwrap();
+    let parent=state.active_node.unwrap();
+    handle_edit_cmd(&mut store,&mut state,&mut events,merge(parent,c)).unwrap();
+    let before=store.capture_snapshot(&state,"Marker role change");
+    store.record_marker_roles(parent,scan_api::MarkerMode::Local,&[],&[]).unwrap();
+    store.push_undo(before,&mut state);
+    assert!(state.merges[0].edited);
+    assert!(state.merges[1].stale);
+    let cmd=EditCmd::RebuildMerge{project_epoch:state.project_epoch,recipe:state.merges[0].clone(),
+        sources:vec![(a,store.clouds[&a].revision),(b,store.clouds[&b].revision)],voxel_mm:1.,variant:false};
+    assert!(handle_edit_cmd(&mut store,&mut state,&mut events,cmd).is_err());
+    assert!(store.undo(&mut state,&mut events));
+    store.delete_node(a,&mut state,&mut events);
+    assert!(state.merges.iter().all(|r| r.stale));
+    assert!(store.clouds.contains_key(&parent));
+}
+
+fn refreshed_merge(painted: bool) -> (SceneStore, AppStateSnapshot, SceneNodeId, SceneNodeId) {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = vec![];
+    let a = plane(&mut store, &mut state);
+    let b = plane(&mut store, &mut state);
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::MergeScans {
+            sources: vec![a, b],
+            voxel_mm: 0.5,
+        },
+    )
+    .unwrap();
+    let source = state.active_node.unwrap();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::PartMesh {
+            source,
+            goals: MeshGoals::BALANCED,
+            method: scan_api::ReconstructionMethod::SurfaceNets,
+            topology: scan_api::MeshOutputTopology::Triangles,
+            max_perimeter_mm: 0.,
+            solid: false,
+            main_only: false,
+        },
+    )
+    .unwrap();
+    let mesh = state.active_node.unwrap();
+    if painted {
+        state.parametric[0]
+            .paint
+            .regions
+            .push(scan_api::PaintRegion {
+                name: "Logo".into(),
+                protect: true,
+                strokes: vec![scan_api::PaintStroke {
+                    radius_mm: 1.,
+                    samples: vec![([0.; 3], [0., 0., 1.])],
+                    erase: false,
+                }],
+                detail_mm: None,
+            });
+    }
+    let update = EditCmd::RebuildMerge {
+        recipe: state.merges[0].clone(),
+        project_epoch: state.project_epoch,
+        sources: vec![
+            (a, store.clouds[&a].revision),
+            (b, store.clouds[&b].revision),
+        ],
+        voxel_mm: 1.5,
+        variant: false,
+    };
+    handle_edit_cmd(&mut store, &mut state, &mut events, update).unwrap();
+    (store, state, source, mesh)
+}
+
+#[test]
+fn pending_merge_requires_preview_and_refreshes_existing_mesh() {
+    use scan_api::RebuildAction::*;
+    let (mut store, mut state, source, mesh) = refreshed_merge(false);
+    let mut events = vec![];
+    assert_eq!(
+        state.parametric[0].pending_merge,
+        Some(store.clouds[&source].revision)
+    );
+    let path = std::env::temp_dir().join(format!("pending-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(path);
+    let original = store.meshes[&mesh].clone();
+    let r = state.parametric[0].clone();
+    assert_eq!(r.pending_merge, Some(store.clouds[&source].revision));
+    let project_epoch = state.project_epoch;
+    let cmd = |action| MeshCmd::Rebuild {
+        project_epoch,
+        expected: Box::new(r.clone()),
+        draft: Box::new(r.clone()),
+        action,
+    };
+    assert!(handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Apply)).is_err());
+    handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Preview)).unwrap();
+    assert!(Arc::ptr_eq(&original, &store.meshes[&mesh]));
+    handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Apply)).unwrap();
+    assert_eq!(state.parametric[0].pending_merge, None);
+    assert_eq!(state.active_node, Some(mesh));
+    assert!(store.meshes[&mesh].revision > original.revision);
+    assert!(store.undo(&mut state, &mut events));
+    assert_eq!(state.parametric[0], r);
+}
+
+#[test]
+fn pending_merge_preserves_painted_original() {
+    use scan_api::RebuildAction::*;
+    let (mut store, mut state, _, mesh) = refreshed_merge(true);
+    let mut events = vec![];
+    let original = store.meshes[&mesh].clone();
+    let r = state.parametric[0].clone();
+    let project_epoch = state.project_epoch;
+    let cmd = |action, keep: bool| {
+        let mut draft = r.clone();
+        if !keep {
+            draft.paint = Default::default();
+        }
+        MeshCmd::Rebuild {
+            project_epoch,
+            expected: Box::new(r.clone()),
+            draft: Box::new(draft),
+            action,
+        }
+    };
+    assert!(handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Preview, true)).is_err());
+    handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Preview, false)).unwrap();
+    assert!(handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Apply, false)).is_err());
+    handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(Variant, false)).unwrap();
+    assert!(Arc::ptr_eq(&original, &store.meshes[&mesh]));
+    assert!(state.parametric.contains(&r));
+    assert!(
+        state
+            .parametric
+            .iter()
+            .any(|m| m.target != mesh && m.pending_merge.is_none() && m.paint.regions.is_empty())
+    );
+}
+
+#[test]
+#[ignore = "requires an offline copy of a project containing a parametric part mesh"]
+fn replay_saved_part_timing() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let path = std::env::var_os("SCAN_TIMING_PROJECT").unwrap().into();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path),
+    )
+    .unwrap();
+    let r = state
+        .parametric
+        .iter()
+        .rev()
+        .find(|r| !r.direct && r.enabled)
+        .unwrap()
+        .clone();
+    let original = store.meshes[&r.target].clone();
+    eprintln!(
+        "reference {} vertices {} triangles {:?}",
+        original.positions.len(),
+        original.indices.len(),
+        r.goals
+    );
+    for src in store.sources_for(r.source) {
+        let pitch = src.volume.lock().unwrap().voxel_size_mm;
+        let phase = |p: &[f32; 3], k: usize| {
+            let x = p[k] / pitch;
+            (x - x.round()).abs() < 0.001
+        };
+        for (name, points) in [("grid", &src.support), ("aligned", &src.owners)] {
+            let counts = [0, 1, 2].map(|k| points.iter().filter(|p| phase(p, k)).count());
+            let pairs = points.iter().filter(|p| (0..3).filter(|&k| phase(p, k)).count() >= 2).count();
+            eprintln!("{name} pitch={pitch} n={} near integer XYZ={counts:?} at least two={pairs}", points.len());
+        }
+    }
+    store.bound_input = Some(r.source);
+    let now = std::time::Instant::now();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        MeshCmd::PartMesh {
+            source: r.source,
+            goals: r.goals,
+            method: r.method,
+            topology: r.topology,
+            max_perimeter_mm: r.max_perimeter_mm,
+            solid: r.solid,
+            main_only: r.main_only,
+        },
+    )
+    .unwrap();
+    let m = &store.meshes[&state.active_node.unwrap()];
+    eprintln!(
+        "replay {:?}: {} vertices {} triangles, exact positions={} indices={}",
+        now.elapsed(),
+        m.positions.len(),
+        m.indices.len(),
+        m.positions == original.positions,
+        m.indices == original.indices
+    );
+    assert_eq!(m.positions.len(), original.positions.len());
+    assert_eq!(m.indices.len(), original.indices.len());
+    assert_eq!(m.quad_indices, original.quad_indices);
+}
+
+// Diagnostic only. Inverse angular neighbourhood density in 1 mm source cells.
+// Keep the total input weight per cell; sigma^-2 is the TSDF contribution.
+fn wave_sigmas(samples: &[([f64; 3], [f64; 3])], angle: f64, mix: f64) -> Vec<f32> {
+    let mut cells = std::collections::HashMap::<[i32; 3], Vec<usize>>::new();
+    for (i, (p, _)) in samples.iter().enumerate() {
+        cells
+            .entry(p.map(|x| x.floor() as i32))
+            .or_default()
+            .push(i);
+    }
+    let mut result = vec![1.; samples.len()];
+    let threshold = angle.to_radians().cos();
+    let mut changed = 0;
+    for indices in cells.values() {
+        let mut weights = Vec::with_capacity(indices.len());
+        for &i in indices {
+            let count = indices
+                .iter()
+                .filter(|&&j| scan_slam::math::dot(samples[i].1, samples[j].1) >= threshold)
+                .count();
+            weights.push(1. / count.max(1) as f64);
+        }
+        let scale = weights.len() as f64 / weights.iter().sum::<f64>();
+        for (&i, w) in indices.iter().zip(weights) {
+            let weight = 1. + mix * (w * scale - 1.);
+            changed += usize::from((weight - 1.).abs() > 0.01);
+            result[i] = (1. / weight.sqrt()) as f32;
+        }
+    }
+    eprintln!(
+        "angle={angle} mix={mix} changed>1% {changed}/{}",
+        samples.len()
+    );
+    result
+}
+
+#[test]
+#[ignore = "requires private wave_surfels fixture directory"]
+fn audit_feature_tsdf() {
+    use std::io::Write;
+    let root = std::path::PathBuf::from(std::env::var_os("SCAN_FEATURE_DIR").unwrap());
+    let (pitch, shift, key) = match std::env::var("SCAN_FEATURE_GRID").as_deref() {
+        Ok("250") => (0.25, 0., "mesh250"),
+        Ok("250half") => (0.25, 0.125, "mesh250half"),
+        Ok("500half") => (0.5, 0.25, "mesh500half"),
+        Err(std::env::VarError::NotPresent) => (0.5, 0., "mesh"),
+        _ => panic!("unknown diagnostic grid"),
+    };
+    let out = root.join(key);
+    std::fs::create_dir(&out).unwrap();
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("xyzf") {
+            continue;
+        }
+        let buf = std::fs::read(&path).unwrap();
+        assert!(!buf.is_empty() && buf.len() % 16 == 0);
+        let rows: Vec<[f32; 4]> = buf
+            .chunks_exact(16)
+            .map(|row| {
+                std::array::from_fn(|i| {
+                    f32::from_le_bytes(row[4 * i..4 * i + 4].try_into().unwrap())
+                })
+            })
+            .collect();
+        let mut v = TsdfVolume::new(pitch);
+        for frame in rows.chunk_by(|a, b| a[3] == b[3]) {
+            let pts: Vec<[f64; 3]> = frame
+                .iter()
+                .map(|r| {
+                    std::array::from_fn(|i| {
+                        assert!(r[i].abs() < 5.);
+                        f64::from(r[i]) + shift
+                    })
+                })
+                .collect();
+            let normals = vec![[0., 1., 0.]; pts.len()];
+            v.integrate_frame_reported(
+                &pts,
+                &normals,
+                None,
+                Some(&normals),
+                None,
+                2.,
+                &scan_slam::FusionWeighting::UNIFORM,
+                None,
+            )
+            .unwrap();
+        }
+        let mut m = v.extract_mesh_opts(&scan_slam::ExtractOptions {
+            min_weight: 1.,
+            min_obs_frames: 1,
+            min_component_faces: 0,
+            topology: scan_slam::MeshTopology::Triangles,
+            ..Default::default()
+        });
+        super::sources::weld_coincident(&mut m);
+        let file = out.join(path.file_stem().unwrap());
+        let mut vertices = std::io::BufWriter::new(std::fs::File::create_new(&file).unwrap());
+        for x in m.vertices.iter().flatten() {
+            vertices.write_all(&x.to_le_bytes()).unwrap();
+        }
+        vertices.flush().unwrap();
+        let mut faces =
+            std::io::BufWriter::new(std::fs::File::create_new(file.with_extension("tri")).unwrap());
+        for x in m.indices.iter().flatten() {
+            faces.write_all(&x.to_le_bytes()).unwrap();
+        }
+        faces.flush().unwrap();
+    }
+}
+
+#[test]
+fn wave_repeat_stress_preserves_control_and_separates_phases() {
+    for i in 0..100 {
+        assert_eq!(wave_copies("ray", i), 1);
+        assert_eq!(wave_copies("early", i), if i % 50 < 5 { 10 } else { 1 });
+        assert_eq!(wave_copies("late", i), if (25..30).contains(&(i % 50)) { 10 } else { 1 });
+    }
+}
+
+fn wave_copies(mode: &str, i: usize) -> usize {
+    match mode {
+        "early" if i % 50 < 5 => 10,
+        "late" if (25..30).contains(&(i % 50)) => 10,
+        _ => 1,
+    }
+}
+
+fn wave_held_out(frame: usize, fold: Option<usize>) -> bool {
+    fold == Some(frame / 10 % 5)
+}
+
+#[test]
+fn wave_holdout_blocks() {
+    for i in 0..282 {
+        let excluded: Vec<_> = (0..5).filter(|k| wave_held_out(i, Some(*k))).collect();
+        assert_eq!(excluded, [i / 10 % 5]);
+        assert!(!wave_held_out(i, None));
+    }
+}
+
+#[test]
+fn wave_views_share_local_weight() {
+    let p = [0.1; 3];
+    let a = [0., 1., 0.];
+    let b = [1., 0., 0.];
+    let mut samples = vec![(p, a); 9];
+    samples.extend([(p, b), ([-0.01; 3], a)]);
+    let sigmas = wave_sigmas(&samples, 10., 1.);
+    let w: Vec<_> = sigmas.iter().map(|x| 1. / (x * x)).collect();
+    assert!((w[..9].iter().sum::<f32>() - w[9]).abs() < 1e-5);
+    assert!((w[..10].iter().sum::<f32>() - 10.).abs() < 1e-5);
+    assert_eq!(w[10], 1.);
+}
+
+#[test]
+#[ignore = "requires an offline copy of a project containing a fixed-grid scan"]
+fn audit_wave_replay() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let path = std::env::var_os("SCAN_AUDIT_PROJECT").unwrap().into();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path),
+    )
+    .unwrap();
+    // Private diagnostics: refuse to reuse an existing output directory.
+    let dir = std::path::PathBuf::from(std::env::var_os("SCAN_WAVE_DIR").unwrap());
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).unwrap();
+    let req = state.parametric.iter().find_map(|r| r.fusion).unwrap();
+    let src = store.sources_for(req.source);
+    let t = store.timelines[&req.source].lock().unwrap();
+    let path = t.path(req.cursor).unwrap();
+    assert_eq!(req.voxel, 0.5);
+    if std::env::var_os("SCAN_WAVE_IDENTITIES").is_some() {
+        use std::collections::BTreeSet;
+        let mut timestamps = BTreeSet::new();
+        let mut frames = BTreeSet::new();
+        let mut empty = 0;
+        let mut repeated_points = 0;
+        for (_, frame) in &path {
+            timestamps.insert(frame.timestamp);
+            let mut xyz: Vec<_> = frame.points.iter().map(|p| p.map(f64::to_bits)).collect();
+            if xyz.is_empty() {
+                empty += 1;
+                continue;
+            }
+            xyz.sort_unstable();
+            repeated_points += xyz.windows(2).filter(|pair| pair[0] == pair[1]).count();
+            frames.insert(xyz);
+        }
+        eprintln!(
+            "frames={} timestamps={} distinct_xyz={} empty={empty} same_frame_repeats={repeated_points}",
+            path.len(), timestamps.len(), frames.len()
+        );
+        return;
+    }
+    let save = |name: &str, points: &[[f32; 3]]| {
+        let data: Vec<u8> = points
+            .iter()
+            .flatten()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        std::fs::write(dir.join(name), data).unwrap();
+    };
+    save("live", &src[0].support);
+    let sizes: Vec<u8> = path
+        .iter()
+        .flat_map(|(_, f)| (f.points.len() as u32).to_le_bytes())
+        .collect();
+    std::fs::write(dir.join("frames"), sizes).unwrap();
+    let recipe = state
+        .parametric
+        .iter()
+        .find(|r| r.fusion == Some(req))
+        .unwrap();
+    let mesh = &store.meshes[&recipe.target];
+    assert!(mesh.quad_indices.as_ref().is_none_or(|q| q.is_empty()));
+    let inv = src[0].pose.inverse();
+    let points: Vec<_> = mesh
+        .positions
+        .iter()
+        .map(|p| inv.transform_point(p.map(f64::from)).map(|x| x as f32))
+        .collect();
+    save("saved", &points);
+    let indices: Vec<u8> = mesh
+        .indices
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    std::fs::write(dir.join("saved.tri"), indices).unwrap();
+    let mut local = scan_slam::replay_normals::ReplayNormals::new(1 << 29);
+    let mut raw = Vec::new();
+    for &(id, f) in &path {
+        for (&p, &r) in f.points.iter().zip(&f.rays) {
+            local.push(p, r, id).unwrap();
+            raw.push(p.map(|x| x as f32));
+        }
+    }
+    local.build(&mut || false).unwrap();
+    save("raw", &raw);
+    if std::env::var_os("SCAN_WAVE_RAYS").is_some() {
+        let rays: Vec<_> = path
+            .iter()
+            .flat_map(|(_, f)| f.rays.iter().map(|r| r.map(|x| x as f32)))
+            .collect();
+        assert_eq!(rays.len(), raw.len());
+        save("rays", &rays);
+        return;
+    }
+    let pose_dir = std::env::var_os("SCAN_WAVE_POSES").map(std::path::PathBuf::from);
+    let views = std::env::var_os("SCAN_WAVE_VIEWS").is_some();
+    assert!(!views || pose_dir.is_none());
+    let holdout = std::env::var_os("SCAN_WAVE_HOLDOUT").is_some();
+    let progress = std::env::var_os("SCAN_WAVE_PROGRESS").is_some();
+    let repeat = std::env::var_os("SCAN_WAVE_REPEAT").is_some();
+    // Duplicate observations advance the frame clock; do not confound them with age pruning.
+    let skip_prune = repeat || (progress && std::env::var_os("SCAN_WAVE_NO_PRUNE").is_some());
+    if progress {
+        assert!(!holdout && !views && pose_dir.is_none());
+        let prunes: Vec<_> = path.iter().enumerate()
+            .filter_map(|(i, (_, f))| f.prune.then_some(i + 1)).collect();
+        eprintln!("prune frames {prunes:?}");
+    }
+    let modes = if holdout {
+        assert!(!views && pose_dir.is_none());
+        ["fold0", "fold1", "fold2", "fold3", "fold4"]
+    } else if views {
+        ["ray", "view5", "view10", "view20", "half10"]
+    } else if pose_dir.is_some() {
+        ["ray", "offset0", "offset1", "tilt0", "tilt1"]
+    } else {
+        ["ray", "balance", "robust", "normal", "both"]
+    };
+    let mut runs: Vec<_> = modes.iter().map(|&m| (m, path.len())).collect();
+    if progress {
+        runs = (30..path.len()).step_by(30).chain([path.len()])
+            .map(|end| ("ray", end)).collect();
+    }
+    if repeat {
+        assert!(!progress && !views && !holdout && pose_dir.is_none());
+        runs = ["ray", "early", "late"].map(|mode| (mode, path.len())).to_vec();
+    }
+    for (mode, end) in runs {
+        let poses = pose_dir.as_ref().filter(|_| mode != "ray").map(|d| {
+            let buf = std::fs::read(d.join(format!("{mode}.pose"))).unwrap();
+            assert_eq!(buf.len(), path.len() * 96);
+            let values: Vec<_> = buf
+                .chunks_exact(8)
+                .map(|p| f64::from_le_bytes(p.try_into().unwrap()))
+                .collect();
+            assert!(values.iter().all(|v| v.is_finite() && v.abs() < 2.));
+            values
+        });
+        let sigmas = if views && mode != "ray" {
+            let samples: Vec<_> = path
+                .iter()
+                .flat_map(|(_, f)| f.points.iter().copied().zip(f.rays.iter().copied()))
+                .collect();
+            let angle = match mode {
+                "view5" => 5.,
+                "view20" => 20.,
+                _ => 10.,
+            };
+            Some(wave_sigmas(
+                &samples,
+                angle,
+                if mode == "half10" { 0.5 } else { 1. },
+            ))
+        } else {
+            None
+        };
+        let fold = mode.strip_prefix("fold").map(|k| k.parse().unwrap());
+        for shift in [0., 0.25] {
+            if (holdout || progress) && shift != 0. {
+                continue;
+            }
+            let mut cursor = 0;
+            let mut v = TsdfVolume::new(req.voxel);
+            v.set_metric_noise(t.noise == scan_api::NoiseFilter::Adaptive);
+            let mut weight = scan_slam::FusionWeighting::UNIFORM;
+            if mode == "robust" {
+                weight.mode = scan_slam::WeightingMode::Huber { delta_mm: 0.25 };
+            }
+            for (i, &(_, f)) in path.iter().take(end).enumerate() {
+                if wave_held_out(i, fold) {
+                    continue;
+                }
+                if f.prune && !skip_prune {
+                    let removed = v.prune_noise_voxels(t.thresholds().0, 180);
+                    if progress && end == path.len() {
+                        eprintln!("prune at {}: {removed} voxels removed", i + 1);
+                    }
+                }
+                let transform = |p: [f64; 3], point: bool| {
+                    let Some(ref data) = poses else {
+                        return p;
+                    };
+                    std::array::from_fn(|k| {
+                        let row = &data[12 * i + 4 * k..];
+                        row[0] * p[0]
+                            + row[1] * p[1]
+                            + row[2] * p[2]
+                            + if point { row[3] } else { 0. }
+                    })
+                };
+                let rays: Vec<_> = f.rays.iter().map(|&r| transform(r, false)).collect();
+                let pts: Vec<_> = f
+                    .points
+                    .iter()
+                    .map(|&p| {
+                        let [x, y, z] = transform(p, true);
+                        [x, y + shift, z]
+                    })
+                    .collect();
+                let normals: Vec<_> = f
+                    .points
+                    .iter()
+                    .zip(&rays)
+                    .map(|(&p, &r)| {
+                        if matches!(mode, "normal" | "both") {
+                            local.estimate(p, r)
+                        } else {
+                            r
+                        }
+                    })
+                    .collect();
+                let mut report = scan_slam::tsdf::SplatReport::default();
+                for _ in 0..wave_copies(mode, i) {
+                    v.integrate_frame_reported(
+                        &pts,
+                        &normals,
+                        None,
+                        Some(&rays),
+                        sigmas.as_ref().map(|s| &s[cursor..cursor + pts.len()]),
+                        2.,
+                        &weight,
+                        matches!(mode, "balance" | "both").then_some(&mut report),
+                    )
+                    .unwrap();
+                }
+                cursor += pts.len();
+            }
+            if progress && matches!(end, 210 | 240) && std::env::var_os("SCAN_WAVE_FIELDS").is_some()
+            {
+                let mut bytes = Vec::new();
+                v.write_snapshot(&mut bytes).unwrap();
+                std::fs::write(dir.join(format!("field_{end}")), bytes).unwrap();
+            }
+            // Isolate the confidence gate from the number of measured frames.
+            let positive = views && std::env::var_os("SCAN_WAVE_POSITIVE").is_some();
+            let mut m = v.extract_mesh_opts(&scan_slam::ExtractOptions {
+                min_weight: if positive { f32::MIN_POSITIVE } else { 1.0 },
+                min_obs_frames: 1,
+                min_component_faces: 0,
+                topology: scan_slam::MeshTopology::Triangles,
+                ..Default::default()
+            });
+            super::sources::weld_coincident(&mut m);
+            for p in &mut m.vertices {
+                p[1] -= shift as f32;
+            }
+            let key = if progress {
+                format!("prefix_{end}")
+            } else {
+                format!("{mode}_{shift}")
+            };
+            save(&key, &m.vertices);
+            let data: Vec<u8> = m
+                .indices
+                .iter()
+                .flatten()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            std::fs::write(dir.join(format!("{key}.tri")), data).unwrap();
+            eprintln!("{key} {} {}", m.vertices.len(), m.indices.len());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an offline copy of a project containing a fixed-grid scan"]
+fn audit_grid_phase() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let path = std::env::var_os("SCAN_AUDIT_PROJECT").unwrap().into();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path),
+    )
+    .unwrap();
+    for log in store.timelines.values() {
+        let t = log.lock().unwrap();
+        let path = t.path(t.cursor).unwrap();
+        let mut total = 0usize;
+        let mut with_pose = 0usize;
+        let mut samples = 0usize;
+        let steps = [1., 0.5, 0.25, 0.1, 0.05, 0.01];
+        let mut hits = [[0usize; 6]; 2];
+        let mut phases = [[[0usize; 20]; 6]; 2];
+        let mut limits = [f64::INFINITY, f64::NEG_INFINITY];
+        // Infer only the optical center from converging sight lines, not camera Z.
+        use scan_slam::math::{cross, dot, norm, sub};
+        let mut max_error = 0f64;
+        let mut recovered = 0;
+        let mut before = 0;
+        for (_, f) in &path {
+            total += f.points.len();
+            let center = if let Some(d) = &f.laser {
+                with_pose += 1;
+                [d.pose[9], d.pose[10], d.pose[11]]
+            } else {
+                let mut a = [[0f64; 3]; 3];
+                let mut b = [0f64; 3];
+                for (&q, &r) in f.points.iter().zip(&f.rays) {
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            let w = if i == j { 1. } else { 0. } - r[i] * r[j];
+                            a[i][j] += w;
+                            b[i] += w * q[j];
+                        }
+                    }
+                }
+                let det = dot(a[0], cross(a[1], a[2]));
+                if det.abs() < 1e-10 {
+                    continue;
+                }
+                let c = [0, 1, 2].map(|i| dot(b, cross(a[(i + 1) % 3], a[(i + 2) % 3])) / det);
+                let err = f
+                    .points
+                    .iter()
+                    .zip(&f.rays)
+                    .map(|(&q, &r)| norm(cross(sub(c, q), r)))
+                    .fold(0f64, f64::max);
+                if !err.is_finite() || err > 0.001 {
+                    continue;
+                }
+                max_error = max_error.max(err);
+                recovered += 1;
+                c
+            };
+            for q in &f.points {
+                let range = norm(sub(*q, center));
+                let grid =
+                    q.map(|x| (x - (x / t.voxel as f64).round() * t.voxel as f64).abs() <= 0.001);
+                before += (grid[0] && grid[2] && !grid[1]) as usize;
+                limits = [limits[0].min(range), limits[1].max(range)];
+                samples += 1;
+                let depth = f
+                    .laser
+                    .as_ref()
+                    .map(|d| dot(sub(*q, center), [d.pose[6], d.pose[7], d.pose[8]]));
+                for (axis, v) in [depth, Some(range)].into_iter().enumerate() {
+                    let Some(v) = v else {
+                        continue;
+                    };
+                    for (i, h) in steps.iter().enumerate() {
+                        hits[axis][i] += ((v - (v / h).round() * h).abs() <= 0.001) as usize;
+                        phases[axis][i][((v / h).rem_euclid(1.) * 20.) as usize % 20] += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "poses={with_pose}/{} samples={samples}/{total} recovered={recovered} max_error={max_error} pre_grid={before} range={limits:?} steps={steps:?} hits_z_range={hits:?} peak_bins={:?}",
+            path.len(),
+            phases.map(|hist| hist.map(|bins| bins.into_iter().max().unwrap()))
+        );
+    }
+    for node in &state.scene {
+        for src in store.sources_for(node.id) {
+            let pitch = src.volume.lock().unwrap().voxel_size_mm;
+            let mut bins = std::collections::HashMap::<[i32; 3], Vec<[f32; 3]>>::new();
+            let mut near = [0usize; 5];
+            let mut close_y = [0usize; 5];
+            let mut same_xz = 0usize;
+            for &p in &src.support {
+                let cell = p.map(|x| (x / 0.25).floor() as i32);
+                for x in -1..=1 {
+                    for y in -1..=1 {
+                        for z in -1..=1 {
+                            let Some(prev) = bins.get(&[cell[0] + x, cell[1] + y, cell[2] + z])
+                            else {
+                                continue;
+                            };
+                            for q in prev {
+                                let d = (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt();
+                                if d >= 0.25 {
+                                    continue;
+                                }
+                                let dy = (p[1] - q[1]).abs();
+                                same_xz += ((p[0] - q[0]).abs() < 0.001
+                                    && (p[2] - q[2]).abs() < 0.001)
+                                    as usize;
+                                for (i, h) in [0., 0.001, 0.05, 0.1, 0.25].into_iter().enumerate() {
+                                    if d <= h {
+                                        near[i] += 1;
+                                        close_y[i] += (dy > 0.8 * d) as usize;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bins.entry(cell).or_default().push(p);
+            }
+            eprintln!(
+                "{:?} pairs exact/0.001/0.05/0.1/<0.25={near:?} y_dominated={close_y:?} same_xz={same_xz}",
+                node.id
+            );
+            for (frame, points) in [("local", &src.support), ("scene", &src.owners)] {
+                let mut hits = [0usize; 3];
+                let mut pairs = [0usize; 3];
+                let mut counts = [0usize; 4];
+                for p in points {
+                    let on = p.map(|x| (x - (x / pitch).round() * pitch).abs() <= 0.001);
+                    counts[on.iter().filter(|&&b| b).count()] += 1;
+                    for k in 0..3 {
+                        hits[k] += on[k] as usize;
+                        pairs[k] += (on[(k + 1) % 3] && on[(k + 2) % 3] && !on[k]) as usize;
+                    }
+                }
+                eprintln!(
+                    "{:?} {frame} n={} pitch={pitch} on_grid_xyz={hits:?} only_off_axis_xyz={pairs:?} histogram={counts:?}",
+                    node.id,
+                    points.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn accuracy_does_not_cut_a_single_observation_plane() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let id = plane(&mut store, &mut state);
+    let pts: Vec<_> = (-12..=12)
+        .flat_map(|x| (-12..=12).map(move |y| [x as f64, y as f64, 0.25]))
+        .collect();
+    let mut v = TsdfVolume::new(1.0);
+    v.integrate_points_world(&pts, &vec![[0., 0., 1.]; pts.len()], None, None, 2.5)
+        .unwrap();
+    let expected = v.extract_mesh(1.).indices.len();
+    assert!(expected > 0);
+    store.volumes.insert(id, Arc::new(Mutex::new(v)));
+    let (m, _) = sources::extract_sources(
+        &store.sources_for(id),
+        &MeshGoals::METROLOGY,
+        scan_slam::MeshTopology::Triangles,
+        Some(scan_api::ReconstructionMethod::SurfaceNets),
+    );
+    assert_eq!(m.indices.len(), expected);
+}
+
+#[test]
+#[ignore = "requires an offline copy of a project containing a parametric part mesh"]
+fn audit_smoothed_coverage() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let path = std::env::var_os("SCAN_AUDIT_PROJECT").unwrap().into();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path),
+    )
+    .unwrap();
+    let recipe = state.parametric.iter().find(|r| store.sources_for(r.source).iter().any(|s| s.smoothing.is_some())).unwrap().clone();
+    let id = recipe.source;
+    let before = store.meshes[&recipe.target].clone();
+    store.bound_input = Some(id);
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        MeshCmd::PartMesh {
+            source: id,
+            goals: recipe.goals,
+            method: recipe.method,
+            topology: recipe.topology,
+            max_perimeter_mm: recipe.max_perimeter_mm,
+            solid: recipe.solid,
+            main_only: recipe.main_only,
+        },
+    )
+    .unwrap();
+    let direct = state.active_node.unwrap();
+    let metrics = |m: &scan_api::MeshBuffer| {
+        let mut edges = std::collections::HashMap::new();
+        let mut area = 0.0_f64;
+        for &[a,b,c] in &m.indices {
+            for (i,j) in [(a,b),(b,c),(c,a)] {
+                *edges.entry((i.min(j),i.max(j))).or_insert(0_u32) += 1;
+            }
+            let [p,q,r] = [a,b,c].map(|i| m.positions[i as usize].map(f64::from));
+            let u = [0,1,2].map(|i| q[i]-p[i]);
+            let v = [0,1,2].map(|i| r[i]-p[i]);
+            area += 0.5 * [(0,1),(1,2),(2,0)].map(|(i,j)| (u[i]*v[j]-u[j]*v[i]).powi(2)).iter().sum::<f64>().sqrt();
+        }
+        let boundary = edges.values().filter(|&&n| n == 1).count();
+        eprintln!("vertices={} faces={} area_mm2={area:.2} boundary={boundary}",m.positions.len(),m.indices.len());
+        (area,boundary)
+    };
+    let old = metrics(&before);
+    let new = metrics(&store.meshes[&direct]);
+    assert!(new.0 > old.0 && new.1 < old.1);
+}
+
+#[test]
+#[ignore = "requires an offline copy of a project containing a parametric part mesh"]
+fn audit_saved_surface_loss() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let path = std::env::var_os("SCAN_AUDIT_PROJECT").unwrap().into();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path),
+    )
+    .unwrap();
+    for t in &state.timelines {
+        eprintln!(
+            "timeline {:?} {}/{} pitch {}",
+            t.node, t.cursor, t.frames, t.voxel_mm
+        );
+    }
+    let recipe = state
+        .parametric
+        .iter()
+        .find(|r| r.fusion.is_some() && !r.direct)
+        .unwrap()
+        .clone();
+    let mut req = recipe.fusion.unwrap();
+    let id = req.source;
+    req.epoch = state.project_epoch;
+    req.revision = store.clouds[&id].revision;
+    store.bound_input = Some(id);
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        MeshCmd::PartMesh {
+            source: id,
+            goals: recipe.goals,
+            method: recipe.method,
+            topology: recipe.topology,
+            max_perimeter_mm: recipe.max_perimeter_mm,
+            solid: recipe.solid,
+            main_only: recipe.main_only,
+        },
+    )
+    .unwrap();
+    let direct = state.active_node.unwrap();
+    for (voxel, band, local_normals) in [
+        (0.5, 1., false),
+        (0.5, 1.5, false),
+        (0.5, 1., true),
+        (0.25, 0.5, true),
+        (0.25, 0.5, false),
+        (0.25, 1., false),
+        (0.25, 1., true),
+    ] {
+        store.bound_input = Some(id);
+        let r = scan_api::FusionRequest {
+            voxel,
+            band,
+            local_normals,
+            ..req
+        };
+        super::fusion::preview(
+            &mut store,
+            &mut state,
+            r,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        super::fusion::apply(&mut store, &mut state, &mut vec![], r, None).unwrap();
+        eprintln!(
+            "variant {:?} pitch={voxel} band_mm={band} local={local_normals}",
+            state.active_node.unwrap()
+        );
+    }
+    for n in &state.scene {
+        eprintln!(
+            "node {:?} {} v={} f={} visible={}",
+            n.id, n.name, n.vertex_count, n.triangle_count, n.visible
+        );
+        for src in store.sources_for(n.id) {
+            eprintln!(
+                "source {:?} support {} smooth={} mm={}",
+                src.origin,
+                src.support.len(),
+                src.smoothing.is_some(),
+                src.volume.lock().unwrap().voxel_size_mm
+            );
+        }
+        if let Some(h) = state.cuts.iter().find(|h| h.target == n.id) {
+            for c in &h.steps {
+                eprintln!(
+                    "edit enabled={} mask={:?} filter={:?} orient={:?} floor={}",
+                    c.enabled,
+                    c.original_ids.as_ref().map(|x| x.len()),
+                    c.filter.is_some(),
+                    c.orientation,
+                    c.distance_mm
+                );
+            }
+        }
+        if let Some(r) = state.parametric.iter().find(|r| r.target == n.id) {
+            eprintln!(
+                "recipe {:?} direct={} main={} {:?} {:?} fusion={:?}",
+                r.source, r.direct, r.main_only, r.method, r.goals, r.fusion
+            );
+        }
+        let mut candidates = Vec::new();
+        if let Some(m) = store.meshes.get(&n.id) {
+            let mut triangles = m.indices.clone();
+            for &[a, b, c, d] in m.quad_indices.iter().flatten() {
+                triangles.extend([[a, b, c], [a, c, d]]);
+            }
+            candidates.push((
+                if n.id == direct {
+                    "direct final"
+                } else {
+                    "saved"
+                },
+                m.positions.clone(),
+                triangles,
+            ));
+        }
+        if store.clouds.contains_key(&n.id) {
+            let src = store.sources_for(n.id);
+            if let Some(record) = super::fusion::recipe(&store, n.id) {
+                let (m, _) =
+                    super::fusion::extract(&src, record, scan_slam::MeshTopology::Triangles)
+                        .unwrap();
+                // Diagnostic only: this includes the floor and deliberately removed points.
+                let s = &src[0];
+                let mut full =
+                    s.volume
+                        .lock()
+                        .unwrap()
+                        .extract_mesh_opts(&scan_slam::ExtractOptions {
+                            min_obs_frames: req.support,
+                            min_component_faces: if req.filter { 12 } else { 0 },
+                            topology: scan_slam::MeshTopology::Triangles,
+                            ..Default::default()
+                        });
+                super::sources::weld_coincident(&mut full);
+                for p in &mut full.vertices {
+                    *p = s.pose.transform_point(p.map(f64::from)).map(|x| x as f32);
+                }
+                candidates.push(("unmasked", full.vertices, full.indices));
+                candidates.push(("fusion pre-repair", m.vertices, m.indices));
+            } else if n.id == id && !src.is_empty() {
+                let (m, _) = super::sources::extract_sources(
+                    &src,
+                    &recipe.goals,
+                    scan_slam::MeshTopology::Triangles,
+                    Some(recipe.method),
+                );
+                candidates.push(("direct pre-repair", m.vertices, m.indices));
+            }
+        }
+        for (label, positions, triangles) in candidates {
+            let target = &store.meshes[&recipe.target];
+            eprintln!(
+                "{label} v={} tri={} matches saved positions={} indices={}",
+                positions.len(),
+                triangles.len(),
+                positions == target.positions,
+                triangles == target.indices
+            );
+            let mut edges = std::collections::HashMap::new();
+            let mut area = 0.;
+            for &[a, b, c] in &triangles {
+                for (i, j) in [(a, b), (b, c), (c, a)] {
+                    *edges.entry((i.min(j), i.max(j))).or_insert(0usize) += 1;
+                }
+                let [a, b, c] = [a, b, c].map(|i| positions[i as usize]);
+                let cross = [0, 1, 2].map(|k| {
+                    let i = (k + 1) % 3;
+                    let j = (k + 2) % 3;
+                    (b[i] - a[i]) * (c[j] - a[j]) - (b[j] - a[j]) * (c[i] - a[i])
+                });
+                area += 0.5 * cross.iter().map(|x| x * x).sum::<f32>().sqrt() as f64;
+            }
+            let boundary: f64 = edges
+                .iter()
+                .filter(|(_, count)| **count == 1)
+                .map(|(&(a, b), _)| {
+                    let [p, q] = [a, b].map(|i| positions[i as usize]);
+                    (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt() as f64
+                })
+                .sum();
+            eprintln!(
+                "boundary_mm={boundary:.2} area={area:.2} open={} nonmanifold={}",
+                edges.values().filter(|&&e| e == 1).count(),
+                edges.values().filter(|&&e| e > 2).count()
+            );
+            if triangles.is_empty() {
+                continue;
+            }
+            let surface = scan_geom::safety::SurfaceReference::new(&scan_geom::RepairMesh {
+                positions: positions.clone(),
+                tri_faces: triangles,
+                quad_faces: vec![],
+                quality: vec![],
+            });
+            for node in state
+                .scene
+                .iter()
+                .filter(|n| n.id == id || n.id == recipe.source)
+            {
+                if let Some(cloud) = store.clouds.get(&node.id) {
+                    let mut d: Vec<_> = cloud
+                        .positions
+                        .iter()
+                        .map(|&p| surface.distance(p))
+                        .collect();
+                    d.sort_unstable_by(f32::total_cmp);
+                    eprintln!(
+                        "cloud {:?} within 0.25/0.5/1/2mm {:?} of {}",
+                        node.id,
+                        [0.25, 0.5, 1., 2.].map(|x| d.partition_point(|v| *v <= x)),
+                        d.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn plane(store: &mut SceneStore, state: &mut AppStateSnapshot) -> SceneNodeId {
     plane_with_ripple(store, state, 0.0)
 }
@@ -2112,6 +3511,125 @@ fn overlapping_sources_extract_one_surface_without_orphan_vertices() {
         mesh.stats.iter().all(|s| s.obs_frames <= 5.0),
         "resampling must not fabricate extra observation frames"
     );
+    let source = state.active_node.unwrap();
+    let before = store.clouds[&source].clone();
+    let project_epoch = state.project_epoch;
+    let bound = |tolerance_mm| scan_api::UiCommand::WithCloudSource {
+        source,
+        project_epoch,
+        revision: before.revision,
+        command: Box::new(scan_api::UiCommand::Mesh(MeshCmd::QualityMerge {
+            source,
+            tolerance_mm,
+            seam: None,
+        })),
+    };
+    let original = store.merged_sources[&source].clone();
+    let mut repeated = original.as_ref().clone();
+    repeated.push(repeated[0].clone());
+    store.merged_sources.insert(source, Arc::new(repeated));
+    assert!(store.run_cloud_input(&mut state, &mut vec![], bound(0.25)).is_err());
+    assert_eq!(state.active_node, Some(source));
+    store.merged_sources.insert(source, original);
+    assert!(store.run_cloud_input(&mut state, &mut vec![], bound(f32::NAN)).is_err());
+    store.run_cloud_input(&mut state, &mut vec![], bound(0.25)).unwrap();
+    assert!(store.bound_input.is_none());
+    let new = state.active_node.unwrap();
+    let map = state.overlap_maps.last().unwrap();
+    assert!(map.matches(new, &store.meshes[&new]));
+    assert!(!map.matches(new, &store.meshes[&new].as_ref().clone()));
+    assert!(map.classes.contains(&1));
+    assert_eq!(state.shading_mode, scan_api::ShadingMode::ScanQuality);
+    assert!(!store.meshes[&new].indices.is_empty());
+    let previous = store.meshes[&new].clone();
+    store.run_cloud_input(&mut state, &mut vec![], bound(0.30)).unwrap();
+    let second = state.active_node.unwrap();
+    assert_ne!(second, new);
+    assert!(Arc::ptr_eq(&previous, &store.meshes[&new]));
+    assert!(!state.scene.iter().find(|n| n.id == new).unwrap().visible);
+    assert_eq!(state.overlap_maps.last().unwrap().tolerance_mm, 0.30);
+    let path = std::env::temp_dir().join(format!("quality-copies-{}.raptor-proj", std::process::id()));
+    assert!(!path.exists());
+    handle_project_cmd(&mut store, &mut state, &mut vec![], ProjectCmd::SaveProject(path.clone())).unwrap();
+    let mut loaded = SceneStore::new();
+    let mut view = AppStateSnapshot::default();
+    let result = handle_project_cmd(&mut loaded, &mut view, &mut vec![], ProjectCmd::OpenProject(path.clone()));
+    result.unwrap();
+    assert_eq!(view.overlap_maps.len(), 2);
+    for (id, mm) in [(new, 0.25), (second, 0.30)] {
+        let saved = view.overlap_maps.iter().find(|m| m.node == id).unwrap();
+        assert_eq!(saved.tolerance_mm, mm);
+        assert_eq!(saved.source, source);
+        assert!(saved.replayable);
+        assert_eq!(saved.source_revision, loaded.clouds[&source].revision);
+        assert_eq!(saved.epoch, view.project_epoch);
+        assert!(saved.matches(id, &loaded.meshes[&id]));
+        let original = state.overlap_maps.iter().find(|m| m.node == id).unwrap();
+        assert_eq!(saved.classes, original.classes);
+        assert_eq!(saved.counts, original.counts);
+    }
+    let seam = Arc::new(scan_api::SeamRule {
+        tolerance_mm: 0.05,
+        strokes: vec![scan_api::PaintStroke {
+            radius_mm: 4.5,
+            erase: false,
+            samples: vec![([0., 0., 0.325], [0., 0., 1.])],
+        }],
+    });
+    let rerun = scan_api::UiCommand::WithCloudSource {
+        project_epoch: view.project_epoch,
+        source,
+        revision: view.overlap_maps[0].source_revision,
+        command: Box::new(scan_api::UiCommand::Mesh(MeshCmd::QualityMerge {
+            source,
+            tolerance_mm: 0.35,
+            seam: Some(seam.clone()),
+        })),
+    };
+    let mesh = &loaded.meshes[&second];
+    let center = mesh.positions.iter().position(|p| p[0].abs() < 1. && p[1].abs() < 1.).unwrap();
+    assert!(mesh.normals[center][2] > 0.9, "unexpected normal: {:?}",mesh.normals[center]);
+    for erase in [true, false] {
+        let mut invalid = rerun.clone();
+        let scan_api::UiCommand::WithCloudSource { command, .. } = &mut invalid else { unreachable!() };
+        let scan_api::UiCommand::Mesh(MeshCmd::QualityMerge { seam: Some(rule), .. }) = command.as_mut() else { unreachable!() };
+        let strokes = &mut Arc::make_mut(rule).strokes;
+        if erase {
+            let mut last = strokes[0].clone();
+            last.erase = true;
+            strokes.push(last);
+        } else {
+            strokes[0].samples[0].1 = [0.,0.,-1.];
+        }
+        assert!(loaded.run_cloud_input(&mut view, &mut vec![], invalid).is_err());
+        assert_eq!(view.overlap_maps.len(), 2);
+    }
+    loaded.run_cloud_input(&mut view, &mut vec![], rerun).unwrap();
+    assert_eq!(view.overlap_maps.len(), 3);
+    let local = view.overlap_maps.last().unwrap();
+    assert!(local.counts[2] > 0);
+    let pts = &loaded.meshes[&local.node].positions;
+    assert!(!pts.iter().any(|p| p[0].abs() < 2. && p[1].abs() < 2.));
+    assert!(pts.iter().any(|p| p[0] > 7. && p[1].abs() < 2.));
+    handle_project_cmd(&mut loaded, &mut view, &mut vec![], ProjectCmd::SaveProject(path.clone())).unwrap();
+    let result = handle_project_cmd(&mut loaded, &mut view, &mut vec![], ProjectCmd::OpenProject(path.clone()));
+    std::fs::remove_file(&path).unwrap();
+    result.unwrap();
+    assert_eq!(view.overlap_maps.last().unwrap().seam.as_ref(), Some(&seam));
+    loaded.delete_node(source, &mut view, &mut vec![]);
+    assert!(!loaded.clouds.contains_key(&source));
+    assert_eq!(view.overlap_maps.len(), 3);
+    assert!(view.overlap_maps.iter().all(|m| !m.replayable));
+    assert!(loaded.undo(&mut view, &mut vec![]));
+    assert!(view.overlap_maps.iter().all(|m| m.replayable));
+    assert!(store.undo(&mut state, &mut vec![]));
+    assert!(!store.meshes.contains_key(&second));
+    assert!(state.scene.iter().find(|n| n.id == new).unwrap().visible);
+    assert_eq!(state.overlap_maps.len(), 1);
+    assert!(state.overlap_maps[0].matches(new, &store.meshes[&new]));
+    assert!(Arc::ptr_eq(&before, &store.clouds[&source]));
+    assert!(store.undo(&mut state, &mut vec![]));
+    assert!(!store.meshes.contains_key(&new));
 }
 
 #[test]
@@ -2166,6 +3684,21 @@ fn transformed_overlapping_fields_keep_original_bytes_and_quad_seams() {
         .collect();
     assert!(interior.len() > 20);
     assert!(interior.iter().all(|p| (p[2] - 0.325).abs() < 0.02));
+    // The same 0.15 mm disagreement is acceptable at 0.25, ambiguous at 0.05.
+    let quality = |limit| sources::extract_with_policy(
+        &sources,
+        &MeshGoals::BALANCED,
+        scan_slam::MeshTopology::Triangles,
+        Some(scan_api::ReconstructionMethod::SurfaceNets),
+        Some(limit),
+        None,
+    );
+    let (loose, _, accepted) = quality(0.25);
+    let (strict, _, rejected) = quality(0.05);
+    let central = |p: &&[f32; 3]| p[0].abs() < 5.0 && p[1].abs() < 5.0;
+    assert!(accepted.agreed > 0 && rejected.unclear > 0);
+    assert_eq!(loose.vertices.iter().filter(central).count(), interior.len());
+    assert_eq!(strict.vertices.iter().filter(central).count(), 0);
     let used: std::collections::HashSet<_> = mesh.quads.iter().flatten().copied().collect();
     assert_eq!(used.len(), mesh.vertices.len());
     let mut edges = std::collections::HashMap::new();

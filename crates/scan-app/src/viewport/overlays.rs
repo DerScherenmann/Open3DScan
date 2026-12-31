@@ -52,6 +52,34 @@ pub fn paint_info_banner(
     );
 }
 
+#[test]
+fn floor_preview_tracks_node_and_points_up_for_both_windings() {
+    let m = [[1.,0.,0.,0.], [0.,0.,1.,0.], [0.,-1.,0.,0.], [0.,3.,5.,1.]];
+    let mut pts = [[0.,0.,0.], [1.,0.,0.], [0.,0.,1.]].map(|pos_mm| PickedPoint {pos_mm, marker_index: None});
+    for _ in 0..2 {
+        let world = plane_positions(&pts, m);
+        assert_eq!(world[0], [0.,3.,5.]);
+        assert_eq!(plane_normal(&world, false).unwrap()[2], 1.);
+        assert_eq!(plane_normal(&world, true).unwrap()[2], -1.);
+        pts.swap(1,2);
+    }
+}
+
+fn plane_positions(points: &[PickedPoint], model: [[f32;4];4]) -> Vec<[f32;3]> {
+    points.iter().map(|p| transform_point(model, p.pos_mm)).collect()
+}
+
+fn plane_normal(world: &[[f32; 3]], flip: bool) -> Option<[f32;3]> {
+    let &[a,b,c] = world else { return None };
+    let [x,y,z] = [b[0]-a[0], b[1]-a[1], b[2]-a[2]];
+    let [u,v,w] = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+    let n = [y*w-z*v, z*u-x*w, x*v-y*u];
+    let len = (n[0]*n[0]+n[1]*n[1]+n[2]*n[2]).sqrt();
+    if !len.is_finite() || len < 1e-4 { return None; }
+    let scale = if (n[2] < 0.) != flip { -len } else { len };
+    Some(n.map(|v| v/scale))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_three_point_plane_overlay(
     painter: &egui::Painter,
@@ -59,13 +87,16 @@ pub fn paint_three_point_plane_overlay(
     rect: Rect,
     aspect: f32,
     points: &[PickedPoint],
+    model: [[f32;4];4],
+    floor: bool,
     flip_normal: bool,
     accent: Color32,
-    prefix: &str,
 ) {
+    let prefix = if floor { "F" } else { "C" };
+    let world = plane_positions(points, model);
     let mut screen_pts = Vec::with_capacity(points.len());
     for (i, pt) in points.iter().enumerate() {
-        if let Some(sp) = project_to_screen(camera, rect, aspect, pt.pos_mm) {
+        if let Some(sp) = project_to_screen(camera, rect, aspect, world[i]) {
             screen_pts.push(sp);
             painter.circle_filled(sp, 8.5, Color32::from_rgba_unmultiplied(14, 18, 28, 220));
             painter.circle_stroke(sp, 8.5, Stroke::new(2.0, accent));
@@ -85,22 +116,10 @@ pub fn paint_three_point_plane_overlay(
     }
 
     if points.len() == 3 {
-        let p0 = points[0].pos_mm;
-        let p1 = points[1].pos_mm;
-        let p2 = points[2].pos_mm;
+        let [p0, p1, p2] = [world[0], world[1], world[2]];
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-        let cr = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        let clen = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
-        if clen > 1e-4 {
-            let mut n = [cr[0] / clen, cr[1] / clen, cr[2] / clen];
-            if flip_normal {
-                n = [-n[0], -n[1], -n[2]];
-            }
+        if let Some(n) = plane_normal(&world, flip_normal) {
             let c = [
                 (p0[0] + p1[0] + p2[0]) / 3.0,
                 (p0[1] + p1[1] + p2[1]) / 3.0,
@@ -266,6 +285,11 @@ pub fn paint_selection_stroke(
                 };
                 painter.circle_filled(hover, radius_px, brush_fill);
                 painter.circle_stroke(hover, radius_px, Stroke::new(1.5, stroke_col));
+            }
+        }
+        SelectionTool::ConnectedBody => {
+            if let Some(pos) = hover_pos {
+                painter.circle_stroke(pos, 5., Stroke::new(1.5, stroke_col));
             }
         }
         SelectionTool::None => {}

@@ -366,6 +366,14 @@ impl ScannerBackend for MockScannerBackend {
                     self.state.device.auto_exposure = false;
                     self.state.device.exposure_us = us.clamp(lo, hi);
                 }
+                CaptureCmd::SetRecording(options) => {
+                    options.validate()?;
+                    if self.state.recording_raw || matches!(self.state.device.session_state,
+                        scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused) {
+                        return Err("Stop capture before changing recording settings".into());
+                    }
+                    self.state.recording = options;
+                }
                 CaptureCmd::SetGain(g) => {
                     let (lo, hi) = self.state.device.capabilities.gain_range;
                     self.state.device.auto_exposure = false;
@@ -506,6 +514,9 @@ impl ScannerBackend for MockScannerBackend {
                     self.marker_setup.load(&mut self.state, &path)?;
                     push_log(&mut self.state, &mut self.events, LogLevel::Info,
                         format!("Loaded global markers <- {}", path.display()));
+                }
+                CaptureCmd::SetTurntablePlane(enabled) => {
+                    self.marker_setup.set_turntable_plane(&mut self.state, enabled)?;
                 }
                 CaptureCmd::ClearGlobalMarkers => {
                     self.marker_setup.clear(&mut self.state);

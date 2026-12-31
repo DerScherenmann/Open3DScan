@@ -531,6 +531,12 @@ impl MultiScanTool {
                 }
 
                 ui.add_space(6.0);
+                if self.method != AlignMethod::MarkerBased {
+                    ui.label(RichText::new(tr(
+                        "In beiden Richtungen müssen mindestens 15 % der Stichprobe einen Nachbarn unter 5 mm haben. Sonst bleibt alles unverändert. Unter Multi-Scan Punktpaare wählen. Keine Genauigkeitsangabe.",
+                        "At least 15 % of samples in each direction need a neighbour closer than 5 mm. Otherwise nothing moves. Choose point pairs under Multi-scan. This is not an accuracy estimate.",
+                    )).small().color(TEXT_MUTED));
+                }
                 let btn_label = if ready {
                     if de {
                         format!("{count} Scans ausrichten")
@@ -570,6 +576,15 @@ impl MultiScanTool {
                 MIN_VOXEL_MM..=MAX_VOXEL_MM,
                 |v| format!("{v:.2} mm"),
             );
+            let pending = ctx.snap.cuts.iter().filter(|h| {
+                ordered_sources.contains(&h.target) && h.steps.iter().any(|step| {
+                    step.enabled && step.registration.as_ref().is_some_and(|fit| fit.needs_review)
+                })
+            }).map(|h| format!("#{}", h.target.0)).collect::<Vec<_>>();
+            if !pending.is_empty() {
+                ui.colored_label(STATUS_YELLOW, format!("{}: {}", tr("Registrierung prüfen", "Review registration"), pending.join(", ")));
+                ui.small(tr("Vereinen verwendet die gespeicherte Lage. Im Projektbaum unter Bearbeitung prüfen.","Merge uses the saved placement. Check Edits in the project tree."));
+            }
             let merge_label = if ready {
                 if de {
                     format!("{count} Scans vereinen")

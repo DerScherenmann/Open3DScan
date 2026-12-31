@@ -49,6 +49,7 @@ impl RaptorStudioApp {
             && !self.export_panel.dialog_open()
             && !self.settings.open
             && !self.wizard.open
+            && !self.benchmark_panel.open
             && !self.preset_modal()
     }
 
