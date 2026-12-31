@@ -1,0 +1,4 @@
+# Open3DScan • CR-Scan Raptor 1st generation only. Before 73-seat-late.rules.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2bc5", ATTR{idProduct}=="06a8", TAG+="uaccess", ATTR{power/control}="on"
+SUBSYSTEM=="video4linux", KERNEL=="video*", ATTR{index}=="0", ATTRS{idVendor}=="2bc5", ATTRS{idProduct}=="06a8", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="2bc5", ATTRS{idProduct}=="06a8", TAG+="uaccess"

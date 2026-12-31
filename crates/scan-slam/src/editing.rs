@@ -135,6 +135,130 @@ pub fn remove_plane(
         .collect()
 }
 
+/// Remove statistical outliers using k-nearest-neighbor mean distance filtering (SOR).
+///
+/// For each point, computes the mean Euclidean distance to its `nb_neighbors` nearest
+/// neighbors using an adaptive 3D spatial hash grid. Points whose mean distance exceeds
+/// `global_mean + std_ratio * global_std` are candidates for removal. A scan edge
+/// with three neighbors inside the typical mean distance still has local support.
+pub fn remove_statistical_outliers(
+    points: &[[f64; 3]],
+    nb_neighbors: usize,
+    std_ratio: f64,
+) -> Vec<usize> {
+    let n = points.len();
+    if n <= 2 || nb_neighbors == 0 {
+        return (0..n).collect();
+    }
+    let k = nb_neighbors.min(n - 1);
+    let std_ratio = std_ratio.max(0.0);
+
+    // Estimate surface point spacing from the two largest bounding-box extents so the
+    // spatial hash cell size adapts cleanly across dense (0.2 mm) and coarse (5 mm) scans.
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    for p in points {
+        for a in 0..3 {
+            min_p[a] = min_p[a].min(p[a]);
+            max_p[a] = max_p[a].max(p[a]);
+        }
+    }
+    let mut ext = [
+        (max_p[0] - min_p[0]).max(0.0),
+        (max_p[1] - min_p[1]).max(0.0),
+        (max_p[2] - min_p[2]).max(0.0),
+    ];
+    ext.sort_by(|a, b| a.total_cmp(b));
+    let area = (ext[1] * ext[2]).max(1e-6);
+    // A single scan line has zero bounding-box area. Its endpoints need a
+    // one-sided search horizon large enough to reach k samples, not half of k.
+    let spacing = (area / n as f64).sqrt().max(ext[2] / n as f64 * k as f64 / 9.0);
+    let cell = (spacing * 3.0).clamp(0.5, 50.0);
+    let inv_cell = 1.0 / cell;
+
+    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::default();
+    grid.reserve(n / 4 + 16);
+    for (idx, p) in points.iter().enumerate() {
+        let key = [
+            (p[0] * inv_cell).floor() as i32,
+            (p[1] * inv_cell).floor() as i32,
+            (p[2] * inv_cell).floor() as i32,
+        ];
+        grid.entry(key).or_default().push(idx);
+    }
+
+    let mut distances = vec![(f64::INFINITY, f64::INFINITY); n];
+    let mut d2_buf: Vec<f64> = Vec::with_capacity(64);
+    let mut valid_sum = 0.0f64;
+    let mut valid_count = 0usize;
+
+    for (idx, p) in points.iter().enumerate() {
+        let cx = (p[0] * inv_cell).floor() as i32;
+        let cy = (p[1] * inv_cell).floor() as i32;
+        let cz = (p[2] * inv_cell).floor() as i32;
+        d2_buf.clear();
+
+        for ring in 1..=3i32 {
+            for dz in -ring..=ring {
+                for dy in -ring..=ring {
+                    for dx in -ring..=ring {
+                        if ring > 1 && dx.abs().max(dy.abs()).max(dz.abs()) != ring {
+                            continue;
+                        }
+                        if let Some(bucket) = grid.get(&[cx + dx, cy + dy, cz + dz]) {
+                            for &j in bucket {
+                                if j == idx {
+                                    continue;
+                                }
+                                let diff = sub(*p, points[j]);
+                                d2_buf.push(dot(diff, diff));
+                            }
+                        }
+                    }
+                }
+            }
+            if d2_buf.len() >= k {
+                break;
+            }
+        }
+
+        if d2_buf.len() >= k {
+            d2_buf.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b));
+            let mean_d = d2_buf[..k].iter().map(|&d2| d2.sqrt()).sum::<f64>() / k as f64;
+            distances[idx].0 = mean_d;
+            valid_sum += mean_d;
+            valid_count += 1;
+        }
+        if k >= 3 && d2_buf.len() >= 3 {
+            let count = k.min(d2_buf.len());
+            distances[idx].1 = *d2_buf[..count].select_nth_unstable_by(2, f64::total_cmp).1;
+        }
+    }
+
+    if valid_count < 2 {
+        return (0..n).collect();
+    }
+    let global_mean = valid_sum / valid_count as f64;
+    let variance = distances
+        .iter()
+        .filter(|(d, _)| d.is_finite())
+        .map(|&(d, _)| {
+            let diff = d - global_mean;
+            diff * diff
+        })
+        .sum::<f64>()
+        / valid_count as f64;
+    let threshold = global_mean + std_ratio * variance.sqrt();
+
+    let mut keep = Vec::with_capacity(n);
+    for (idx, (mean, third_squared)) in distances.into_iter().enumerate() {
+        if mean <= threshold || third_squared <= global_mean * global_mean {
+            keep.push(idx);
+        }
+    }
+    keep
+}
+
 /// Remove sparse floating noise points using a spatial-hash neighborhood density filter.
 pub fn remove_sparse_outliers(
     points: &[[f64; 3]],
@@ -249,6 +373,33 @@ pub fn remove_isolated_components(
     keep
 }
 
+/// SOR proposes removals; strong geometric evidence can veto, never cause, deletion.
+/// The legacy path without relative scores is unchanged.
+pub fn supported_inliers(
+    points: &[[f64; 3]],
+    k: usize,
+    ratio: f64,
+    quality: Option<&[f32]>,
+) -> Result<Vec<usize>, &'static str> {
+    if !ratio.is_finite()
+        || quality
+            .is_some_and(|q| q.len() != points.len() || q.iter().any(|v| !(0.0..=1.0).contains(v)))
+    {
+        return Err("invalid outlier ratio or geometric quality");
+    }
+    let mut keep = remove_statistical_outliers(points, k, ratio);
+    if let Some(q) = quality {
+        keep.extend(
+            q.iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v >= 0.5).then_some(i)),
+        );
+        keep.sort_unstable();
+        keep.dedup();
+    }
+    Ok(keep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +451,75 @@ mod tests {
         assert_eq!(keep_band.len(), 3); // noise below + 2 object pts
         let keep_above = remove_plane(&pts, n, d, 1.0, true);
         assert_eq!(keep_above.len(), 2); // only 2 object pts
+    }
+
+    #[test]
+    fn supported_outlier_is_protected_without_promoting_unknowns() {
+        let mut p: Vec<_> = (0..100)
+            .map(|i| [(i % 10) as f64, (i / 10) as f64, 0.])
+            .collect();
+        p.push([100., 0., 0.]);
+        let mut q = vec![0.1; 101];
+        assert!(
+            !supported_inliers(&p, 16, 2., Some(&q))
+                .unwrap()
+                .contains(&100)
+        );
+        q[100] = 0.95;
+        assert!(
+            supported_inliers(&p, 16, 2., Some(&q))
+                .unwrap()
+                .contains(&100)
+        );
+        assert_eq!(
+            supported_inliers(&p, 16, 2., None).unwrap(),
+            remove_statistical_outliers(&p, 16, 2.)
+        );
+        q[0] = f32::NAN;
+        assert!(supported_inliers(&p, 16, 2., Some(&q)).is_err());
+    }
+
+    #[test]
+    fn outlier_filter_keeps_supported_endpoints_but_rejects_isolated_noise() {
+        for spacing in [0.1, 1.0] {
+            let mut line: Vec<_> = (0..100).map(|i| [i as f64 * spacing, 0., 0.]).collect();
+            let all = (0..100).collect::<Vec<_>>();
+            assert_eq!(supported_inliers(&line, 16, 2., None).unwrap(), all);
+            line.push([125. * spacing, 0., 0.]);
+            assert_eq!(supported_inliers(&line, 16, 2., None).unwrap(), all);
+        }
+    }
+
+    #[test]
+    fn statistical_outlier_removal_strips_floating_noise_and_respects_sigma() {
+        let mut pts = Vec::new();
+        // Dense 20x20 grid at 0.5 mm spacing (400 surface points)
+        for x in 0..20 {
+            for y in 0..20 {
+                pts.push([x as f64 * 0.5, y as f64 * 0.5, 0.0]);
+            }
+        }
+        // 5 floating outliers 3..20 mm above the surface
+        let outlier_start = pts.len();
+        pts.push([5.0, 5.0, 3.0]);
+        pts.push([5.5, 5.0, 4.5]);
+        pts.push([2.0, 8.0, 10.0]);
+        pts.push([7.0, 3.0, 15.0]);
+        pts.push([9.0, 9.0, 20.0]);
+
+        let keep_loose = remove_statistical_outliers(&pts, 16, 2.0);
+        let keep_strict = remove_statistical_outliers(&pts, 16, 1.0);
+
+        // Every floating outlier must be removed at 2.0 sigma
+        for idx in outlier_start..pts.len() {
+            assert!(
+                !keep_loose.contains(&idx),
+                "floating outlier {idx} should have been removed"
+            );
+        }
+        // Almost all surface points survive at 2.0 sigma
+        assert!(keep_loose.len() >= 380, "kept={}", keep_loose.len());
+        // Tighter sigma removes at least as many points as looser sigma
+        assert!(keep_strict.len() <= keep_loose.len());
     }
 }

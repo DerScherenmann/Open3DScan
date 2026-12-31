@@ -21,6 +21,7 @@ docs/original/
 *.raptor-raw
 *.ply
 *.stl
+!benchmarks/targets/*.stl
 *.obj
 *.e57
 /captures/

@@ -1,11 +1,15 @@
 //! Modular workflow and dock panels for `raptor-app`.
 
 pub mod align;
+pub mod benchmark;
+pub mod calibration;
 pub mod camera_pip;
 pub mod edit;
 pub mod export;
+pub mod file_dialog;
 pub mod mesh;
 pub mod metrology;
+pub mod presets;
 pub mod scan;
 pub mod scene_tree;
 pub mod status_console;
@@ -16,7 +20,7 @@ use scan_api::{AppStateSnapshot, SceneNodeId, UiCommand};
 use crate::icons::Icon;
 use crate::interaction::ViewportInteraction;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkflowStage {
     Scan,
     Edit,
@@ -27,7 +31,23 @@ pub enum WorkflowStage {
     Export,
 }
 
+/// A workspace is a boundary for controls, not a document or a scene node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Workspace {
+    Scan,
+    Studio,
+    Export,
+    Calibration,
+}
+
 impl WorkflowStage {
+    pub fn workspace(self) -> Workspace {
+        match self {
+            Self::Scan => Workspace::Scan,
+            Self::Export => Workspace::Export,
+            Self::Edit | Self::Align | Self::Mesh | Self::Texture | Self::Metrology => Workspace::Studio,
+        }
+    }
     pub const ALL: [Self; 7] = [
         Self::Scan,
         Self::Edit,
@@ -41,7 +61,7 @@ impl WorkflowStage {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Scan => "Scan",
-            Self::Edit => "Edit",
+            Self::Edit => "Cloud",
             Self::Align => "Align",
             Self::Mesh => "Mesh",
             Self::Texture => "Texture",
@@ -53,7 +73,7 @@ impl WorkflowStage {
     pub fn full_title(self) -> &'static str {
         match self {
             Self::Scan => "Live Capture",
-            Self::Edit => "Point Cloud Cleanup",
+            Self::Edit => "Edit and fuse point clouds",
             Self::Align => "Multi-Scan Alignment",
             Self::Mesh => "Meshing & Repair",
             Self::Texture => "UV & Texturing",

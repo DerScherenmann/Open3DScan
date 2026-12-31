@@ -123,8 +123,9 @@ impl ImuSample {
         const ACCEL_SCALE: f32 = 9.80665 / 8192.0;
         const GYRO_SCALE: f32 = (std::f32::consts::PI / 180.0) / 16.4;
 
-        let mut out = Vec::with_capacity(count.min(8));
-        for idx in 0..count.min(8) {
+        let available = (pkt.len() - 8) / sample_size;
+        let mut out = Vec::with_capacity(count.min(available));
+        for idx in 0..count.min(available) {
             let off = 8 + idx * sample_size;
             if off + 24 > pkt.len() {
                 break;
@@ -228,7 +229,13 @@ impl HidImu {
         if ret == 0 {
             return Ok(None);
         }
-        self.file.read(buf).map(Some)
+        match self.file.read(buf)? {
+            0 => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "HID transport disconnected (EOF)",
+            )),
+            n => Ok(Some(n)),
+        }
     }
 }
 
@@ -236,6 +243,34 @@ impl HidImu {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[test]
+    fn hid_eof_is_a_visible_transport_failure_not_an_empty_report() {
+        let mut hid = HidImu::open_readonly(Path::new("/dev/null")).unwrap();
+        assert_eq!(
+            hid.read_packet_timeout(&mut [0; 256], 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn maximum_248_byte_report_decodes_every_sample_not_only_eight() {
+        let mut packet = vec![0; 248];
+        packet[..4].copy_from_slice(&[1, 7, 24, 10]);
+        for index in 0..10 {
+            let offset = 8 + index * 24;
+            packet[offset..offset + 2].copy_from_slice(&(index as u16).to_le_bytes());
+            packet[offset + 16..offset + 24]
+                .copy_from_slice(&(1_000_000 + index as u64 * 5_000).to_le_bytes());
+        }
+        let samples = ImuSample::decode_batch(&packet);
+        assert_eq!(samples.len(), 10);
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample.timestamp_us, 1_000_000 + index as u64 * 5_000);
+        }
+    }
 
     #[test]
     fn hidraw_descriptor_struct_matches_abi() {

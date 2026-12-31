@@ -1,8 +1,75 @@
 # Backlog
 
+## P0 – Bestehenden Scan fortsetzen (erste Umsetzung, Live-Abnahme offen)
+
+**Zeitleiste:** Neue 7-Linien-Markerscans mit festem Raster speichern die
+integrierten Messschritte. Nach Stop/Disarm Scan auswählen und am Regler eine
+reduzierte 3D-Vorschau prüfen. Orange markiert die Stichprobe des gewählten
+Schritts. „Aktuell“ verwirft die Vorschau. „Messstand laden“ baut das Volumen
+aus der gewählten Vorgängerkette neu auf. Das kann bei langen Scans dauern.
+„Weiter scannen · Laser“ im Scan-Panel oder Szenenbaum stellt den Bezug zu
+bekannten Markern wieder her. Start erst bei sicher ausgerichtetem Scanner.
+Nach dem Zurücksetzen führt jede neue Messung den gewählten Stand weiter;
+der alte Verlauf ist weiterhin über die ursprünglichen Schrittnummern erreichbar.
+
+Die Projektdatei enthält für diese Scans einen verlustfrei komprimierten
+`SCNTIME1`-Block mit TSDF-Quelle, Messpunkten, Strahlen, optionalen Farben,
+Markerständen, Zeitstempeln und Vorgänger-IDs. Kein Ersatz für Kamera-RAW:
+übersprungene Fusionen sind keine Schritte. Nur der geladene Stand wird
+bearbeitet, nicht die Vorschau. Ältere Projekte ohne Historie, adaptive Scans,
+verschobene, geschnittene oder zusammengeführte Quellen nicht fortsetzen.
+Projekte mit Zeitleiste benötigen eine entsprechend neue Version. Speicherbedarf
+für Historie, Undo und Neuaufbau bei großen Scans noch im Langzeittest prüfen.
+
+**Ziel:** Im Scan-Panel oder Szenenbaum einen vorhandenen Scan auswählen und mit
+„Weiter scannen“ ergänzen, ohne einen neuen Scan anzulegen oder später manuell
+zusammenzuführen. „Neuer Scan“ bleibt eine getrennte Aktion.
+
+**Abnahmekriterien:**
+
+- [ ] Nach Stop/Disarm und nach Speichern, Programmneustart und erneutem Öffnen
+  denselben Scan mit unveränderter Objekt-ID, Lage und bisheriger Geometrie erweitern.
+- [ ] Vor der Fusion Scanner, Kalibrierung, Modus und Raster auf Kompatibilität prüfen.
+  Erst nach bestätigter Relokalisierung im bisherigen Koordinatensystem integrieren.
+  Bei fehlendem TSDF oder unsicherer Pose den Grund anzeigen, nichts zurücksetzen.
+- [ ] Gewichte, Beobachtungen, Qualitätsdaten, Markerkarte und Bearbeitungsstand
+  erhalten. Vorherigen Stand als wiederherstellbare Revision sichern.
+- [ ] Im High-End-Profil pro Fortsetzung neue RAW-/Derived-Segmente demselben Scan
+  zuordnen. Originaldateien nie überschreiben; spätere Neufusion über alle Segmente.
+  Im klassischen Profil muss Fortsetzen auch ohne RAW-Archiv möglich sein.
+- [ ] Speichern → komprimieren oder reduzieren → neu öffnen → weiter scannen:
+  Originaldaten nur verlustfrei komprimieren. Reduzierte Punktwolken und Meshes
+  als abgeleitete Varianten speichern, nie als Ersatz für das Messvolumen.
+  Beim Fortsetzen aus einer Variante die zugehörige Scanquelle anzeigen und
+  verwenden. Fehlt die Quelle, keine erfundenen Messgewichte aus der Vorschau.
+- [ ] Vergleichstest: denselben Abschnitt vor und nach verlustfreier Kompression
+  fortsetzen. Entpackte Originaldaten müssen bytegleich sein, die reduzierte
+  Ansicht darf weder die Fusionsauflösung noch den bisherigen Messstand verändern.
+- [ ] Test: zweimal fortsetzen, dabei eine zuvor verdeckte Stelle ergänzen, speichern
+  und neu laden. Genau ein Scanobjekt, alte und neue Bereiche vorhanden. Abbruch,
+  fehlgeschlagene Relokalisierung und inkompatible Einstellungen verändern den Altstand nicht.
+
+**Technischer Ansatz:**
+
+- **Idea**: Since `SceneStore.volumes` retains each scan's live TSDF volume (detached
+  `Arc<Mutex<TsdfVolume>>`), a "continue scan" mode can hand an old volume back to the
+  fusion worker instead of resetting: selecting an existing scan node + Start would keep
+  integrating new frames into the SAME volume (weights, obs frames, residuals and view
+  masks keep accumulating), instead of always creating a fresh node.
+- **Prerequisites**:
+  - `FusionWorker::reset` variant that adopts a caller-provided volume
+    (`FusionCmd::AdoptVolume(Arc<Mutex<TsdfVolume>>)`) plus re-aligning the new session's
+    tracking frame to the old volume's world frame (marker map relocalization already
+    covers this via preloaded global markers).
+  - UI: "Weiter scannen" action in the scene tree / scan panel for scan nodes with a
+    retained volume; marker-hole state must be re-seeded for the new session.
+
+---
+
 ## Blue Laser Color Scanning via Alternating Strobes
 
-- **Current state**: Color mapping is disabled in Blue Laser modes (`BlueLaser7Line`, `BlueLaserCrossLines`) because enabling the white/IR fill LEDs (`PROP_WHITE_LED_LEVEL = 192`, `PROP_IR_LED_ENABLE = 158`) continuously floods the 450 nm-sensitive stereo cameras, washing out retro-marker contrast and blue laser stripe SNR (and breaking tracking). CrealityScan similarly disables texture/color mode during blue-laser scanning.
+- **Next PR**: [Measure an isolated ambient-light RGB keyframe and laser recovery](experiments/raptor-rgb-keyframe.md) before attempting frame interleaving.
+- **Current state**: On Raptor FW 1.5.9, starting continuous RGB in LaserLines suppressed laser stripes or corrupted IR in A/B/A tests. The cause is unknown. Keep the production guard. White texture LEDs are property 192, IR LED enable is 157, and blue marker mode is 158.
 - **Idea to investigate**: Test hardware or firmware-synchronized **alternating strobes** — interleaving blue-laser/marker frames (white LEDs off) with short white-LED RGB color frames (laser off), or running RGB capture in ambient light on a separate low-priority channel that cannot starve IR1/IR2 stereo pairing.
 - **Prerequisites**:
   - Verify whether Raptor firmware XU sync/strobe properties (`PROP_SYNC_CONFIG`, `PROP_LASER_STROBE`, `PROP_WHITE_LED_LEVEL`) support frame-alternated white-LED flashing without dropping stereo lock.

@@ -3,6 +3,21 @@
 //! Operates strictly on flat `&[f32]` / `&[u32]` slices for offline batch actions
 //! (Taubin smoothing, normal recomputation, boundary-loop hole filling).
 
+pub mod gauss_fit;
+pub mod goal_repair;
+pub mod hole_patch;
+pub mod safety;
+pub mod solid;
+pub mod solid_copy;
+#[cfg(test)]
+mod goal_stress_tests;
+
+pub use goal_repair::{
+    boundary_loop_count, deviation_to_cloud, fill_boundary_holes, goal_repair, mean_edge_length,
+    recompute_normals_mixed, tris_to_quads_coplanar, RegionClass, RepairMesh, RepairParams,
+    RepairReport, VertexQuality,
+};
+
 unsafe extern "C" {
     fn raptor_taubin_smooth(
         positions_xyz: *mut f32,
@@ -215,6 +230,27 @@ pub fn decimate_qem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_hole_patch_keeps_other_rim_and_uses_opposite_boundary_winding() {
+        use crate::hole_patch::{boundary_rims, preview};
+        let positions = [
+            [0., 0., 0.], [2., 0., 0.], [2., 2., 0.], [0., 2., 0.],
+            [0., 0., 3.], [2., 0., 3.], [2., 2., 3.], [0., 2., 3.],
+        ];
+        let quads = [[0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        let rims = boundary_rims(&positions, &[], &quads);
+        assert_eq!(rims.len(), 2);
+        assert_eq!(rims[0].vertices, [0, 3, 2, 1]);
+        assert_eq!(rims[0].perimeter_mm, 8.0);
+        let patch = preview(&positions, &[], &rims[0], 0.0).unwrap();
+        assert!(patch.center.is_none());
+        assert_eq!(patch.triangles.len(), 2);
+        let left = boundary_rims(&positions, &patch.triangles, &quads);
+        assert_eq!(left, rims[1..]);
+        let normals = [[0.3, 0.3, 1.], [-0.3, 0.3, 1.], [-0.3, -0.3, 1.], [0.3, -0.3, 1.]];
+        assert!(preview(&positions, &normals, &rims[0], 1.0).unwrap().center.unwrap()[2] < -0.1);
+    }
 
     #[test]
     fn cpp20_fill_holes_closes_open_box_top() {

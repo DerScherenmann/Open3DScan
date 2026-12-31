@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>Open3DScan</vendor>
+  <action id="org.open3dscan.setup.install-raptor">
+    <description>Set up the CR-Scan Raptor</description>
+    <description xml:lang="de">CR-Scan Raptor einrichten</description>
+    <message>Install local device access and disable autosuspend only for CR-Scan Raptor (2bc5:06a8).</message>
+    <message xml:lang="de">Lokalen Gerätezugriff einrichten und Autosuspend nur für CR-Scan Raptor (2bc5:06a8) abschalten.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/open3dscan-setup</annotate>
+  </action>
+</policyconfig>

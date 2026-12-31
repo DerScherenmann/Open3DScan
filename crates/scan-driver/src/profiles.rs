@@ -141,7 +141,7 @@ pub fn parse_orbbec_profiles(input: &str) -> Result<Vec<OrbbecScannerSpec>, Stri
         };
 
         let exposure = opt_u32_pair(f, "exposure_range_us", (100, 12000))?;
-        let ae_laser_range_us = opt_u32_pair(f, "ae_laser_range_us", (1000, 3000))?;
+        let ae_laser_range_us = opt_u32_pair(f, "ae_laser_range_us", (1000, 2400))?;
         let ae_nir_max_us = opt_u32(f, "ae_nir_max_us", 3000)?;
         let gain = opt_u32_pair(f, "gain_range", (1000, 15000))?;
         let working_distance_mm = opt_f32_pair(f, "working_distance_mm", [150.0, 400.0])?;

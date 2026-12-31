@@ -2,6 +2,7 @@
 
 pub mod drivers;
 pub mod profiles;
+pub mod raptor_fan;
 pub mod registry;
 pub mod traits;
 pub mod transport;

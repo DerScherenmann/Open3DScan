@@ -29,6 +29,10 @@ Keep dependencies unidirectional:
 | `scan-cli` | Headless CLI (`survey`, `dump-cal`, `record`, `process`, `scan`) | `scan-api`, `scan-cal`, `scan-driver`, `scan-compute`, `scan-slam`, `scan-geom`, `scan-io` |
 | `scan-app` | Desktop GUI (`eframe` + `egui` + `wgpu`) | `scan-api`, `scan-backend`, `scan-compute` |
 
+### UI changes
+- Before changing `scan-app`, read [the UI framework map](docs/architecture/ui-architecture.md), [design guidelines](docs/architecture/ui-design-guidelines.md) and the linked contracts for the affected components. Use [the test matrix](docs/architecture/ui-testing.md) for acceptance.
+- **Only the Scan workspace may control scene acquisition.** No scan transport, live scanner status or physical Start shortcuts in Studio, Export or Calibration. Do not switch out of an armed, paused or recording session. Test with `--mock`, never a connected device by default.
+
 ## 4. Reverse-Engineering & Clean-Room Rules
 - **Local Reference Inputs (Never Commit)**:
   - Installed Unity reference app (Wine prefix): `/home/derscherenmann/.local/share/crealityscan-linux/data/prefix/drive_c/Program Files/CrealityScan/`

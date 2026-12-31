@@ -143,7 +143,11 @@ pub struct StreamFormat {
 pub struct CapturedFrame {
     pub format: StreamFormat,
     pub sequence: u32,
+    /// Kernel V4L2 timestamp, NOT a known device exposure clock.
     pub timestamp_us: i64,
+    /// CLOCK_MONOTONIC sampled immediately after DQBUF, before copy/decode.
+    pub host_receipt_us: i64,
+    pub transport_flags: u32,
     pub data: Vec<u8>,
 }
 
@@ -295,6 +299,8 @@ impl V4l2Camera {
                 format,
                 sequence: buf.sequence,
                 timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
+                host_receipt_us: crate::traits::monotonic_us(),
+                transport_flags: buf.flags,
                 data: slice.to_vec(),
             });
             if unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
@@ -422,6 +428,7 @@ impl V4l2Camera {
                 result = Err(io::Error::last_os_error());
                 break;
             }
+            let host_receipt_us = crate::traits::monotonic_us();
             let Some(&(ptr, map_len)) = mappings.get(buf.index as usize) else {
                 result = Err(io::Error::other("V4L2 returned an invalid buffer index"));
                 break;
@@ -441,12 +448,18 @@ impl V4l2Camera {
                     format,
                     sequence: buf.sequence,
                     timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
+                    host_receipt_us,
+                    transport_flags: buf.flags,
                     data: slice.to_vec(),
                 }
             });
             // Return the kernel mmap buffer to uvcvideo immediately before invoking `on_frame`.
             if unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
                 result = Err(io::Error::last_os_error());
+                // QBUF failure must not discard a payload already received.
+                if let Some(frame) = captured {
+                    on_frame(frame);
+                }
                 break;
             }
             if let Some(frame) = captured {
@@ -462,15 +475,16 @@ impl V4l2Camera {
 
 // A driver error marks this frame unusable, not the stream. Never access a
 // payload beyond its mapping, even if the driver also marks that frame bad.
-fn usable_frame_length(used: usize, mapped: usize, flags: u32) -> io::Result<Option<usize>> {
+fn usable_frame_length(used: usize, mapped: usize, _flags: u32) -> io::Result<Option<usize>> {
     if used > mapped {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "V4L2 payload exceeds mapped buffer",
         ));
     }
-    const V4L2_BUF_FLAG_ERROR: u32 = 0x40;
-    Ok((used > 0 && flags & V4L2_BUF_FLAG_ERROR == 0).then_some(used))
+    // Archive every observed transport buffer, even ERROR/empty buffers. The
+    // consumer rejects them only AFTER the original bytes have reached its sink.
+    Ok(Some(used))
 }
 
 fn cleanup_mmap(mappings: &[(*mut c_void, usize)]) {
@@ -499,9 +513,9 @@ mod tests {
     use std::mem::{offset_of, size_of};
 
     #[test]
-    fn corrupt_frames_are_skipped_but_oversized_payloads_remain_fatal() {
-        assert_eq!(usable_frame_length(100, 128, 0x40).unwrap(), None);
-        assert_eq!(usable_frame_length(0, 128, 0).unwrap(), None);
+    fn original_flagged_and_empty_frames_reach_recorder_but_oversized_remain_fatal() {
+        assert_eq!(usable_frame_length(100, 128, 0x40).unwrap(), Some(100));
+        assert_eq!(usable_frame_length(0, 128, 0).unwrap(), Some(0));
         assert_eq!(usable_frame_length(100, 128, 0).unwrap(), Some(100));
         for flags in [0, 0x40] {
             assert_eq!(

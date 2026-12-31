@@ -31,7 +31,8 @@ pub fn adaptive_threshold(gray: &[u8], cfg: &StripeConfig) -> u32 {
         .step_by(256)
         .fold((0u64, 0u64), |(s, n), &v| (s + v as u64, n + 1));
     let mean = sum.checked_div(count).unwrap_or(0);
-    (mean as u32 + cfg.threshold_offset).clamp(cfg.threshold_min, cfg.threshold_max)
+    let max_dn = cfg.threshold_max.max(cfg.threshold_min);
+    (mean as u32 + cfg.threshold_offset).clamp(cfg.threshold_min, max_dn)
 }
 
 pub trait StripeExtractor: Send + Sync {

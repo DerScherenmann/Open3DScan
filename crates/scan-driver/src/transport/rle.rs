@@ -1,45 +1,19 @@
 //! Decoder for the Orbbec MX6600 16-bit byte-swapped RLE frame format (`3360 x 1200`).
 
-/// Unpacked row stride for `1920x1200` Orbbec RLE laser-mode frames:
-/// `1920` (8-bit MSB gray) + `960` (aux/mask) + `480` (2-bit LSBs = 10-bit sensor data).
-pub const RLE_ROW_STRIDE_1920: usize = 3360;
+#[path = "../../../scan-io/src/capture_integrity/rle_tokens.rs"]
+mod rle_tokens;
+pub use rle_tokens::RLE_ROW_STRIDE_1920;
 
-/// Decode a 16-bit byte-swapped Orbbec RLE frame into raw unpacked bytes.
-/// Stops early if a corrupted stream exceeds `expected_len + 64` bytes.
+/// Expand complete tokens up to the diagnostic limit.
 pub fn decode_rle_bytes(raw: &[u8], expected_len: usize) -> Vec<u8> {
-    let n = raw.len() & !1;
-    let max_len = expected_len.saturating_add(64);
     let mut out = Vec::with_capacity(expected_len);
-
-    let byte_at = |idx: usize| -> u8 { raw[idx ^ 1] };
-
-    let mut i = 0usize;
-    while i < n && out.len() <= max_len {
-        let ctrl = byte_at(i);
-        i += 1;
-        if ctrl == 0 {
-            break;
-        }
-        if (ctrl & 0x80) != 0 {
-            let count = (ctrl & 0x7f) as usize;
-            if i >= n {
-                break;
-            }
-            let val = byte_at(i);
-            i += 1;
-            let take = count.min(max_len.saturating_sub(out.len()) + 1);
-            out.resize(out.len() + take, val);
+    let _ = rle_tokens::walk(raw, expected_len.saturating_add(64), |i, value, count| {
+        if let Some(val) = value {
+            out.resize(out.len() + count, val);
         } else {
-            let count = ctrl as usize;
-            let avail = (n - i)
-                .min(count)
-                .min(max_len.saturating_sub(out.len()) + 1);
-            for k in 0..avail {
-                out.push(byte_at(i + k));
-            }
-            i += avail;
+            out.extend((i..i + count).map(|k| raw[k ^ 1]));
         }
-    }
+    });
     out
 }
 
@@ -84,102 +58,49 @@ pub fn extract_gray8_from_rle(raw: &[u8], width: usize, height: usize) -> Result
     };
     let expected = row_stride * height;
     let total_gray = width * height;
-    let n = raw.len() & !1;
-    let max_len = expected.saturating_add(64);
     let mut gray = Vec::with_capacity(total_gray);
-
-    let mut i = 0usize;
-    let mut decoded = 0usize;
-    let mut col = 0usize;
-
-    while i < n && decoded <= max_len {
-        let ctrl = raw[i ^ 1];
-        i += 1;
-        if ctrl == 0 {
-            break;
-        }
-        if (ctrl & 0x80) != 0 {
-            let count = (ctrl & 0x7f) as usize;
-            if i >= n {
-                break;
-            }
-            let val = raw[i ^ 1];
-            i += 1;
-            let mut rem = count.min(max_len.saturating_sub(decoded) + 1);
-            decoded += rem;
-            while rem > 0 {
-                if col < width {
-                    let take = rem.min(width - col);
-                    let cap_left = total_gray.saturating_sub(gray.len());
-                    let write = take.min(cap_left);
-                    if write > 0 {
-                        gray.resize(gray.len() + write, val);
-                    }
-                    col += take;
-                    rem -= take;
+    let mut col = 0;
+    let result = rle_tokens::walk(raw, expected, |mut i, value, mut rem| {
+        while rem > 0 {
+            let take = rem.min(row_stride - col);
+            let write = take.min(width.saturating_sub(col));
+            if write > 0 {
+                if let Some(val) = value {
+                    gray.resize(gray.len() + write, val);
                 } else {
-                    let skip = rem.min(row_stride - col);
-                    col += skip;
-                    rem -= skip;
-                }
-                if col == row_stride {
-                    col = 0;
+                    let mut pos = i;
+                    let mut k = 0usize;
+                    if (pos & 1) != 0 {
+                        gray.push(raw[pos ^ 1]);
+                        pos += 1;
+                        k += 1;
+                    }
+                    let pair_bytes = (write - k) & !1;
+                    if pair_bytes > 0 {
+                        let (pairs, _) = raw[pos..pos + pair_bytes].as_chunks::<2>();
+                        for &[b0, b1] in pairs {
+                            gray.push(b1);
+                            gray.push(b0);
+                        }
+                        pos += pair_bytes;
+                        k += pair_bytes;
+                    }
+                    if k < write {
+                        gray.push(raw[pos ^ 1]);
+                    }
                 }
             }
-        } else {
-            let count = ctrl as usize;
-            let mut rem = (n - i).min(count).min(max_len.saturating_sub(decoded) + 1);
-            decoded += rem;
-            while rem > 0 {
-                if col < width {
-                    let take = rem.min(width - col);
-                    let cap_left = total_gray.saturating_sub(gray.len());
-                    let write = take.min(cap_left);
-                    if write > 0 {
-                        let mut k = 0usize;
-                        if (i & 1) != 0 {
-                            gray.push(raw[i ^ 1]);
-                            i += 1;
-                            k += 1;
-                        }
-                        let pair_bytes = (write - k) & !1;
-                        if pair_bytes > 0 {
-                            let (pairs, _) = raw[i..i + pair_bytes].as_chunks::<2>();
-                            for &[b0, b1] in pairs {
-                                gray.push(b1);
-                                gray.push(b0);
-                            }
-                            i += pair_bytes;
-                            k += pair_bytes;
-                        }
-                        if k < write {
-                            gray.push(raw[i ^ 1]);
-                            i += 1;
-                        }
-                        i += take - write;
-                    } else {
-                        i += take;
-                    }
-                    col += take;
-                    rem -= take;
-                } else {
-                    let skip = rem.min(row_stride - col);
-                    i += skip;
-                    col += skip;
-                    rem -= skip;
-                }
-                if col == row_stride {
-                    col = 0;
-                }
+            i += take;
+            col += take;
+            rem -= take;
+            if col == row_stride {
+                col = 0;
             }
         }
-    }
-
-    if decoded != expected {
-        return Err(format!(
-            "corrupted/truncated RLE frame: decoded {decoded} bytes, expected exact {expected} ({row_stride}x{height})",
-        ));
-    }
+    });
+    result.map_err(|decoded| {
+        format!("corrupted/truncated RLE frame: decoded {decoded} bytes, expected exact {expected} ({row_stride}x{height})")
+    })?;
     Ok(gray)
 }
 
@@ -210,5 +131,15 @@ mod tests {
         let wire = [0xAA, 0x02, 0x84, 0xBB, 0x00, 0x11];
         let decoded = decode_rle_bytes(&wire, 6);
         assert_eq!(decoded, vec![0xAA, 0xBB, 0x11, 0x11, 0x11, 0x11]);
+    }
+
+    #[test]
+    fn literal_must_be_complete_even_when_available_bytes_fill_last_row() {
+        // Logical [8,1,2,3,4,5,6,7]: stride 7 is filled but token is short.
+        assert!(extract_gray8_from_rle(&[1, 8, 3, 2, 5, 4, 7, 6], 4, 1).is_err());
+        assert_eq!(
+            extract_gray8_from_rle(&[1, 7, 3, 2, 5, 4, 7, 6], 4, 1).unwrap(),
+            [1, 2, 3, 4]
+        );
     }
 }

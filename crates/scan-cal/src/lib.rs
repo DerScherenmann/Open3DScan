@@ -3,6 +3,10 @@
 //! Creality CR-Scan Raptor.
 
 pub mod board;
+pub mod cal_store;
+pub mod calibrate_solve;
+pub mod capture;
+pub mod cbr1;
 pub mod extrinsics;
 pub mod geometry;
 pub mod model;

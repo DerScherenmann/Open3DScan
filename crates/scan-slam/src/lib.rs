@@ -8,6 +8,7 @@ pub mod math;
 pub mod metrology;
 pub mod multiscan;
 pub mod reloc;
+pub mod ssd;
 pub mod texture_track;
 pub mod tracker;
 pub mod tsdf;
@@ -25,6 +26,9 @@ pub use tracker::{
     TrackingEvent, TrackingLossReason, TrackingMonitor, TrackingMonitorConfig, TrackingState,
     rotation_align_to_plus_y,
 };
-pub use tsdf::{MarkerHole, TsdfMesh, TsdfVolume};
+pub use tsdf::{
+    ExtractOptions, ExtractionMask, FusionWeighting, MarkerHole, MeshTopology, SurfaceMethod,
+    TsdfIntegrationError, TsdfMesh, TsdfVolume, VertexStats, WeightingMode,
+};
 
 pub mod live;

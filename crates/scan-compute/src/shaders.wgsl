@@ -22,7 +22,7 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 fn scan_quality_color(q_in: f32) -> vec3<f32> {
     let q = clamp(q_in, 0.0, 1.0);
-    // 0.0 Light Blue (sparse/low accuracy) -> 0.35 Cyan-Green -> 0.70 Warm Gold -> 1.0 Vivid Orange (accurate, done)
+    // Relative support, not calibrated accuracy: light blue -> cyan-green -> gold -> orange.
     let c0 = vec3<f32>(0.34, 0.80, 0.96);
     let c1 = vec3<f32>(0.22, 0.82, 0.62);
     let c2 = vec3<f32>(0.96, 0.74, 0.14);
@@ -147,17 +147,13 @@ fn vs_point(
     let wp = (u_cam.model * vec4<f32>(inst.position, 1.0)).xyz;
     let local_n = decode_oct_normal(inst.normal_oct);
     let raw_wn = (u_cam.model * vec4<f32>(local_n, 0.0)).xyz;
-    let v_dir = normalize(u_cam.eye_pos.xyz - wp);
-    let wn = normalize(select(v_dir, raw_wn, dot(raw_wn, raw_wn) > 1e-8));
-
-    // Orient surfel in the surface tangent plane; smoothly tilt toward camera only at extreme
-    // grazing angles so silhouettes stay watertight while flat/curved faces merge cleanly.
-    let ndotv = dot(wn, v_dir);
-    let facing_n = select(-wn, wn, ndotv >= 0.0);
-    let disc_n = normalize(mix(v_dir, facing_n, smoothstep(0.0, 0.45, abs(ndotv))));
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(disc_n.y) > 0.9);
-    let tangent = normalize(cross(up_ref, disc_n));
-    let bitangent = cross(disc_n, tangent);
+    // Keep the disc in the measured tangent plane, even at grazing incidence.
+    // Only points without a usable normal face the camera (MISSING_NORMAL_OCT).
+    let oriented = inst.normal_oct != 0x80008000u && dot(raw_wn, raw_wn) > 1e-8;
+    let wn = normalize(select(u_cam.eye_pos.xyz - wp, raw_wn, oriented));
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.y) > 0.9);
+    let tangent = normalize(cross(up_ref, wn));
+    let bitangent = cross(wn, tangent);
 
     // World-space surfel radius coupled to voxel spacing, with screen-space floor/ceiling
     // so zoomed-out scans stay solid and zoomed-in views bound overdraw.
@@ -182,7 +178,8 @@ fn vs_point(
     out.world_normal = wn;
     out.color = unpack4x8unorm(inst.color_rgba8);
     out.deviation = unpack2x16snorm(inst.dev_quality).x * 100.0;
-    out.quality = unpack2x16unorm(inst.dev_quality).y;
+    let quality_code = inst.dev_quality >> 16u;
+    out.quality = select(f32(quality_code) / 65534.0, -1.0, quality_code == 65535u);
     return out;
 }
 
@@ -198,7 +195,8 @@ fn fs_point(in: PointVertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, sel), 1.0);
     }
     let mode = u32(u_cam.params.x + 0.5);
-    if mode == 6u {
+    // Unknown quality uses solid shading, including in mixed scenes.
+    if mode == 6u && in.quality >= 0.0 {
         let qc = srgb_to_linear(scan_quality_color(in.quality));
         return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, qc), 1.0);
     }
