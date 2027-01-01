@@ -27,6 +27,7 @@ fn frame(kind: StreamKind, sequence: u32, pixels: usize) -> Vec<RawRecord> {
         transport_timestamp_us: camera.timestamp_us,
         transport_flags: 0,
         uvc_pts: None,
+        v4l2_pts: None,
     }
     .to_record();
     vec![camera, timing]

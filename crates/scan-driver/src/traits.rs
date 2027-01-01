@@ -148,6 +148,9 @@ pub type RecordBatchSink = Box<dyn FnMut(Vec<CaptureRecord>) -> io::Result<()> +
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionHealth {
+    pub ir1_recovery_enabled: bool,
+    pub partial_ir1_frames: u64,
+    pub ir1_gaps: std::collections::VecDeque<(u32, i64, std::ops::Range<usize>)>,
     /// Valid direct pairs received before the live consumer was ready.
     pub startup_pairs: u64,
     pub live_queue_dropped_pairs: u64,
@@ -246,6 +249,17 @@ pub trait ScannerSession: Send {
     /// Queue a read on the USB control thread; never block frame processing.
     fn request_temperature(&self, _reply: std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// V4L2 seven-line centroid refinement; separate from direct-only estimators.
+    fn v4l2_10bit(&self) -> bool {
+        false
+    }
+    /// Only the interactive scanning backend opts in, never calibration.
+    fn enable_ir1_recovery(&self) {}
+    fn ir1_gap(&self, _seq: u32, _us: i64) -> Option<std::ops::Range<usize>> { None }
+    /// Optional original UVC clock, never a synthesized kernel or receipt timestamp.
+    fn v4l2_pts(&self, _stream: u8, _sequence: u32, _timestamp_us: i64) -> Option<u32> {
+        None
     }
     fn precision_geometry(&self) -> Option<PrecisionGeometry> {
         None

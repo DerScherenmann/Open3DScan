@@ -1,9 +1,10 @@
 //! Raptor FW 1.5.9, 50 Hz IR2 only. See orbbec-rle-frame.md §19.
 //! Keep entropy in transmission order, not decoded pixels or guessed blank blocks.
 const HEADER: usize = 328;
+mod relock;
 const BLOCKS: usize = 240 * 150;
-// Never let an untrusted stream build an unbounded delay. One whole block row
-// would be outside the observed horizontal slip model.
+// JPEG prediction spans rows. The live FIFO must stay below one full image;
+// the offline horizontal-only trial is separately limited to one row.
 const ROW: usize = 240;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -177,6 +178,7 @@ impl Prefix {
 
 #[derive(Default)]
 pub struct Decoder {
+    recovery: relock::Recovery,
     format: Option<Format>,
     previous: Option<u32>,
     prefix: Prefix,
@@ -184,19 +186,35 @@ pub struct Decoder {
     jpeg: Vec<u8>,
 }
 impl Decoder {
-    /// Call on transport faults. Never reuse this state between sessions.
+    /// Full reset for a new session or JPEG format.
     pub fn reset(&mut self) {
+        self.recovery = Default::default();
+        self.discontinuity();
+    }
+
+    /// Drop buffered bits after transport loss, keeping the restart anchor for relock.
+    pub fn discontinuity(&mut self) {
+        self.recovery.lost(self.prefix.blocks);
         self.previous = None;
         self.prefix = Prefix::default();
     }
 
+    pub(crate) fn confirming(&self) -> bool {
+        self.recovery.confirming
+    }
+
+    #[cfg(test)]
     fn prepare(&mut self, raw: &[u8], pts: u32) -> Result<bool> {
+        self.prepare_bounded(raw, pts, 1)
+    }
+
+    fn prepare_bounded(&mut self, raw: &[u8], pts: u32, limit: usize) -> Result<bool> {
         let h = raw.get(..HEADER).ok_or("short IR2 header")?;
         if self
             .previous
             .is_some_and(|p| !(15000..=25000).contains(&pts.wrapping_sub(p)))
         {
-            self.reset();
+            self.discontinuity();
         }
         if self.format.as_ref().is_none_or(|f| f.header != h) {
             self.reset();
@@ -216,19 +234,59 @@ impl Decoder {
         let padding =
             |p: usize| end - p < 8 && (p..end).all(|i| self.entropy[i / 8] & (128 >> (i % 8)) != 0);
         let mut next = old;
-        if !padding(bit) {
-            format.block(&self.entropy, &mut bit, end)?;
-            next += 1;
-            if next >= ROW || !padding(bit) {
+        while !padding(bit) {
+            if next - old >= limit || next + 1 >= BLOCKS {
                 return Err("unexpected IR2 block surplus");
             }
+            format.block(&self.entropy, &mut bit, end)?;
+            next += 1;
         }
+        if self.recovery.active() {
+            let boundary = self.recovery.locate(format, &self.entropy, end, next - old)?;
+            if !self.recovery.confirming || boundary != (next, cut) {
+                self.recovery.seed(&mut self.prefix, &self.entropy, bit, boundary);
+                self.previous = Some(pts);
+                return Err(relock::HOLD);
+            }
+        }
+        let delta = if next == 0 { 0 } else { format.delta(&self.entropy, cut)? };
+        self.recovery.observe(next, delta, h[25]);
         if next != 0 {
             self.prefix.join(h, &self.entropy, cut, &mut self.jpeg);
             self.prefix.save(&self.entropy, cut, bit, next);
         }
         self.previous = Some(pts);
         Ok(next != 0)
+    }
+
+    /// Offline hypothesis only. Discard the first clean frame after a reset and
+    /// seed a separate decoder from its real trailing blocks, never stale bits.
+    /// `phase` is the candidate offset at the beginning of that frame.
+    pub fn trial_from_tail(
+        raw: &[u8],
+        pts: u32,
+        phase: usize,
+    ) -> std::result::Result<Self, String> {
+        let mut candidate = Self::default();
+        candidate.decode(raw, pts)?;
+        let count = phase.saturating_add(candidate.pending_blocks());
+        if count >= ROW {
+            return Err("trial exceeds IR2 block row".into());
+        }
+        if phase != 0 {
+            let format = candidate.format.as_ref().ok_or("missing IR2 format")?;
+            let end = (candidate.entropy.len() - 3) * 8;
+            let mut bit = 0;
+            for _ in 0..BLOCKS - phase {
+                format.block(&candidate.entropy, &mut bit, end)?;
+            }
+            let cut = bit;
+            for _ in 0..count {
+                format.block(&candidate.entropy, &mut bit, end)?;
+            }
+            candidate.prefix.save(&candidate.entropy, cut, bit, count);
+        }
+        Ok(candidate)
     }
 
     /// Complete blocks reserved for the following image, not a pixel correction.
@@ -238,14 +296,24 @@ impl Decoder {
 
     /// One ordered IR2 image, before filtering or pairing. `pts` is the UVC clock.
     pub fn decode(&mut self, raw: &[u8], pts: u32) -> std::result::Result<Vec<u8>, String> {
+        self.decode_at(raw, pts, 1)
+    }
+
+    /// One clock domain per decoder: direct PTS or low 32 bits of monotonic µs.
+    pub(crate) fn decode_at(
+        &mut self,
+        raw: &[u8],
+        tick: u32,
+        limit: usize,
+    ) -> std::result::Result<Vec<u8>, String> {
         let result = self
-            .prepare(raw, pts)
+            .prepare_bounded(raw, tick, limit)
             .map_err(str::to_owned)
             .and_then(|changed| {
                 crate::rle::decode_mjpg_gray(if changed { &self.jpeg } else { raw }, 1920, 1200)
             });
-        if result.is_err() {
-            self.reset();
+        if let Err(error) = &result && error != relock::HOLD {
+            self.discontinuity();
         }
         result
     }

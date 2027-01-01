@@ -133,7 +133,9 @@ impl CaptureConfig {
     }
 }
 
-/// Kind 13: V4L2 (1) or host receipt plus raw UVC presentation ticks (2).
+/// Kind 13: V4L2 (1), direct USB (2), V4L2 with optional UVCH metadata (3).
+/// `uvc_pts` identifies the direct clock domain only. Read a supplemental
+/// device stamp from the original timing payload via `v4l2_pts`.
 /// Neither clock is a verified device exposure time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureTiming {
@@ -143,6 +145,8 @@ pub struct CaptureTiming {
     pub transport_timestamp_us: i64,
     pub transport_flags: u32,
     pub uvc_pts: Option<u32>,
+    /// Genuine UVCH sample, if present. Does not select direct USB pairing.
+    pub v4l2_pts: Option<u32>,
 }
 impl CaptureTiming {
     pub fn encode(&self) -> Vec<u8> {
@@ -155,13 +159,17 @@ impl CaptureTiming {
             p[0] = 2;
             p[2] = 0;
             p.extend_from_slice(&pts.to_le_bytes());
+        } else if let Some(pts) = self.v4l2_pts {
+            p[0] = 3;
+            p.extend_from_slice(&pts.to_le_bytes());
         }
         p
     }
     pub fn decode(p: &[u8]) -> io::Result<Self> {
+        let uvch = p.len() == 32 && matches!(p[..4], [3, 1 | 2, 1, 0]);
         let direct = p.len() == 32 && matches!(p[..4], [2, 1 | 2, 0, 0])
             && p[8..16] == p[16..24] && p[24..28] == [0; 4];
-        if !direct && (p.len() != 28 || p[0] != 1 || p[2] != 1 || p[3] != 0) {
+        if !direct && !uvch && (p.len() != 28 || p[0] != 1 || p[2] != 1 || p[3] != 0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid CaptureTiming schema/clock flags",
@@ -182,6 +190,7 @@ impl CaptureTiming {
             transport_timestamp_us: i64::from_le_bytes(p[16..24].try_into().unwrap()),
             transport_flags: u32::from_le_bytes(p[24..28].try_into().unwrap()),
             uvc_pts: direct.then(|| u32::from_le_bytes(p[28..32].try_into().unwrap())),
+            v4l2_pts: uvch.then(|| u32::from_le_bytes(p[28..32].try_into().unwrap())),
         })
     }
     pub fn to_record(self) -> RawRecord {
@@ -485,6 +494,7 @@ mod corruption_tests {
             transport_timestamp_us: 4_000,
             transport_flags: 0x2040,
             uvc_pts: None,
+            v4l2_pts: None,
         };
         let payload = timing.encode();
         assert_eq!(&payload[..4], &[1, 1, 1, 0]);
@@ -499,6 +509,25 @@ mod corruption_tests {
         let mut fabricated = payload;
         fabricated[2] |= 2;
         assert!(CaptureTiming::decode(&fabricated).is_err());
+    }
+    #[test]
+    fn uvch_preserves_kernel_and_receipt_without_claiming_direct_transport() {
+        let mut p = vec![3, 2, 1, 0];
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(&234i64.to_le_bytes());
+        p.extend_from_slice(&123i64.to_le_bytes());
+        p.extend_from_slice(&0x2000u32.to_le_bytes());
+        p.extend_from_slice(&u32::MAX.to_le_bytes());
+        let t = CaptureTiming::decode(&p).unwrap();
+        assert_eq!((t.host_receipt_us, t.transport_timestamp_us), (234, 123));
+        assert_eq!(t.uvc_pts, None);
+        assert_eq!(t.v4l2_pts, Some(u32::MAX));
+        assert_eq!(t.encode(), p);
+        p[2] = 0;
+        assert!(CaptureTiming::decode(&p).is_err());
+        p[2] = 1;
+        p.pop();
+        assert!(CaptureTiming::decode(&p).is_err());
     }
     #[test]
     fn bulk_timing_preserves_wrapping_pts_without_exposure_claim() {

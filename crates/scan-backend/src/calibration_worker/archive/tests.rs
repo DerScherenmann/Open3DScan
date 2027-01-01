@@ -46,6 +46,7 @@ fn direct_profile_roundtrip() {
                 transport_timestamp_us: r.timestamp_us,
                 transport_flags: 0,
                 uvc_pts: Some(i as u32),
+                v4l2_pts: None,
             };
             Arc::new((r, timing))
         });
@@ -161,6 +162,7 @@ fn direct_profile_roundtrip() {
             transport_timestamp_us: r.timestamp_us,
             transport_flags: 0,
             uvc_pts: Some(r.kind as u32),
+            v4l2_pts: None,
         };
         Arc::new((r, timing))
     });
@@ -306,6 +308,7 @@ fn feed_timed(sink: &mut scan_driver::RecordSink, stream: StreamKind, seq: u32, 
         transport_timestamp_us: 1000 + i64::from(seq),
         transport_flags: 0,
         uvc_pts: pts,
+        v4l2_pts: None,
     };
     for r in [
         RawRecord {
@@ -609,6 +612,7 @@ fn synthetic_1056_crc_valid_substitution_and_stale_sample() {
             transport_timestamp_us: 2_990_000,
             transport_flags: 0,
             uvc_pts: None,
+            v4l2_pts: None,
         };
         Arc::new((
             RawRecord {
@@ -770,6 +774,7 @@ fn save_member(a: &mut Archive, slot: usize, index: Option<usize>, seq: u32) -> 
             transport_timestamp_us: receipt,
             transport_flags: 0,
             uvc_pts: Some(seq),
+            v4l2_pts: None,
         };
         Arc::new((
             RawRecord {

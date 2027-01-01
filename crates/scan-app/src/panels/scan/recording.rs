@@ -1,35 +1,59 @@
 use super::tr;
 use egui::Ui;
 use scan_api::{AppStateSnapshot, LogLevel, RecordingMode, RecordingSettings};
-use scan_backend::CaptureProfile;
+
+#[cfg(target_os = "linux")]
+fn raw_minutes(free: u64) -> u64 {
+    free.saturating_sub(8 << 30) / 130_000_000 / 60
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn estimate_reserves_space_without_underflow() {
+    assert_eq!(raw_minutes(0), 0);
+    assert_eq!(raw_minutes((8 << 30) + 7_800_000_000), 1);
+}
+
+#[cfg(target_os = "linux")]
+fn estimate(ui: &Ui) -> Option<u64> {
+    let key = ui.scope_id().with("raw_minutes");
+    let now = ui.input(|i| i.time);
+    if let Some((at, value)) = ui.ctx().data(|d| d.get_temp::<(f64, Option<u64>)>(key))
+        && now - at < 5.0 {
+        return value;
+    }
+    let value = scan_backend::capture_directory().and_then(|path| {
+        let dir = path.ancestors().find(|p| p.exists())?;
+        scan_slam::ssd::free_bytes(dir).ok().map(raw_minutes)
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(key, (now, value)));
+    value
+}
 
 pub(super) fn options(
     ui: &mut Ui,
     value: &mut RecordingSettings,
-    profile: CaptureProfile,
     de: bool,
 ) {
     let t = |a, b| tr(de, a, b);
     ui.strong(t("Aufzeichnung und Leistung", "Recording and performance"));
-    let enabled = profile == CaptureProfile::HighEnd;
-    if !enabled {
-        ui.small(t(
-            "Nur für High-End. Dieses Profil startet keine automatische RAW-Aufzeichnung.",
-            "High-End only. This profile does not start automatic RAW recording.",
-        ));
+    ui.small(t("Standard: Messdaten und Bearbeitungshistorie. Bei 7 Linien mit Markern und festem Raster auch Linien-IDs, Posen und verfügbare Marker-RMS.",
+        "Standard: measurements and edit history. With 7 lines, markers and a fixed grid: line IDs, poses and available marker RMS."));
+    let mut raw = value.mode != RecordingMode::Standard;
+    if ui.checkbox(&mut raw, t("Sensordaten zusätzlich archivieren (RAW)", "Archive sensor data (RAW)")).changed() {
+        value.mode = if raw { RecordingMode::Full } else { RecordingMode::Standard };
     }
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut value.mode, RecordingMode::Standard, "Standard");
-            ui.selectable_value(&mut value.mode, RecordingMode::Full, t("Vollständig", "Full"));
-            ui.selectable_value(&mut value.mode, RecordingMode::Diagnostics, t("Diagnose", "Diagnostics"));
-        });
-        ui.small(match value.mode {
-            RecordingMode::Standard => t("Messdaten ohne automatisches Kamera-RAW.", "Measurements without automatic camera RAW."),
-            RecordingMode::Full => t("Messdaten und Kamera-RAW mit Zeitstempeln. Schneller Speicher und viel Platz nötig.", "Measurements and camera RAW with timestamps. Requires fast storage and ample disk space."),
-            RecordingMode::Diagnostics => t("Wie Vollständig, zusätzlich ausführliches Leistungsprotokoll.", "Full recording plus verbose performance logging."),
-        });
-        ui.add_enabled_ui(value.mode != RecordingMode::Standard, |ui| {
+    if raw {
+        ui.small(t("Originalbilder für spätere Neuberechnung. Bleibt bis zum Abwählen aktiv.", "Original frames for reprocessing. Stays on until unchecked."));
+        #[cfg(target_os = "linux")]
+        if let Some(minutes) = estimate(ui) {
+            ui.small(format!("{} {minutes} min (130 MB/s · 8 GiB Reserve)", t("Geschätzt:", "Estimated:")));
+        }
+        let mut verbose = value.mode == RecordingMode::Diagnostics;
+        if ui.checkbox(&mut verbose, t("Diagnose", "Diagnostics")).changed() {
+            value.mode = if verbose { RecordingMode::Diagnostics } else { RecordingMode::Full };
+        }
+        ui.scope(|ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(t("RAW-Puffer", "RAW buffer"));
                 ui.selectable_value(&mut value.buffer_mib, 0, "Auto");
@@ -39,7 +63,7 @@ pub(super) fn options(
             });
             ui.small(t("Auto: 2048 MiB. Maximal 1/8 des verfügbaren RAM, auch bei manueller Wahl. Gilt nur für die Schreibwarteschlange, nicht für den gesamten RAM-Verbrauch.", "Auto: 2048 MiB. Capped at 1/8 of available RAM even with a manual limit. Applies to the write queue, not total RAM usage."));
         });
-    });
+    }
 }
 
 pub(super) fn stereo_status(ui: &mut Ui, d: &scan_api::DeviceStatus, de: bool) {

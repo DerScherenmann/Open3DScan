@@ -377,7 +377,9 @@ struct OrbbecSession {
     white_led_level: Arc<AtomicU8>,
     stream_synced: AtomicBool,
     imu_rx: Receiver<(SessionPacket, Instant)>,
-    rx: Receiver<(SessionPacket, Instant)>,
+    rx: Receiver<(CameraPacket, Instant)>,
+    v4l: std::cell::RefCell<V4lDelivery>,
+    v4l_10bit: bool,
     buttons: Receiver<(ButtonEvent, Instant)>,
     ctrl_tx: mpsc::SyncSender<UsbCtrlCmd>,
     ctrl_settle_until_us: Arc<AtomicI64>,
@@ -386,19 +388,54 @@ struct OrbbecSession {
     recorder: SharedSink,
 }
 
-fn send_packet(
-    tx: &mpsc::SyncSender<(SessionPacket, Instant)>,
+// Keep the low plane in the same bounded queue entry: a dropped frame
+// cannot publish precision or overwrite a frame still waiting for delivery.
+struct CameraPacket(SessionPacket, Option<Vec<u8>>, Option<u32>);
+
+#[derive(Default)]
+struct V4lDelivery {
+    frames: [std::collections::VecDeque<FrameSidecar>; 2],
+}
+
+struct FrameSidecar {
+    low: Option<Vec<u8>>,
+    sequence: u32,
+    timestamp_us: i64,
+    pts: Option<u32>,
+}
+
+impl V4lDelivery {
+    fn deliver(&mut self, CameraPacket(packet, low, pts): CameraPacket) -> SessionPacket {
+        let (eye, sequence, timestamp_us) = match &packet {
+            SessionPacket::Ir1 { sequence, timestamp_us, .. } => (0, *sequence, *timestamp_us),
+            SessionPacket::Ir2 { sequence, timestamp_us, .. } => (1, *sequence, *timestamp_us),
+            _ => return packet,
+        };
+        // StereoSynchronizer holds up to eight unpaired frames per eye.
+        let history = &mut self.frames[eye];
+        if history.len() == 8 {
+            history.pop_front();
+        }
+        history.push_back(FrameSidecar { sequence, timestamp_us, pts, low });
+        packet
+    }
+}
+
+fn send_packet<T>(
+    tx: &mpsc::SyncSender<(T, Instant)>,
     health: &Mutex<SessionHealth>,
-    packet: SessionPacket,
+    packet: T,
     rejection: Option<(&SharedSink, u8, u32, i64)>,
-) {
+) -> bool {
     if tx.try_send((packet, Instant::now())).is_err() {
         health.lock().unwrap().dropped_packets += 1;
         if let Some((sink, stream, sequence, timestamp_us)) = rejection {
             // Reason 3 is downstream queue backpressure; the original survives.
             reject_frame(sink, health, stream, sequence, timestamp_us, 3);
         }
+        return false;
     }
+    true
 }
 
 fn record(sink: &SharedSink, health: &Mutex<SessionHealth>, rec: CaptureRecord) {
@@ -465,6 +502,11 @@ fn process_camera_frame<T>(
         payload.extend_from_slice(&frame.host_receipt_us.to_le_bytes());
         payload.extend_from_slice(&frame.timestamp_us.to_le_bytes());
         payload.extend_from_slice(&frame.transport_flags.to_le_bytes());
+        if matches!(kind, 1 | 2) && let Some(pts) = frame.uvc_pts {
+            // V4L2 plus UVCH. Never masquerade as direct USB (schema 2).
+            payload[0] = 3;
+            payload.extend_from_slice(&pts.to_le_bytes());
+        }
         let timing = CaptureRecord {
             kind: 13,
             width: 0,
@@ -550,12 +592,53 @@ fn verify_trial_interval((num, den): (u32, u32)) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn decode_camera_gray(
     sink: &SharedSink,
     health: &Mutex<SessionHealth>,
     stream: u8,
     frame: &mut crate::transport::v4l2::CapturedFrame,
 ) -> Option<Vec<u8>> {
+    decode_ir(sink, health, stream, frame, &mut IrDecoder::Standard).map(|(gray, _)| gray)
+}
+
+fn raptor_v4l_profile(
+    driver: &str,
+    mode: ScanMode,
+    size_rate: (u32, u32, u32),
+    fourcc: u32,
+    (num, den): (u32, u32),
+) -> bool {
+    driver == "creality-raptor"
+        && mode == ScanMode::BlueLaser7Line
+        && size_rate == (1920, 1200, 50)
+        && fourcc == FOURCC_MJPG
+        && num != 0
+        && u64::from(num) * 50 == u64::from(den)
+}
+
+enum IrDecoder {
+    Standard,
+    RaptorIr1,
+    RaptorIr2(crate::transport::raptor_ir2::V4lDecoder),
+}
+
+impl IrDecoder {
+    fn reset(&mut self) {
+        if let Self::RaptorIr2(decoder) = self {
+            decoder.discontinuity();
+        }
+    }
+}
+
+fn decode_ir(
+    sink: &SharedSink,
+    health: &Mutex<SessionHealth>,
+    stream: u8,
+    frame: &mut crate::transport::v4l2::CapturedFrame,
+    decoder: &mut IrDecoder,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut low = None;
     let result = process_camera_frame(sink, health, stream, frame, |frame| {
         let fmt = frame.format;
         let (w, h) = (fmt.width as usize, fmt.height as usize);
@@ -564,19 +647,53 @@ fn decode_camera_gray(
             FOURCC_MJPG if stream == 2 && (w, h) == (1920, 1200)
                 && !frame.data.starts_with(&[0xff, 0xd8, 0xff]) =>
             {
+                decoder.reset();
                 Err(format!("missing JPEG header ({} bytes)", frame.data.len()))
             }
-            FOURCC_MJPG => decode_mjpg_gray(&frame.data, w, h).map(Some),
+            FOURCC_MJPG => match decoder {
+                IrDecoder::RaptorIr1 => {
+                    let (gray, bits) = crate::transport::rle::extract_gray8_with_low2_from_rle(
+                        &frame.data, w, h,
+                    ).or_else(|error| {
+                        if (stream, w, h) != (1, 1920, 1200) || !health.lock().unwrap().ir1_recovery_enabled {
+                            return Err(error);
+                        }
+                        let partial = crate::rle::recover_ir1(&frame.data).ok_or(error)?;
+                        let mut stats = health.lock().unwrap();
+                        // 64 in the transport queue + 8 pending in the synchronizer.
+                        // Failed sends are removed below so they cannot evict pending masks.
+                        if stats.ir1_gaps.len() >= 80 { stats.ir1_gaps.pop_front(); }
+                        stats.ir1_gaps.push_back((frame.sequence, frame.timestamp_us, partial.gap));
+                        stats.partial_ir1_frames += 1;
+                        Ok((partial.gray, partial.low))
+                    })?;
+                    low = Some(bits);
+                    Ok(Some(gray))
+                }
+                IrDecoder::RaptorIr2(jpeg) => jpeg
+                    .decode(&frame.data, frame.sequence, frame.timestamp_us, frame.uvc_pts)
+                    .map(Some),
+                IrDecoder::Standard => decode_mjpg_gray(&frame.data, w, h).map(Some),
+            },
             FOURCC_GREY if packed_frame(frame, 1) => Ok(None),
-            _ => Err("incorrect GREY frame length or format".into()),
+            _ => {
+                decoder.reset();
+                Err("incorrect GREY frame length or format".into())
+            }
         }
-    })?;
+    });
     match result {
-        Ok(gray) => {
-            health.lock().unwrap().last_decoded_ir_us[usize::from(stream - 1)] = frame.host_receipt_us;
-            Some(gray.unwrap_or_else(|| std::mem::take(&mut frame.data)))
+        None => {
+            decoder.reset();
+            None
         }
-        Err(error) => {
+        Some(Ok(gray)) => {
+            health.lock().unwrap().last_decoded_ir_us[usize::from(stream - 1)] = frame.host_receipt_us;
+            Some((gray.unwrap_or_else(|| std::mem::take(&mut frame.data)), low))
+        }
+        Some(Err(error)) => {
+            // The IR2 decoder invalidates corrupt data itself and may retain
+            // a newly validated tail while waiting for confirmation.
             reject_frame(
                 sink,
                 health,
@@ -703,6 +820,8 @@ impl OrbbecSession {
             stream_synced: AtomicBool::new(true),
             imu_rx,
             rx,
+            v4l: Default::default(),
+            v4l_10bit: false,
             buttons,
             ctrl_tx,
             ctrl_settle_until_us: Arc::clone(&ctrl_settle_until_us),
@@ -978,7 +1097,7 @@ impl OrbbecSession {
         if direct { session.start_bulk(dev, ready_tx.clone(), cfg.gain)?; }
 
         for (ir1, path) in paths {
-            let cam = V4l2Camera::open_streaming(&path)?;
+            let mut cam = V4l2Camera::open_streaming(&path)?;
             if !laser_mode && ir1 {
                 let _ = cam.set_exposure_absolute(cfg.exposure_us.clamp(100, 3000));
             }
@@ -1012,13 +1131,33 @@ impl OrbbecSession {
             let tx = tx.clone();
             let ready = ready_tx.clone();
             let (w, h) = (mode_spec.width, mode_spec.height);
+            let stream = if ir1 { 1 } else { 2 };
+            let mut decoder = if laser_mode && fw == (1, 5, 9) && raptor_v4l_profile(
+                &dev.info.driver_id,
+                cfg.scan_mode,
+                (actual.width, actual.height, fps),
+                actual.pixelformat,
+                time_per_frame,
+            ) {
+                cam.enable_raptor_metadata();
+                if ir1 {
+                    // Preserve the usual centroid estimator. Direct-USB profile-v3
+                    // is not a V4L2 calibration or replay contract.
+                    session.v4l_10bit = true;
+                    IrDecoder::RaptorIr1
+                } else {
+                    IrDecoder::RaptorIr2(crate::transport::raptor_ir2::V4lDecoder::default())
+                }
+            } else {
+                IrDecoder::Standard
+            };
             // Both workers inherit the same requested rate.
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
                 let mut cadence = Ir1Cadence::new(time_per_frame, fps);
                 let result = cam.stream_recycling(&stop, |frame| {
-                    let Some(gray8) =
-                        decode_camera_gray(&recorder, &health, if ir1 { 1 } else { 2 }, frame)
+                    let Some((gray8, low)) =
+                        decode_ir(&recorder, &health, stream, frame, &mut decoder)
                     else {
                         return;
                     };
@@ -1049,7 +1188,18 @@ impl OrbbecSession {
                             gray8,
                         }
                     };
-                    send_packet(&tx, &health, packet, Some((&recorder, if ir1 { 1 } else { 2 }, frame.sequence, frame.host_receipt_us)));
+                    if !send_packet(
+                        &tx,
+                        &health,
+                        CameraPacket(packet, low, frame.uvc_pts),
+                        Some((&recorder, stream, frame.sequence, frame.host_receipt_us)),
+                    ) {
+                        if ir1 {
+                            health.lock().unwrap().ir1_gaps.retain(|(seq, us, _)|
+                                (*seq, *us) != (frame.sequence, frame.timestamp_us));
+                        }
+                        decoder.reset();
+                    }
                 });
                 if let Err(e) = result {
                     health.lock().unwrap().fatal_error = Some(format!("{}: {e}", path.display()));
@@ -1102,12 +1252,12 @@ impl OrbbecSession {
                     send_packet(
                         &tx,
                         &health,
-                        SessionPacket::Rgb(RgbKeyframe {
+                        CameraPacket(SessionPacket::Rgb(RgbKeyframe {
                             width: 1280,
                             height: 800,
                             timestamp_us: frame.timestamp_us,
                             rgb8,
-                        }),
+                        }), None, None),
                         Some((&recorder, 3, frame.sequence, frame.host_receipt_us)),
                     );
                 });
@@ -1368,13 +1518,37 @@ impl ScannerSession for OrbbecSession {
     fn request_temperature(&self, reply: mpsc::SyncSender<io::Result<Vec<u8>>>) -> io::Result<()> {
         self.queue_control(UsbCtrlCmd::Temperature(reply))
     }
-    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
     fn precision_geometry(&self) -> Option<crate::traits::PrecisionGeometry> {
-        self.bulk_packets.as_ref()?.geometry
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Some(bulk) = &self.bulk_packets {
+            return bulk.geometry;
+        }
+        None
     }
-    #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+    fn v4l2_10bit(&self) -> bool {
+        self.v4l_10bit
+    }
+    fn enable_ir1_recovery(&self) {
+        if self.v4l_10bit { self.health.lock().unwrap().ir1_recovery_enabled = true; }
+    }
+    fn ir1_gap(&self, seq: u32, us: i64) -> Option<std::ops::Range<usize>> {
+        self.health.lock().unwrap().ir1_gaps.iter().rev()
+            .find(|f| f.0 == seq && f.1 == us).map(|f| f.2.clone())
+    }
+    fn v4l2_pts(&self, stream: u8, sequence: u32, timestamp_us: i64) -> Option<u32> {
+        let eye = usize::from(stream.checked_sub(1)?);
+        self.v4l.borrow().frames.get(eye)?.iter().rev()
+            .find(|f| f.sequence == sequence && f.timestamp_us == timestamp_us)?.pts
+    }
+
     fn take_ir1_precision(&self, sequence: u32, timestamp_us: i64) -> Option<Vec<u8>> {
-        self.bulk_packets.as_ref()?.take_precision(sequence, timestamp_us)
+        #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
+        if let Some(bulk) = &self.bulk_packets {
+            return bulk.take_precision(sequence, timestamp_us);
+        }
+        self.v4l.borrow_mut().frames[0].iter_mut().rev()
+            .find(|f| f.sequence == sequence && f.timestamp_us == timestamp_us)?
+            .low.take()
     }
 
     fn try_recv_timed(&self) -> Option<(SessionPacket, Instant)> {
@@ -1387,7 +1561,8 @@ impl ScannerSession for OrbbecSession {
         }
         #[cfg(all(target_os = "linux", feature = "experimental-ir1-bulk"))]
         if let Some(pkt) = self.bulk_packets.as_ref().and_then(bulk::Packets::next) { return Some(pkt); }
-        self.rx.try_recv().ok()
+        let (packet, queued) = self.rx.try_recv().ok()?;
+        Some((self.v4l.borrow_mut().deliver(packet), queued))
     }
 
     fn set_emitter_state(&self, state: EmitterState) -> io::Result<()> {
@@ -1668,6 +1843,8 @@ mod tests {
             emitter_off_confirmed: Default::default(), ir1_dev_path:PathBuf::new(), xu_unit_id:0,
             work_mode:mode, fw:(1,5,9), drive_policy:false, enable_blue_markers:true,
             white_led_level:Arc::new(AtomicU8::new(4)), stream_synced:AtomicBool::new(false),
+            v4l: Default::default(),
+            v4l_10bit: false,
             imu_rx, rx, buttons, ctrl_tx, ctrl_settle_until_us:Arc::new(AtomicI64::new(0)),
             workers:vec![], health:Arc::new(Mutex::new(SessionHealth::default())),
             recorder:Arc::new(Mutex::new(None)),
@@ -1828,6 +2005,8 @@ mod tests {
             emitter_off_confirmed: Default::default(), ir1_dev_path:PathBuf::new(), xu_unit_id:0,
             work_mode:WorkMode::ChipScaleSpeckle, fw:(1,5,9), drive_policy:false, enable_blue_markers:false,
             white_led_level:Arc::new(AtomicU8::new(0)), stream_synced:AtomicBool::new(false),
+            v4l: Default::default(),
+            v4l_10bit: false,
             imu_rx, rx, buttons, ctrl_tx, ctrl_settle_until_us:Arc::new(AtomicI64::new(0)),
             workers:vec![], health:Arc::new(Mutex::new(SessionHealth::default())),
             recorder:Arc::new(Mutex::new(None)),
@@ -1867,9 +2046,160 @@ mod tests {
     }
 
     #[test]
+    fn v4l_ir1_precision_follows_exact_dequeued_frame_once() {
+        let (mut session, _) = offline_session(WorkMode::LaserLines);
+        let (tx, rx) = mpsc::sync_channel(1);
+        session.rx = rx;
+        let packet = |sequence| SessionPacket::Ir1 {
+            sequence, timestamp_us: 123, width: 4, height: 1,
+            gray8: vec![7; 4], is_laser_frame: true,
+        };
+        send_packet(&tx, &session.health, CameraPacket(packet(9), Some(vec![0x1b]), None), None);
+        send_packet(&tx, &session.health, CameraPacket(packet(10), Some(vec![0xff]), None), None);
+        assert!(session.take_ir1_precision(9, 123).is_none());
+        let (SessionPacket::Ir1 { gray8, .. }, _) = session.try_recv_timed().unwrap() else {
+            panic!("expected IR1");
+        };
+        assert_eq!(gray8, [7; 4]);
+        assert!(session.take_ir1_precision(10, 123).is_none()); // queue overflow
+        // The synchronizer may still be waiting for IR2 when more IR1s arrive.
+        for seq in 11..18 {
+            send_packet(&tx, &session.health, CameraPacket(packet(seq), Some(vec![42]), None), None);
+            session.try_recv_timed().unwrap();
+        }
+        assert!(session.take_ir1_precision(8, 123).is_none());
+        assert!(session.take_ir1_precision(9, 124).is_none());
+        assert_eq!(session.take_ir1_precision(9, 123), Some(vec![0x1b]));
+        assert!(session.take_ir1_precision(9, 123).is_none());
+    }
+
+    #[test]
+    fn v4l_pts_is_bounded_and_keyed_by_eye_sequence_and_kernel_time() {
+        let (mut session, _) = offline_session(WorkMode::LaserLines);
+        let (tx, rx) = mpsc::sync_channel(1);
+        session.rx = rx;
+        let deliver = |packet, pts: Option<u32>| {
+            send_packet(&tx, &session.health, CameraPacket(packet, None, pts), None);
+            session.try_recv_timed().unwrap();
+        };
+        deliver(SessionPacket::Ir1 {
+            sequence: 7, timestamp_us: 111, width: 1, height: 1,
+            gray8: vec![0], is_laser_frame: true,
+        }, Some(0));
+        let right = |sequence| SessionPacket::Ir2 {
+            sequence, timestamp_us: 111, width: 1, height: 1, gray8: vec![0],
+        };
+        deliver(right(7), Some(1234));
+        assert_eq!(session.v4l2_pts(1, 7, 111), Some(0));
+        assert_eq!(session.v4l2_pts(2, 7, 111), Some(1234));
+        assert_eq!(session.v4l2_pts(2, 7, 112), None);
+        assert_eq!(session.v4l2_pts(2, 8, 111), None);
+        assert_eq!(session.v4l2_pts(0, 7, 111), None);
+        for seq in 8..80 {
+            deliver(right(seq), None);
+        }
+        assert_eq!(session.v4l2_pts(2, 7, 111), None);
+        assert_eq!(session.v4l2_pts(1, 7, 111), Some(0));
+    }
+
+    #[test]
+    fn v4l_partial_ir1_is_opt_in_and_keeps_both_planes() {
+        use crate::v4l2::{CapturedFrame, StreamFormat};
+        let (mut session, _) = offline_session(WorkMode::LaserLines);
+        session.v4l_10bit = true;
+        let mut wire = Vec::new();
+        for y in 0..1200 {
+            for (mut n, v) in [(1920, (y % 240 + 1) as u8), (960, 0), (480, 0x1b)] {
+                while n > 0 {
+                    let k = n.min(127);
+                    wire.extend([v, 128 + k as u8]);
+                    n -= k;
+                }
+            }
+        }
+        let mid = wire.len()/2;
+        wire[mid+1] = 0;
+        wire.resize(6*12276+4, 0);
+        let mut frame = CapturedFrame {
+            uvc_pts: None,
+            format: StreamFormat { width: 1920, height: 1200, pixelformat: FOURCC_MJPG,
+                bytesperline: 0, sizeimage: wire.len() as u32 },
+            sequence: 42, timestamp_us: 4000, host_receipt_us: 4125,
+            transport_flags: 0, data: wire.clone(),
+        };
+        let decode = |f: &mut CapturedFrame| decode_ir(&session.recorder, &session.health, 1, f, &mut IrDecoder::RaptorIr1);
+        assert!(decode(&mut frame).is_none());
+        session.enable_ir1_recovery();
+        let (gray, low) = decode(&mut frame).unwrap();
+        assert_eq!(frame.data, wire);
+        assert_eq!(session.ir1_gap(42, 4000), Some(599..602));
+        assert_eq!(session.ir1_gap(42, 4001), None);
+        assert_eq!(gray[602*1920], 123);
+        assert_eq!(low.unwrap()[602*480], 0x1b);
+        assert!(gray[599*1920..602*1920].iter().all(|&b| b==0));
+    }
+
+    #[test]
+    fn v4l_raptor_rle_preserves_wire_gray_and_packed_low_plane() {
+        use crate::v4l2::{CapturedFrame, StreamFormat};
+        let (session, _) = offline_session(WorkMode::LaserLines);
+        let (tx, rx) = mpsc::channel();
+        session.set_record_batch_sink(Some(Box::new(move |batch| {
+            tx.send(batch).unwrap();
+            Ok(())
+        })));
+        // 120-byte runs: 16 gray runs, eight auxiliary, four low per row.
+        let mut wire = Vec::new();
+        for _ in 0..1200 {
+            for (value, count) in [(7, 16), (99, 8), (0x1b, 4)] {
+                for _ in 0..count {
+                    wire.extend_from_slice(&[value, 0x80 | 120]);
+                }
+            }
+        }
+        let mut frame = CapturedFrame {
+            uvc_pts: Some(0),
+            format: StreamFormat { width: 1920, height: 1200, pixelformat: FOURCC_MJPG,
+                bytesperline: 0, sizeimage: wire.len() as u32 },
+            sequence: 42, timestamp_us: 4000, host_receipt_us: 4125,
+            transport_flags: 0, data: wire.clone(),
+        };
+        let (gray, low) = decode_ir(
+            &session.recorder, &session.health, 1, &mut frame, &mut IrDecoder::RaptorIr1,
+        ).unwrap();
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch[0].payload, wire);
+        assert_eq!(&batch[1].payload[..4], &[3, 1, 1, 0]);
+        assert_eq!(&batch[1].payload[28..], &0u32.to_le_bytes());
+        assert_eq!(gray.len(), 1920 * 1200);
+        assert!(gray.iter().all(|&x| x == 7));
+        let low = low.expect("missing IR1 precision");
+        assert_eq!(low.len(), 480 * 1200);
+        assert!(low.iter().all(|&x| x == 0x1b));
+    }
+
+    #[test]
+    fn v4l_raptor_profile_requires_exact_negotiated_blue7_mode() {
+        let check = |driver, mode, size, format, interval| {
+            raptor_v4l_profile(driver, mode, size, format, interval)
+        };
+        let r = "creality-raptor";
+        let blue = ScanMode::BlueLaser7Line;
+        let full = (1920, 1200, 50);
+        assert!(check(r, blue, full, FOURCC_MJPG, (2, 100)));
+        assert!(!check(r, blue, full, FOURCC_MJPG, (0, 0)));
+        assert!(!check(r, blue, full, FOURCC_MJPG, (1, 30)));
+        assert!(!check(r, blue, full, FOURCC_GREY, (1, 50)));
+        assert!(!check(r, blue, (960, 600, 50), FOURCC_MJPG, (1, 50)));
+        assert!(!check(r, ScanMode::BlueLaserCrossLines, full, FOURCC_MJPG, (1, 50)));
+        assert!(!check("other", blue, full, FOURCC_MJPG, (1, 50)));
+    }
+
+    #[test]
     fn p7_ir2_fragment_is_not_reported_as_corrupt_ir1_rle() {
         use crate::transport::v4l2::{CapturedFrame, StreamFormat};
         let mut frame = CapturedFrame {
+            uvc_pts: None,
             format: StreamFormat { width: 1920, height: 1200, pixelformat: FOURCC_MJPG,
                 bytesperline: 0, sizeimage: 128 },
             sequence: 2, timestamp_us: 4000, host_receipt_us: 4125, transport_flags: 0,
@@ -1887,6 +2217,7 @@ mod tests {
     fn short_ir1_fragment_is_archived_then_rejection_is_reported() {
         use crate::transport::v4l2::{CapturedFrame, StreamFormat};
         let mut frame = CapturedFrame {
+            uvc_pts: None,
             format: StreamFormat {
                 width: 1920,
                 height: 1200,
@@ -1924,6 +2255,7 @@ mod tests {
     fn original_camera_bytes_and_honest_timing_survive_before_preview_drop() {
         use crate::transport::v4l2::{CapturedFrame, StreamFormat};
         let mut frame = CapturedFrame {
+            uvc_pts: None,
             format: StreamFormat {
                 width: 1920,
                 height: 1200,
@@ -1964,6 +2296,7 @@ mod tests {
         use crate::v4l2::{CapturedFrame, StreamFormat};
         let (session, _) = offline_session(WorkMode::LaserLines);
         let mut frame = CapturedFrame {
+            uvc_pts: None,
             format: StreamFormat { width: 2, height: 1, pixelformat: FOURCC_GREY,
                 bytesperline: 2, sizeimage: 2 },
             sequence: 1, timestamp_us: 4000, host_receipt_us: 4125,
@@ -1989,6 +2322,7 @@ mod tests {
         use crate::v4l2::{CapturedFrame, StreamFormat};
         let (session, _) = offline_session(WorkMode::LaserLines);
         let mut frame = CapturedFrame {
+            uvc_pts: None,
             format: StreamFormat { width: 2, height: 1, pixelformat: FOURCC_GREY,
                 bytesperline: 2, sizeimage: 2 },
             sequence: 42, timestamp_us: 4000, host_receipt_us: 4125,
@@ -2021,6 +2355,7 @@ mod tests {
         use crate::v4l2::{CapturedFrame, StreamFormat};
         let (session, _) = offline_session(WorkMode::LaserLines);
         let mut frame = CapturedFrame {
+            uvc_pts: None,
             format: StreamFormat { width: 16, height: 8, pixelformat: FOURCC_GREY,
                 bytesperline: 16, sizeimage: 128 },
             sequence: 42, timestamp_us: 4000, host_receipt_us: 4125,
@@ -2058,6 +2393,7 @@ mod tests {
                 .into_iter().enumerate()
         {
             let mut frame = CapturedFrame {
+                uvc_pts: None,
                 format: StreamFormat { width: 2, height: 2, pixelformat: FOURCC_GREY,
                     bytesperline: stride, sizeimage: 6 },
                 sequence: sequence as u32, timestamp_us: 4000, host_receipt_us: 4125,

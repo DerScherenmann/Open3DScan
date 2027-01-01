@@ -1296,11 +1296,11 @@ pub struct MergeRecipe {
     pub edited: bool,
 }
 
-/// Automatic recording policy for High-End sessions; does not change camera cadence.
+/// Optional sensor archive. Diagnostics adds logging, never a different scan path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RecordingMode {
-    Standard,
     #[default]
+    Standard,
     Full,
     Diagnostics,
 }

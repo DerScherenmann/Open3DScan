@@ -21,20 +21,20 @@ pub mod worker;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureProfile {
     #[default]
-    HighEnd,
-    Classic,
-    LaserPlus,
+    Standard,
+    RawArchive,
 }
 
-// Read once on arm; changing the preference never interrupts a recording.
-static CAPTURE: std::sync::Mutex<CaptureProfile> = std::sync::Mutex::new(CaptureProfile::HighEnd);
-
-pub fn set_capture_profile(profile: CaptureProfile) {
-    *CAPTURE.lock().unwrap() = profile;
+pub fn capture_directory() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+        .map(|base| base.join("open3dscan/captures"))
 }
 
-pub fn set_classic_capture(classic: bool) {
-    set_capture_profile(if classic { CaptureProfile::Classic } else { CaptureProfile::HighEnd });
+impl CaptureProfile {
+    pub fn from_recording(value: scan_api::RecordingSettings) -> Self {
+        if value.mode == scan_api::RecordingMode::Standard { Self::Standard } else { Self::RawArchive }
+    }
 }
 
 /// Presentation only. Default keeps CLI and non-Studio clients at native cadence.

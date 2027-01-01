@@ -59,10 +59,7 @@ fn interact(
         let labels = frame(vec![]);
         let pos = labels
             .iter()
-            // The German tile “Standard” precedes the recording button, while
-            // the “Classic” noise filter follows the capture profile.
-            .filter(|(t, _)| t == button)
-            .nth(usize::from(de && button == "Standard"))
+            .find(|(t, _)| t == button)
             .unwrap_or_else(|| panic!("missing {button}: {labels:?}"))
             .1;
         for pressed in [true, false] {
@@ -98,12 +95,12 @@ fn recording_gallery_applies_only_on_confirmation() {
         &mut panel,
         &s,
         true,
-        &["Scan-Einstellungen", "Standard", "Übernehmen"],
+        &["Scan-Einstellungen", "Sensordaten zusätzlich archivieren (RAW)", "Übernehmen"],
     );
     assert!(commands.iter().any(|cmd| matches!(
         cmd,
         UiCommand::Capture(CaptureCmd::SetRecording(scan_api::RecordingSettings {
-            mode: scan_api::RecordingMode::Standard,
+            mode: scan_api::RecordingMode::Full,
             buffer_mib: 0
         }))
     )));
@@ -111,14 +108,14 @@ fn recording_gallery_applies_only_on_confirmation() {
         &mut panel,
         &s,
         false,
-        &["Scan settings", "512 MiB", "Standard", "Cancel"],
+        &["Scan settings", "Archive sensor data (RAW)", "512 MiB", "Cancel"],
     );
     assert!(cmds.is_empty());
     let (_, cmds) = interact(
         &mut panel,
         &s,
         false,
-        &["Scan settings", "Diagnostics", "2048 MiB", "Apply"],
+        &["Scan settings", "Archive sensor data (RAW)", "Diagnostics", "2048 MiB", "Apply"],
     );
     assert!(cmds.iter().any(|cmd| matches!(
         cmd,
@@ -130,21 +127,18 @@ fn recording_gallery_applies_only_on_confirmation() {
 }
 
 #[test]
-fn recording_choices_require_high_end() {
-    for profile in ["Classic", "Laser+"] {
-        let (_, commands) = interact(
-            &mut ScanPanel::default(),
-            &AppStateSnapshot::default(),
-            false,
-            &["Scan settings", profile, "Diagnostics", "4096 MiB", "Apply"],
-        );
-        assert!(!commands.is_empty());
-        assert!(
-            !commands
-                .iter()
-                .any(|c| matches!(c, UiCommand::Capture(CaptureCmd::SetRecording(_))))
-        );
-    }
+fn raw_controls_are_optional() {
+    let s = AppStateSnapshot::default();
+    let toggle = "Archive sensor data (RAW)";
+    let (labels, _) = interact(&mut ScanPanel::default(), &s, false, &["Scan settings"]);
+    assert!(labels.iter().any(|label| label == toggle));
+    assert!(!labels.iter().any(|label| matches!(label.as_str(), "Laser+" | "High-End" | "Diagnostics" | "RAW buffer")));
+    let (_, commands) = interact(&mut ScanPanel::default(), &s, false, &["Scan settings", toggle, toggle, "Apply"]);
+    assert!(!commands.iter().any(|c| matches!(c, UiCommand::Capture(CaptureCmd::SetRecording(_)))));
+    let mut raw = s;
+    raw.recording.mode = scan_api::RecordingMode::Full;
+    let (_, commands) = interact(&mut ScanPanel::default(), &raw, false, &["Scan settings", toggle, "Apply"]);
+    assert!(commands.iter().any(|c| matches!(c, UiCommand::Capture(CaptureCmd::SetRecording(v)) if v.mode == scan_api::RecordingMode::Standard)));
 }
 
 #[test]

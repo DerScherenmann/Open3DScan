@@ -2419,7 +2419,8 @@ impl TsdfVolume {
                             continue;
                         }
                         let new_sdf = (signed_d / trunc).clamp(-1.0, 1.0) as f32;
-                        if existing.is_some_and(|v| {
+                        // Only the incremental preview may retain an older plane fit.
+                        if only_dirty && existing.is_some_and(|v| {
                             v.synthetic && (v.sdf - new_sdf).abs() < 0.02 && v.weight >= fill_weight
                         }) {
                             continue;
@@ -3865,6 +3866,12 @@ mod saturation_tests {
         let dirty = vol.take_dirty_chunks();
         assert!(dirty.contains(&[0, 0, 0]));
         assert_eq!(vol.fill_marker_holes_dirty(&marker, 2.0), 0);
+
+        // Final reconstruction must not depend on a slightly older preview fit.
+        let expected = vol.get_voxel([0, 0, 0]).unwrap().sdf;
+        vol.voxel_mut([0, 0, 0]).sdf += 0.01;
+        vol.fill_marker_holes(&marker, 2.0);
+        assert_eq!(vol.get_voxel([0, 0, 0]).unwrap().sdf, expected);
 
         // A real observation at the center cleanly replaces the synthetic voxel (weight = 1.0, not blended).
         vol.integrate_colored_samples(&[[0.0, 0.0, 0.0, 0.25]], Some(&[[10, 20, 30]]));

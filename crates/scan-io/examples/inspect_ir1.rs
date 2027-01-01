@@ -1,4 +1,6 @@
 //! Offline only. Detect repeated IR1 wire spans, never repair or admit a frame.
+#[path = "inspect_ir1/fragments.rs"]
+mod fragments;
 const BLOCK: usize = 12276;
 use scan_io::raw_recording::{RawReader, StreamKind};
 use std::{
@@ -54,8 +56,24 @@ fn expansion(b: &[u8]) -> (bool, bool) {
     (exact, crossing)
 }
 fn main() -> io::Result<()> {
-    let path = std::env::args_os().nth(1).expect("path to .raptor-raw");
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().expect("path to .raptor-raw");
+    let output = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => None,
+        (Some(flag), Some(dir), None) if flag == "--fragments" => {
+            Some(std::path::PathBuf::from(dir))
+        }
+        _ => {
+            return Err(io::Error::other(
+                "expected FILE [--fragments NEW_DIRECTORY]",
+            ));
+        }
+    };
     let mut src = RawReader::open(BufReader::new(File::open(path)?))?;
+    if let Some(dir) = &output {
+        std::fs::create_dir(dir)?;
+    }
+    let mut exported = (0, 0);
     let mut counts = BTreeMap::new();
     let mut offsets = BTreeMap::new();
     let mut sealed = false;
@@ -75,6 +93,11 @@ fn main() -> io::Result<()> {
         let b = &r.payload;
         let (exact, crossing) = expansion(b);
         let hits = spans(b);
+        if !exact && let Some(dir) = &output {
+            let rows = fragments::export(dir, r.sequence, b, &hits)?;
+            exported.0 += usize::from(rows > 0);
+            exported.1 += rows;
+        }
         *counts
             .entry((exact, crossing, !hits.is_empty()))
             .or_insert(0usize) += 1;
@@ -98,6 +121,12 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("no matching IR1 records"));
     }
     println!("sealed={sealed} frames (exact, cross-row token, repeated span): {counts:?}");
+    if output.is_some() {
+        println!(
+            "Diagnostic fragments: {} frames, {} rows; absolute Y unverified; no frames repaired",
+            exported.0, exported.1
+        );
+    }
     println!(
         "one-copy deletion control: {recovered}/{trials} exact without row crossings (not accepted)"
     );

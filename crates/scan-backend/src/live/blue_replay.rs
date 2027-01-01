@@ -91,7 +91,7 @@ fn blue_selection_replay() {
         .map(|s| s.parse::<i64>().expect("invalid SCAN_BLUE_START_US"));
     let run = |mask| {
         let mut b = LiveScannerBackend::offline();
-        b.ensure_capture_recording(crate::CaptureProfile::Classic).unwrap();
+        b.ensure_capture_recording().unwrap();
         let mode = ScanMode::BlueLaser7Line;
         b.state.device.scan_mode = mode;
         b.state.device.capabilities.apply_mode_distance_bounds(mode);

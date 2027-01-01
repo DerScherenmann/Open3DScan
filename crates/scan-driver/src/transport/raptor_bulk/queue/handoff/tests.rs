@@ -54,3 +54,22 @@ fn faults_and_disconnect() {
         io::ErrorKind::BrokenPipe
     );
 }
+
+#[test]
+fn overflow_only_resets_at_the_first_frame_after_the_gap() {
+    let (mut tx, rx) = channel();
+    let mut data = Vec::new();
+    for i in 0..=SLOTS {
+        tx.offer(Ok((&mut data, i as u32, 0, 0))).unwrap();
+    }
+    tx.offer(Err(Fault::MissingEnd)).unwrap(); // fault also lost to full queue
+    assert_eq!(rx.dropped(), 2);
+    for i in 0..SLOTS {
+        let frame = rx.recv().unwrap().unwrap();
+        assert_eq!(frame.pts, i as u32);
+        assert_eq!(frame.drops_before, 0);
+    }
+    tx.offer(Ok((&mut data, 99, 0, 0))).unwrap();
+    let next = rx.recv().unwrap().unwrap();
+    assert_eq!(next.drops_before, 2);
+}

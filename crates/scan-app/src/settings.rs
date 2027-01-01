@@ -67,7 +67,6 @@ impl Settings {
         let render=state.map(|s|s.adapter.get_info());
         let hardware=crate::performance_profile::Hardware::detect(render.as_ref());
         hardware.apply(p.performance);
-        scan_backend::set_capture_profile(p.capture);
         let mut this = Self {
             saved: p.clone(),
             launch_calibration: false,
@@ -115,7 +114,6 @@ impl Settings {
         next.recording = recording;
         next.save()?;
         self.saved = next;
-        scan_backend::set_capture_profile(profile);
         Ok(())
     }
 
@@ -284,8 +282,7 @@ impl Settings {
                         ssd_options(ui, &mut self.draft);
                     }
                     Page::Performance=>{
-                        ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
-                        capture_options(ui, &mut self.draft.capture, de);
+                        ui.small(t("RAW-Archiv: Scan → Scan-Einstellungen", "RAW archive: Scan → Scan settings"));
                         ui.separator();
                         ui.strong(t("Vorschauleistung", "Preview performance"));
                         self.hardware.show(ui,&mut self.draft.performance,de);
@@ -348,7 +345,6 @@ impl Settings {
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
-                        self.draft.capture = defaults.capture;
                     }
                     Page::Gpu => {
                         self.draft.render = defaults.render;
@@ -391,7 +387,6 @@ impl Settings {
                             self.saved = self.draft.clone();
                             apply(ctx, &self.saved);
                             self.hardware.apply(self.saved.performance);
-                            scan_backend::set_capture_profile(self.saved.capture);
                             self.error = None;
                             close = ok;
                         }
@@ -446,26 +441,6 @@ fn ssd_options(ui: &mut Ui, draft: &mut Preferences) {
         "Keine neuen Schreibvorgänge für die Auslagerung oder Wiederherstellung. Vorhandene Sicherungen bleiben lesbar.",
         "No new offload or recovery writes. Existing backups remain readable.",
     ));
-}
-
-pub(crate) fn capture_options(ui: &mut Ui, profile: &mut scan_backend::CaptureProfile, de: bool) {
-    use scan_backend::CaptureProfile;
-    let t = |a: &'static str, b: &'static str| if de { a } else { b };
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(profile, CaptureProfile::Classic, t("Klassisch", "Classic"));
-        ui.selectable_value(profile, CaptureProfile::LaserPlus, "Laser+");
-        ui.selectable_value(profile, CaptureProfile::HighEnd, "High-End");
-    });
-    if *profile == CaptureProfile::LaserPlus {
-        ui.small(t("Bei 7 Linien, Markern und festem Raster speichert das Projekt Linien-ID, Pose und verfügbaren Marker-RMS. Sonst wie Klassisch. Kein automatisches RAW-Archiv.",
-            "With 7 lines, markers and a fixed grid, the project stores line IDs, pose and available marker RMS. Otherwise Classic. No automatic RAW archive."));
-    } else if *profile == CaptureProfile::Classic {
-        ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
-            "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
-    } else {
-        ui.small(t("Alle Modi speichern Linien-ID und Pose bei 7 Linien, Markern und festem Raster. Kamera-RAW je nach Aufzeichnungsmodus in den Scan-Einstellungen.",
-            "All modes retain line IDs and poses with 7 lines, markers and a fixed grid. Camera RAW depends on the recording mode in Scan settings."));
-    }
 }
 
 fn adapter(

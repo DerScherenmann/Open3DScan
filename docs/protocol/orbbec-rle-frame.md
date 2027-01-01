@@ -103,6 +103,90 @@ Check actual controller via sysfs, not just a different socket number. Keep
 format trials separate. Compare invalid frames per stream and per active second,
 repeat offsets, valid pairs/s and longest gap in the measurement timeline.
 
+### Offline damaged-row control (2026-12-31)
+
+`cargo run --release --locked --offline -p scan-io --example inspect_ir1 -- FILE.raptor-raw --fragments NEW_DIRECTORY`
+exports diagnostic prefix/suffix fragments only for rejected IR1 expansions.
+The output is binary PGM (maxval 1023, big-endian samples), not an input for
+fusion. Use a private destination. No zero filling or absolute Y assignment.
+The independent row parser searches for seven 127-byte zero runs, checks
+1920 upper bytes, 960 reserved zeros and 480 packed low bytes, and requires
+zero padding at the suffix. Both repeated copies and the interval between
+them are suspect. Omit the row adjacent to each break: a cut through packed
+low bits passed structural checks but changed a pixel in a deletion control.
+Multiple splices and whole-row losses can be structurally invisible.
+
+| Blue7 V4L2 recording | IR1 exact / rejected | rejected with repeat | extracted candidate rows / nominal rejected rows |
+|---|---:|---:|---:|
+| Desktop | 3369 / 44 | 34 | 49411 / 52800 |
+| Controlled | 3381 / 20 | 15 | 23125 / 24000 |
+
+`SCAN_IR1_FRAGMENT_RAW=FILE.raptor-raw cargo test --release --offline --locked -p scan-io --example inspect_ir1 compare_to_intact_pixels -- --ignored --nocapture`
+checks 24 intact frames and 24 sampled at sequence multiples of 97 per recording.
+Delete 12276 bytes, overwrite the next 12276 bytes, or overwrite 1024 bytes
+at lag 24552 in separate memory copies. Across both recordings 340964 emitted
+rows matched the corresponding original 10-bit samples exactly. This does not
+establish that the real corruptions use a single splice or validate geometry.
+Keep the full-frame rejection in live capture and retain the original bytes.
+
+### Stationary Blue7 validation (2026-12-31, V4L2)
+
+Supervised run, 3000 µs setting, gain 1000, 65.06 s active. Including pre-roll:
+3402 IR1 (3395 exact, seven rejected, six with repeated spans), 3401 IR2
+(no carry). All 65 one-second samples Locked. Transport joined and operator
+confirmed optical shutdown. RAW sealed; integrity incomplete (IR1 and no RGB).
+
+Offline only: sequences 471, 800, 1733, 1743, 1744, 2593, 2663 yielded
+8134/8400 candidate rows. Assign prefix from y=0, suffix ending at y=1199.
+For each row compare all 1920 10-bit samples by summed absolute difference
+against both intact frames at sequence ±2, testing every in-bounds vertical
+shift from −48 to +48. All 8134 unique minima at zero shift. Controls compare
+−4 against −2 and +4 against +2. Median per-row mean absolute difference
+1.348 vs 1.350 control in sensor codes. Restricting the diagnostic score to
+candidate samples ≥160 gives 4195 unique zero minima, 3927 ties, 12 better
+nonzero shifts. Not a laser classifier. Full-row agreement on a fixed scene
+is not a guarantee of absolute Y under motion or of accurate triangulation.
+No fragment entered tracking or fusion.
+
+### Experimental scan path after the stationary control
+
+Start `ODS_RAPTOR_RLE_RECOVERY=1 scan-app --live` to opt in for that process.
+Unset the variable for strict operation. Only the normal Raptor FW 1.5.9
+Blue7 V4L2 MJPG 1920×1200/50 scan session enables this, not calibration or
+direct USB. A strict decode always runs first. Never recover flagged buffers.
+`edges-v1` requires both anchored ends, more than 600 retained rows and
+the observed 12276n+4 container layout. The gap is a half-open sensor-row
+range keyed by sequence and kernel timestamp. The preview shows it black;
+do not meter from partial frames, use cut marker centroids or triangulate
+peaks in the gap. A paired partial frame logs the row count and range.
+The original payload remains damaged and unchanged. RAW context records
+`ir1_recovery=edges-v1` alongside `laser_geometry=v4l2-centroid-10` for
+CLI replay; old archives do not opt in via the environment. The ignored
+`stationary_ir1_partial_replay` test compares against the inspector's PGM
+fragments. This is not a transport fix or a moving-object accuracy claim.
+
+### Are the extra bits a fixed trailer?
+
+In the stationary run all 3402 IR1 payloads, including all seven rejects,
+had length 4 modulo 12276. Strip trailing zero bytes in wire order and
+compare the last 16 remaining bytes: 3402 distinct values. The rejects
+ended with 1160–11926 zero bytes. This counts zeros, not semantic pad bits.
+
+Independent IR2 DHT walk after unstuffing, counting all bits from DC through
+last AC or EOB. The extra blocks precede the final all-ones fill and EOI:
+
+| Transport / sequence | Extra block bits | DC differences | Fill bits | Zero bytes after EOI |
+|---|---:|---:|---:|---:|
+| Direct 1321 | 20 | -301 | 3 | 6701 |
+| Direct 1464 | 40 | 3 | 2 | 1592 |
+| Direct 2538 | 11 | 0 | 6 | 1291 |
+| V4L2 1146 | 37 | -290 | 0 | 3136 |
+| V4L2 1425 | 20, 9 | -1, 2 | 2 | 2010 |
+
+All six bit strings differ. The two 20-bit strings are 11111100110100101010
+and 01001110010010011010. No fixed trailer or intentional calibration shift
+is demonstrated. See §§8 and 19 for the scope of the USB and JPEG evidence.
+
 ## 6. Second controller and Windows SDK evidence (2026-12-29)
 
 At 5 Gbit/s on `03:00.0` instead of `2a:00.3`, capture 108075188327 had
@@ -146,6 +230,112 @@ captures are complete. Repeats at the host USB completion boundary precede
 V4L2; this cannot separate device from host-controller faults. Absence in
 matched USB data but presence in RAW warrants tracing UVC through DQBUF and
 userspace copies. No such simultaneous trace was available in this test.
+
+### 6.1 Local App+Cfg 1.5.9 and stock Windows SDK control
+
+Read-only analysis of a 327680-byte update image (SHA-256 prefix
+428c98e52af9b4a5), identical loose and zipped. Not a readback of device flash.
+ARM Thumb application at file +0x10000, reset code 0x114. Application addresses
+below exclude that file offset. Manual data-flow reconstruction and isolated
+emulation, not a full processor or sensor model.
+
+* The packet arithmetic at 0x17370 divides the supplied length by 12276,
+  computes remainder plus 12, then that value modulo 6144. Emulation with
+  1792300 and 1853680 produced (146,16,16) and (151,16,16); with 4032000
+  it produced (328,5484,5484). These are test inputs, not runtime arguments.
+  The depth-stream setup has a 14 bits/pixel branch at 0x25d0. Common setup
+  uses 12288 and the calculated lengths; a distinct type-4 branch at 0x26fa
+  overrides both tail fields to 16. Do not equate this type with the active
+  laser mode without a runtime trace. No per-image advance announcement proven.
+* File offsets 0x462fd and 0x465d1: MJPEG frame descriptors on 0x81 and 0x82,
+  1920x1200, max buffer 4608000, 200000 x 100 ns supported. This is not a
+  compressed frame length. Separate laser and factory calibration mode names
+  and GPM dy diagnostics do not establish intentional JPEG displacement.
+* Stock DLL hash as above, RVAs. Pioneer depth creation 0x2844c0 references
+  FrameUnpacker; IR creation 0x285830 references MidRleNeonDecompressor.
+  Not proof of dispatch per physical eye. FrameUnpacker calls 0x351120 at
+  0x350751 (pair byte swap, width x height x 28 / 16), then 0x351310.
+  Overrun check 0x3513b5, final equality 0x351431. False result follows a
+  null-output path at 0x350f05. No partial-row rescue in that branch.
+* Emulate just the x64 counting loop 0x3513a0 to 0x351402 or first overflow
+  at 0x351617 on pair-swapped complete RAW payloads, with copy/fill calls
+  stubbed (no pixel comparison). GUI 44 rejects: 37 short, 7 over. Stationary
+  ranges inclusive 466–476, 797–803, 1731–1746, 2591–2595, 2661–2665:
+  37 exact, 3 short, 4 over. Crash capture 342 exact, 343 over (4032045).
+  GUI 3190: logical offset 270319 contains 0x80. Strict local walk stops at
+  458349; SDK loop consumes the empty run, reaches 3926782, still short.
+  These are branch-level controls, not an end-to-end Windows scan. No verified
+  IR2 carry handling in the vendor application or common firmware fault yet.
+
+### 6.2 Firmware cross-check: negotiation, buffering and calibration
+
+Ghidra 12.2, same application address convention as §6.1. Cross-check
+indirect branches against the Thumb instructions and jump tables.
+
+* Frame index 5 in tables 0x2c8c0 and 0x2c920 reaches 0x14dda and
+  0x153c6. Both store 0x5000 and 0x0046 at UVC offsets 18 and 20:
+  dwMaxVideoFrameSize = 4608000. This agrees with both descriptors.
+  It is a negotiation limit, not a prediction of each compressed size.
+* Depth setup 0x2538 has 14/10/8/16-bit size calculations for selectors
+  1/2/3/4. The full-block count modulo three selects among addresses
+  0x20000000, 0x20004000 and 0x20002000 at 0x26be–0x26f4. This is not
+  evidence of three whole image buffers or of an overwrite. The other
+  setup at 0x8820 uses a different register block. Configuring registers
+  does not locate the actual compression stage.
+* With a 12-byte header, repeat offsets 5108 and 6132 would become 5120
+  and 6144, i.e. five and six 1024-byte packets. The latter is also the
+  half-block size in §6.1. This suggests a boundary to probe, not a rule
+  for deleting or inserting data. Verify on simultaneous USB and RAW.
+* The dy save calculation at 0x2e8c tests configuration fields at +0x0c
+  and +0x98. The transition logic at 0x31d8 includes restoration of three
+  reference values and a separate coefficient-based apply path (0x3134).
+  No verified link from that state to Blue7, JPEG displacement, RLE repeats
+  or a second application of the same correction in the host. Do not infer
+  pixel shifts from byte offsets or adjust calibration on this basis.
+
+### 6.3 IR1 #1588: frame timing vs firmware status checks
+
+See [simultaneous USB and V4L2 measurement](../hardware/raptor-v4l2-camera-matrix-0.12.md),
+pcap SHA-256 prefix 2d394328e684ad74. Camera only, not a laser scan.
+Times below are host usbmon completions, relative to each first completion,
+not wire or sensor timestamps. Number completions starting at zero.
+
+| V4L2 | PTS | Full blocks | Completion 26 (µs) | Completion 36 in controls (µs) | EOF (µs) |
+|---|---:|---:|---:|---:|---:|
+| 1587 | 448692760 | 88 | 4846 | 6735 | 16973 |
+| 1588 | 448712765 | 78 | 6732 | — | 16971 |
+| 1589 | 448732770 | 88 | 4818 | 6685 | 16951 |
+
+Before the empty queue, indices 0–25 differ by at most 11 and 27 µs
+from the respective neighbors. Compare indices 26–68 of #1588 with the
+neighbors shifted by 7 through 13 transfers. Both minimize median absolute
+timing error at +10 (14 and 86 µs). Among the last 3252 IR1 frames the
+largest other internal gap was 258 µs vs 2081 µs here. The data are consistent
+with an ongoing producer and a missed interval, not a simple pause followed
+by delayed delivery of all data. The neighbors are not copies of this image.
+
+Ghidra 12.2, Thumb cross-check and isolated emulation, same image as §6.1:
+
+* Routine 0x2218 probes eight words from 0x20000000 at 3072-byte intervals
+  using a positive bit mask 0x8e0c. In otherwise zeroed memory, placing the
+  recorded EOF header of each of the three images in each position returned
+  true in all 24 cases. Full-block headers 0c8c and 0c8d returned false;
+  a synthetic ERR+EOF control 0ccf still returned true. This is a pattern
+  check, not an integrity test. 0x3450 can set a deferred reset flag on a
+  failed check under additional conditions. No confirmed live caller of
+  0x3450 in this mode. Do not equate the eight offsets with eight USB buffers.
+* IRQ handler 0x8454 (vector offset 0xa8) tests bit 7 at 0x500110ac and
+  calls 0x3b8c. The latter tests bit 0 at 0x50000080 under separate depth
+  and IR state guards. With constant emulated status 1 and either guard
+  alone, the corresponding diagnostic was reached, control at 0x50000000
+  went 0→1→5→4→0, and byte 0x40460 became 1. Status 0 or 2 with both
+  guards active did neither. Logging stubbed; no peripheral side effects
+  modeled. A separate deferred reset path calls 0x29d0. Neither a FIFO
+  overflow meaning for bit 0 nor its value at #1588 is established.
+* No demonstrated per-block ARM copy loop, overflow counter, automatic
+  resubmission or specific overwrite. Host submissions are not controlled
+  by this firmware. A simultaneous controller/driver scheduling trace is
+  needed to distinguish delayed completions from delayed resubmission.
 
 ## 7. Decoded-stream liveness (develop/0.12)
 
@@ -669,3 +859,58 @@ emitter verification or fan policy. A slow open/read can still block; the
 250 ms foreground budget applies only to release. Check Stop during setup,
 first IMU timestamps, button edges and immediate restart before promotion.
 Hardware validation remains pending under §22.
+
+## 26. Normal V4L2 seven-line path (Raptor FW 1.5.9)
+
+Scope: 1920×1200 MJPG, 50 Hz, IR1 RLE and IR2 baseline JPEG. No direct USB
+feature or experimental geometry selector required. Keep gray8 for display,
+detection and masks. Transport the MSB-first lower two bits with the same
+IR1 packet; take once by sequence and kernel timestamp. Refine IR1 stripe
+centroids before mapping camera roles and triangulating. Fusion consumes
+registered measurements, not packed pixels. This is not the direct-only
+ProfileV3 estimator; it does not change the calibration target or the voxel size.
+
+Decode IR2 in dequeue order even when IR1 fails or integration pauses. The
+observed V4L2 stream has **up to two** extra complete JPEG blocks per
+container, not just one (§19). Keep direct USB at its existing one-block
+limit. Reject larger surpluses and accumulation of a whole row. Reset on
+transport or entropy errors, changed headers, non-adjacent sequence numbers,
+or kernel deltas outside 15–25 ms. If both consecutive PTS are available,
+also require a wrapping delta of 15,000–25,000 ticks. Clock domains never
+mix. A reset is not proof of alignment. Retain the live geometric guard.
+A standalone calibration pose must decode independently of any prior carry.
+
+UVCH: resolve index 1 on the same sysfs interface as index 0. Open and map
+shared buffers read/write (read-only mmap returned EINVAL on the test host),
+inspect only dequeued bytes, never change camera controls through the companion.
+Associate by exact kernel sequence, nonblocking. Validate header flags, PTS,
+optional SCR and agreement between records. Kernel-time stereo pairing remains
+in force; unequal genuine PTS veto a pair. No invented timestamps. A short
+unilluminated V4L2 probe without enabling scanner sync returned device PTS
+for only 2/147 left and 1/146 right buffers, no paired PTS. This is neither
+proof of continuous PTS nor a measurement of synchronized laser-mode timing.
+
+### Offline regression, original V4L2 recording
+
+Set `SCAN_V4L2_RAW` to the private single/double-surplus capture; run:
+
+```sh
+cargo test --locked --offline -p scan-cli --bin scan-cli v4l2_replays_single_and_double_surplus -- --ignored --nocapture
+```
+
+The test explicitly selects the new path for this untagged recording. IR1:
+1,659 unchanged gray8 planes with packed low bits; 21 invalid RLE buffers
+remain rejected. IR2: 1,681 decoded; 36,001 blocks at sequence 1146 and
+36,002 at 1425. Cumulative carry 1 then 3; 553 images changed. Independent
+JPEG decoding versus carry, then carry plus 10-bit centroids, with the same
+embedded calibration, CPU reference extraction, no masks, 135–520 mm:
+
+| IR2 sequence | Kernel-time pairs | Independent | Carry | Carry + 10-bit IR1 |
+|---|---:|---:|---:|---:|
+| 1147–1425 | 273 | 5,011 | 375,461 | 375,516 |
+| after 1425 | 273 | 15,725 | 384,031 | 384,082 |
+
+Counts are labeled triangulated samples across pairs, not unique surface
+points, accepted tracking frames, fused voxels or proof of dimensional
+accuracy. Live laser synchronization, sustained throughput, and external
+reference geometry remain separate acceptance checks. No change to §22.

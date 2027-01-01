@@ -721,7 +721,6 @@ fn timeline_real_recording() {
     let ssd = std::env::var_os("OPEN3DSCAN_SSD_DIR").is_some();
     if ssd { scan_slam::ssd::initialize().unwrap(); }
     let mut b = LiveScannerBackend::offline();
-    let plus = std::env::var_os("SCAN_LASER_PLUS").is_some();
     let mut elapsed = Vec::new();
     let mode = ScanMode::BlueLaser7Line;
     let id = b.store.alloc_id();
@@ -737,7 +736,7 @@ fn timeline_real_recording() {
     let mm = 0.1;
     b.state.device.live_resolution = ResolutionMode::Fixed { voxel_mm: mm };
     b.state.device.noise_filter = NoiseFilter::Classic;
-    b.ensure_capture_recording(if plus { crate::CaptureProfile::LaserPlus } else { crate::CaptureProfile::Classic }).unwrap();
+    b.ensure_capture_recording().unwrap();
     assert!(b.recorder.is_none() && b.derived_archive.is_none());
     b.pipeline.profile.tsdf.voxel_size_mm = mm;
     b.reset_live_fusion(mm).unwrap();
@@ -837,8 +836,8 @@ fn timeline_real_recording() {
             assert_eq!(recovered.store.clouds[&target].positions, b.store.clouds[&id].positions);
             eprintln!("SSD restored {} frames, journal bytes={}", restored.frames, journal.metadata().unwrap().len());
         }
-        assert!(t.steps.iter().all(|s| s.laser.is_some() == plus));
-        if plus {
+        assert!(t.steps.iter().all(|s| s.laser.is_some()));
+        {
             assert!(t.steps.iter().all(|s| s.laser.unwrap().counts.iter().sum::<u32>() > 0));
             assert!(t.steps.iter().any(|s| s.laser.unwrap().marker_rms_mm.is_some()));
         }
@@ -903,7 +902,7 @@ fn timeline_real_recording() {
     assert_eq!(n, 165);
     elapsed.sort_unstable();
     let dev = &b.state.device;
-    eprintln!("plus={plus} process_pair us median={} p95={} dropped={} rejected={} unpaired={} skipped_fusion={}",
+    eprintln!("process_pair us median={} p95={} dropped={} rejected={} unpaired={} skipped_fusion={}",
         elapsed[n/2], elapsed[n*95/100], dev.dropped_packets, dev.rejected_frames, dev.unpaired_frames, dev.skipped_fusion);
     std::fs::remove_file(path).unwrap();
 }

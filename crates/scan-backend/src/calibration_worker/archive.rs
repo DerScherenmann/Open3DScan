@@ -75,6 +75,9 @@ impl Cache {
                 .cloned()
         };
         let pair = [get(0)?, get(1)?];
+        if pair[0].1.v4l2_pts.zip(pair[1].1.v4l2_pts).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
         // Direct packets share the later receipt; RAW keeps individual timestamps.
         // Never match a direct frame by receipt proximity alone.
         let receipt = pair[0].0.timestamp_us.max(pair[1].0.timestamp_us);
@@ -658,6 +661,14 @@ impl Archive {
             .raw
             .as_ref()
             .ok_or("CBR1 RAW: original stereo pair unavailable; retry pose")?;
+        // A pose must replay independently of entropy held by the live decoder.
+        if pair[1].1.uvc_pts.is_none()
+            && pair[1].0.fourcc == u32::from_le_bytes(*b"MJPG")
+            && (frame.width, frame.height) == (1920, 1200)
+            && decode_profile_ir2(&pair[1].0)? != frame.g2
+        {
+            return Err("CBR1: IR2 needs another frame for replay; restart capture".into());
+        }
         let dots: Vec<_> = pose
             .dots
             .iter()

@@ -87,7 +87,7 @@ impl Default for Preferences {
             compact: false,
             floating_tools: false,
             performance: 0,
-            capture: CaptureProfile::HighEnd,
+            capture: CaptureProfile::Standard,
             recording: RecordingSettings::default(),
             ssd_mode: SsdMode::Fixed,
             ssd_gib: 16,
@@ -127,6 +127,7 @@ impl Preferences {
     }
 
     fn parse(text: &str) -> Self {
+        let mut legacy_high_end = false;
         let mut prefs = Self {
             controls: Controls::parse(text),
             ..Self::default()
@@ -151,18 +152,28 @@ impl Preferences {
                 },
                 ("ssd_gib", v) => prefs.ssd_gib = v.parse().unwrap_or(prefs.ssd_gib),
                 ("recording", v) => prefs.recording = parse_recording(v).unwrap_or_default(),
-                ("capture", v) => prefs.capture = match v {
-                    "classic" => CaptureProfile::Classic,
-                    "laser-plus" => CaptureProfile::LaserPlus,
-                    _ => CaptureProfile::HighEnd,
-                },
+                ("capture", v) => {
+                    legacy_high_end = v == "high-end";
+                    prefs.capture = match v {
+                        "raw-archive" | "high-end" => CaptureProfile::RawArchive,
+                        _ => CaptureProfile::Standard,
+                    };
+                }
                 _ => {}
             }
+        }
+        // The old default wrote high-end/full:0 even without a user choice.
+        if legacy_high_end && prefs.recording.mode == RecordingMode::Full && prefs.recording.buffer_mib == 0 {
+            prefs.capture = CaptureProfile::Standard;
         }
         prefs.normalized()
     }
 
     fn normalized(mut self) -> Self {
+        if self.capture == CaptureProfile::Standard {
+            self.recording.mode = RecordingMode::Standard;
+        }
+        self.capture = CaptureProfile::from_recording(self.recording);
         if self.render == DeviceChoice::Cpu {
             self.render = DeviceChoice::Auto;
         }
@@ -192,9 +203,8 @@ impl Preferences {
             prefs.floating_tools,
             prefs.performance,
             match prefs.capture {
-                CaptureProfile::Classic => "classic",
-                CaptureProfile::LaserPlus => "laser-plus",
-                CaptureProfile::HighEnd => "high-end",
+                CaptureProfile::Standard => "standard",
+                CaptureProfile::RawArchive => "raw-archive",
             },
             recording_key(prefs.recording),
             match prefs.ssd_mode {
@@ -272,16 +282,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recording_legacy_and_invalid_settings_keep_full_auto() {
+    fn recording_legacy_and_invalid_settings_default_to_no_raw() {
         for text in ["capture=classic", "recording=standard:500", "recording=unknown:512"] {
             let recording = Preferences::parse(text).recording;
-            assert_eq!(recording.mode, RecordingMode::Full);
+            assert_eq!(recording.mode, RecordingMode::Standard);
             assert_eq!(recording.buffer_mib, 0);
         }
         for mode in [RecordingMode::Standard, RecordingMode::Full, RecordingMode::Diagnostics] {
             for buffer_mib in [0, 256, 512, 1024, 2048, 4096] {
                 let recording = RecordingSettings { mode, buffer_mib };
-                let prefs = Preferences { recording, ..Default::default() };
+                let prefs = Preferences { capture: CaptureProfile::from_recording(recording), recording, ..Default::default() };
                 assert_eq!(Preferences::parse(&prefs.serialize()).recording, recording);
             }
         }
@@ -338,19 +348,24 @@ mod tests {
     #[test]
     fn laser_plus_round_trip_preserves_inspector_and_preview() {
         let prefs = Preferences::parse("performance=3\ncapture=laser-plus\nfloating_tools=true\n");
-        assert_eq!(prefs.capture, scan_backend::CaptureProfile::LaserPlus);
+        assert_eq!(prefs.capture, CaptureProfile::Standard);
         assert!(prefs.floating_tools);
         assert_eq!(prefs.performance, 3);
         assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
     }
 
     #[test]
-    fn classic_capture_is_opt_in_and_independent_of_preview() {
+    fn legacy_defaults_never_opt_into_raw() {
+        for old in ["classic", "laser-plus", "high-end"] {
+            let prefs = Preferences::parse(&format!("capture={old}\nrecording=full:0"));
+            assert_eq!(prefs.recording.mode, RecordingMode::Standard);
+        }
+        assert_eq!(Preferences::parse("capture=high-end\nrecording=diagnostics:512").capture, CaptureProfile::RawArchive);
         for value in ["performance=1", "capture=unknown", "capture=high-end"] {
-            assert_eq!(Preferences::parse(value).capture, CaptureProfile::HighEnd);
+            assert_eq!(Preferences::parse(value).capture, CaptureProfile::Standard);
         }
         let prefs = Preferences::parse("performance=5\ncapture=classic\n");
-        assert_eq!(prefs.capture, CaptureProfile::Classic);
+        assert_eq!(prefs.capture, CaptureProfile::Standard);
         assert_eq!(prefs.performance, 5);
         assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
     }
@@ -391,7 +406,7 @@ mod tests {
             compact: true,
             floating_tools: true,
             performance: 4,
-            capture: CaptureProfile::Classic,
+            capture: CaptureProfile::RawArchive,
             recording: RecordingSettings { mode: RecordingMode::Diagnostics, buffer_mib: 1024 },
             ssd_mode: SsdMode::Fixed,
             ssd_gib: 65_536,

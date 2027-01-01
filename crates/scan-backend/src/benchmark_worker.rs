@@ -1335,6 +1335,8 @@ fn run_compute_bench_worker(
                 std::hint::black_box(loc);
                 frame_idx += 1;
                 if !fusion.try_integrate(IntegrateJob {
+                    check_marker_pose: false,
+                    imu_turn: None,
                     timeline: None,
                     manual_mode: false,
                     detail_active: false,

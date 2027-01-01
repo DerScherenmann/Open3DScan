@@ -16,6 +16,8 @@ pub struct Frame {
     pub receipt_us: i64,
     /// Largest intra-frame interval between userspace completions, not bus timing.
     pub(crate) pump_gap_us: u64,
+    /// Producer snapshot: later losses must not reset already queued IR2 frames.
+    pub(crate) drops_before: u64,
     data: Vec<u8>,
     recycle: SyncSender<Vec<u8>>,
 }
@@ -89,6 +91,11 @@ impl Producer {
                     pts,
                     receipt_us,
                     pump_gap_us,
+                    drops_before: self
+                        .dropped
+                        .upgrade()
+                        .ok_or(io::ErrorKind::BrokenPipe)?
+                        .load(Ordering::Relaxed),
                     data: std::mem::replace(data, spare),
                     recycle: self.recycle.clone(),
                 })

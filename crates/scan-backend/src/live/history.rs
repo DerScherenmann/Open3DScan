@@ -171,7 +171,8 @@ impl LiveScannerBackend {
     }
 
     pub(super) fn prepare_resume(&self, id: SceneNodeId, epoch: u64) -> Result<Pending, String> {
-        let t = self.checked_log(id, epoch)?;
+        let mut t = self.checked_log(id, epoch)?;
+        t.final_holes = None;
         let d = &self.state.device;
         if !matches!(d.live_resolution,ResolutionMode::Fixed{voxel_mm} if voxel_mm==t.voxel)
             || d.noise_filter != t.noise
@@ -266,6 +267,15 @@ impl LiveScannerBackend {
     }
 
     pub(super) fn finish_resume(&mut self) {
+        // clear_stream_preview_state calls us just after publish_surface and
+        // before clearing the registration map. Keep exactly its fill inputs.
+        if let Some((id, _)) = &self.final_surface
+            && self.active_scan_node == Some(*id)
+            && let Some(log) = self.store.timelines.get(id)
+            && let Ok(mut t) = log.lock()
+        {
+            t.final_holes = Some(self.current_marker_holes().into());
+        }
         if self.pending_resume.is_some() {
             let _ = self.fusion.share_volume(); // FIFO barrier after the last admitted job
             if !self.publish_resume() {
@@ -429,6 +439,7 @@ impl LiveScannerBackend {
         self.store.merged_sources.remove(&id);
         self.store.volumes.insert(id, Arc::new(Mutex::new(v)));
         t.cursor = frame;
+        t.final_holes = None;
         self.store.timelines.insert(id, Arc::new(Mutex::new(t)));
         self.active_scan_node = Some(id);
         self.state.active_node = Some(id);

@@ -53,7 +53,7 @@ fn scan_gallery_blocks_unsupported_tracking_and_missing_references() {
 impl Recipe {
     pub fn blue() -> Self {
         Self {
-            profile: CaptureProfile::HighEnd,
+            profile: CaptureProfile::Standard,
             mode: ScanMode::BlueLaser7Line,
             tracking: TrackingMode::Marker,
             markers: MarkerMode::Local,
@@ -182,9 +182,8 @@ impl Recipe {
         }
         Some(Self {
             profile: match p {
-                "HighEnd" => CaptureProfile::HighEnd,
-                "Classic" => CaptureProfile::Classic,
-                "LaserPlus" => CaptureProfile::LaserPlus,
+                "HighEnd" | "RawArchive" => CaptureProfile::RawArchive,
+                "Classic" | "LaserPlus" | "Standard" => CaptureProfile::Standard,
                 _ => return None,
             },
             mode: match m {

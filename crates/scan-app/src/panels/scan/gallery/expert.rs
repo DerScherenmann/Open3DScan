@@ -38,15 +38,6 @@ pub(super) fn fields(ui: &mut Ui, p: &mut ScanPreset, s: &AppStateSnapshot, de: 
     let caps = &d.capabilities;
     let r = p.recipe.as_mut().unwrap();
     ui.add_space(5.);
-    crate::settings::capture_options(ui, &mut r.profile, de);
-    ui.separator();
-    // Older presets inherit the current policy without becoming edited on selection.
-    let mut policy = p.recording.unwrap_or(s.recording);
-    recording::options(ui, &mut policy, r.profile, de);
-    if policy != s.recording || p.recording.is_some() {
-        p.recording = Some(policy);
-    }
-    ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.strong(t("Scanmodus", "Scan mode"));
         for (m, label) in [

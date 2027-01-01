@@ -4,6 +4,8 @@ use scan_io::raw_recording::RawWriter;
 
 #[path = "recording_tests/calibration_ab.rs"]
 mod calibration_ab;
+#[path = "recording_tests/v4l2.rs"]
+mod v4l2;
 
 use scan_cal::triangulate::{PeakOutcome, PeakStage, trace_joint};
 
@@ -130,6 +132,39 @@ fn comparison_does_not_treat_input_as_an_output_file() {
 }
 
 #[test]
+fn v4l_replay_uses_kernel_clock_and_rejects_mismatched_metadata() {
+    let mut geometry = LaserGeometry::default();
+    geometry.update(b"laser_geometry=v4l2-centroid-10\n").unwrap();
+    assert_eq!(geometry, LaserGeometry::V4lCentroid);
+    let image = RawRecord {
+        kind: StreamKind::Ir2, sequence: 22, timestamp_us: 3000,
+        width: 1920, height: 1200, fourcc: u32::from_le_bytes(*b"MJPG"), payload: vec![1],
+    };
+    for sequence in [22, 23] {
+        let mut time = CaptureTiming {
+            stream: image.kind, sequence, host_receipt_us: 3200,
+            transport_timestamp_us: 3000, transport_flags: 0x2000, v4l2_pts: None, uvc_pts: None,
+        }.to_record();
+        time.payload[0] = 3;
+        time.payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut bytes = vec![];
+        let mut w = RawWriter::create(&mut bytes).unwrap();
+        w.write_record(&image).unwrap();
+        w.write_record(&time).unwrap();
+        w.write_end_record(3310).unwrap();
+        drop(w);
+        let first = replay_records(RawReader::open(bytes.as_slice()).unwrap()).next().unwrap();
+        if sequence == 22 {
+            let (r, direct, v4l) = first.unwrap();
+            assert_eq!(r.timestamp_us, 3000);
+            assert_eq!((direct, v4l), (None, Some((0x2000, Some(0)))));
+        } else {
+            assert!(first.is_err());
+        }
+    }
+}
+
+#[test]
 fn direct_replay_rejects_misattributed_timing_before_decoding() {
     let raw =
         std::env::temp_dir().join(format!("cli-bad-timing-{}.raptor-raw", std::process::id()));
@@ -141,6 +176,7 @@ fn direct_replay_rejects_misattributed_timing_before_decoding() {
         transport_timestamp_us: 10,
         transport_flags: 0,
         uvc_pts: Some(123),
+        v4l2_pts: None,
     };
     for (kind, sequence, payload) in [
         (StreamKind::CaptureConfig, 0, vec![1, 0, 1]),
@@ -223,7 +259,7 @@ fn three_slips_replay_all_right_images_across_pauses_and_bad_left() {
     let mut bad_left = 0;
     let mut right_count = 0;
     for record in replay_records(reader) {
-        let (rec, pts) = record.unwrap();
+        let (rec, pts, _) = record.unwrap();
         if rec.kind == StreamKind::SessionEvent {
             let phase = SessionEventRecord::decode(&rec.payload).unwrap().phase;
             replay.boundary(phase, rec.timestamp_us);
@@ -570,7 +606,7 @@ fn stationary_precision_comparison() {
     };
     let mut times = Vec::new();
     for entry in replay_records(reader) {
-        let (rec, pts) = entry.unwrap();
+        let (rec, pts, _) = entry.unwrap();
         if rec.kind == StreamKind::CalibBlob
             && rec.sequence == scan_cal::capture::ACTIVE_CALIBRATION_RECORD_ID
         {
@@ -1119,6 +1155,7 @@ fn capture_rc_active_calibration_context_and_original_frames_reprocess_to_surfac
                 transport_timestamp_us: t,
                 transport_flags: 0,
                 uvc_pts: None,
+                v4l2_pts: None,
             }
             .encode(),
             t,

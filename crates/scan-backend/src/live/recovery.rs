@@ -289,11 +289,11 @@ impl LiveScannerBackend {
             .unwrap_or(usize::MAX);
         let mut volume = t.rebuild_bounded(t.cursor, budget)?;
         let (weight, obs, faces) = t.thresholds();
-        if !frame.markers.is_empty() {
-            volume.fill_marker_holes(&frame.markers, weight);
-        }
+        let holes = t.final_holes.as_deref().unwrap_or(&frame.markers);
+        volume.fill_marker_holes(holes, weight);
         let mut mesh = volume.extract_mesh_filtered(weight, obs, faces);
         if mesh.vertices.is_empty() && t.noise == scan_api::NoiseFilter::Classic {
+            volume.fill_marker_holes(holes, 1.);
             mesh = volume.extract_mesh(1.);
         }
         if mesh.vertices.is_empty() {

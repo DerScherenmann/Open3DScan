@@ -256,7 +256,7 @@ pub fn initialize_with_limit(configured: Option<u64>) -> std::io::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "linux")]
-fn free_bytes(path: &Path) -> std::io::Result<u64> {
+pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
     use std::{io, os::unix::ffi::OsStrExt};
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::uninit();

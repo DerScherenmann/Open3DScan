@@ -48,6 +48,11 @@ pub(super) fn current(s: &AppStateSnapshot, profile: CaptureProfile, finish: Fin
 fn resolved(p: &ScanPreset, s: &AppStateSnapshot, profile: CaptureProfile) -> ScanPreset {
     let mut draft = p.clone();
     let r = draft.recipe.get_or_insert_with(|| Recipe::current(s, profile));
+    // Older non-RAW recipes could still contain the inactive Full default.
+    if !p.builtin && p.recipe.is_some() && r.profile == CaptureProfile::Standard {
+        draft.recording.get_or_insert(s.recording).mode = scan_api::RecordingMode::Standard;
+    }
+    r.profile = CaptureProfile::from_recording(draft.recording.unwrap_or(s.recording));
     if p.recipe.is_none() {
         r.adaptive = None;
     }
@@ -160,6 +165,13 @@ impl ScanPanel {
                         g.tiles(ui,&self.presets,s,*profile,self.finish,de);
                         ui.add_space(10.);
                         if !wide { g.rating(ui,de); }
+                        let mut policy = g.draft.recording.unwrap_or(s.recording);
+                        recording::options(ui, &mut policy, de);
+                        g.draft.recipe.as_mut().unwrap().profile = CaptureProfile::from_recording(policy);
+                        if policy != s.recording || g.draft.recording.is_some() {
+                            g.draft.recording = Some(policy);
+                        }
+                        ui.separator();
                         let label=RichText::new(t("Expertenmodus","Expert mode")).strong().size(16.);
                         egui::CollapsingHeader::new(label).default_open(true)
                             .show_unindented(ui,|ui|expert::fields(ui,&mut g.draft,s,de));

@@ -3,6 +3,40 @@ mod parametric;
 mod finish;
 
 #[test]
+#[ignore = "requires ODS_FUSION_DERIVED; read-only 0.1 mm memory regression"]
+fn replay_memory_from_derived() {
+    let file = std::fs::File::open(std::env::var_os("ODS_FUSION_DERIVED").unwrap()).unwrap();
+    let mut reader = scan_io::derived::DerivedReader::open(std::io::BufReader::new(file)).unwrap();
+    let (mut s, mut a, mut r) = fixture(1);
+    let mut t = Timeline::new(0.2, 2., [3; 32], NoiseFilter::Classic);
+    t.geometry = crate::live::history::geometry(&s.clouds[&r.source]);
+    while let Some(record) = reader.next_record().unwrap() {
+        let Some(frame) = record.frame() else { continue };
+        if frame.tracking_quality <= 0. || !frame.pose.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let pose = crate::live::pose_guard::decode(frame.pose.map(f64::from));
+        let points: Vec<_> = frame.points.iter().map(|p| pose.transform_point(p.map(f64::from))).collect();
+        let rays = points.iter().map(|&p| scan_slam::math::normalize(scan_slam::math::sub(pose.t, p))).collect();
+        t.push(frame.timestamp_us, false, points, rays, None, vec![], None);
+    }
+    r.cursor = t.cursor;
+    r.voxel = 0.1;
+    r.band = 0.2;
+    if std::env::var_os("ODS_FUSION_V2").is_some() {
+        r.v2 = Some(scan_api::FusionV2::default());
+    } else {
+        r.support = 2;
+    }
+    s.timelines.insert(r.source, Arc::new(Mutex::new(t)));
+    fusion::preview(&mut s, &mut a, r, Default::default()).unwrap();
+    let preview = a.fusion_preview.unwrap();
+    eprintln!("{} frames, {} surface points, {} MiB TSDF", preview.frames, preview.full, preview.bytes >> 20);
+    assert_eq!(preview.frames, r.cursor);
+    assert!(preview.full > 0);
+}
+
+#[test]
 fn ultra_requires_original_laser_frames() {
     let (mut s, mut a, mut r) = fixture(1);
     r.v2 = Some(scan_api::FusionV2 {

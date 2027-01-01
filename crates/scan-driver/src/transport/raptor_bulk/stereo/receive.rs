@@ -226,13 +226,13 @@ pub(crate) fn run_interlocked(
                 let mut dropped = 0;
                 while let Ok(item) = rx.recv() {
                     let Ok(original) = item else {
-                        right.reset();
+                        right.discontinuity();
                         counts.fault();
                         continue;
                     };
-                    let now_dropped = rx.dropped();
+                    let now_dropped = original.drops_before;
                     if dropped != now_dropped {
-                        right.reset();
+                        right.discontinuity();
                         dropped = now_dropped;
                     }
                     let before = right.pending_blocks();

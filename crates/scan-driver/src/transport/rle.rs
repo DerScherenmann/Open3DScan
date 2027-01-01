@@ -3,6 +3,35 @@
 #[path = "../../../scan-io/src/capture_integrity/rle_tokens.rs"]
 mod rle_tokens;
 pub use rle_tokens::RLE_ROW_STRIDE_1920;
+mod recovery;
+pub use recovery::{PartialIr1, recover_ir1};
+
+#[test]
+fn partial_ir1_stride_four_uses_sensor_coordinates() {
+    use scan_cal::triangulate::VerticalStripePeak;
+    let mut peaks: Vec<_> = (0..300).map(|i| vec![VerticalStripePeak {
+        row: 4*i, subpixel_col: 7.0, peak_intensity: 100,
+    }]).collect();
+    mask_ir1_gap(&mut peaks, &(384..392));
+    assert_eq!(peaks.len(), 300);
+    assert_eq!(peaks[95][0].row, 380);
+    assert!(peaks[96].is_empty() && peaks[97].is_empty());
+    assert_eq!(peaks[98][0].row, 392);
+    assert_eq!(peaks.iter().flatten().count(), 298);
+}
+
+pub fn mask_ir1_gap(rows: &mut [Vec<scan_cal::triangulate::VerticalStripePeak>], gap: &std::ops::Range<usize>) {
+    // Outer indices are sampled rows, not sensor Y. Preserve their correspondence.
+    for row in rows {
+        row.retain(|peak| !gap.contains(&(peak.row as usize)));
+    }
+}
+
+/// A marker cut by a missing band is not a valid ellipse centroid.
+pub fn outside_gap(blob: &scan_cal::board::DetectedBlob, gap: &std::ops::Range<usize>) -> bool {
+    let guard = blob.semi_major_px.max((blob.area_px as f64).sqrt()) + 2.0;
+    blob.v + guard < gap.start as f64 || blob.v - guard >= gap.end as f64
+}
 
 /// Expand complete tokens up to the diagnostic limit.
 pub fn decode_rle_bytes(raw: &[u8], expected_len: usize) -> Vec<u8> {

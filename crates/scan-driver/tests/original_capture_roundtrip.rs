@@ -71,6 +71,7 @@ fn original_rle_jpeg_yuyv_and_ten_sample_hid_roundtrip_without_transcoding() {
                     transport_timestamp_us: 2_000_000 + index as i64 * 1_000,
                     transport_flags: 0x2000,
                     uvc_pts: None,
+                    v4l2_pts: None,
                 }
                 .to_record();
                 writer.write_record(&timing).unwrap();

@@ -494,6 +494,9 @@ impl ScanPanel {
         ui.push_id(("scan_transport", &dev.active_scanner_id, ctx.snap.project_epoch), |ui| {
             if !active {
                 self.gallery_button(ui, ctx.snap, *profile, de);
+                if ctx.snap.recording.mode != scan_api::RecordingMode::Standard {
+                    ui.small(tr(de, "RAW-Archiv aktiviert", "RAW archive enabled"));
+                }
                 ui.add_space(5.);
             }
             self.transport(ui, ctx, de, timeline.as_ref());
@@ -718,9 +721,9 @@ impl ScanPanel {
                 if ctx.snap.laser_plus {
                     if dev.scan_mode == ScanMode::BlueLaser7Line && dev.tracking_mode == TrackingMode::Marker
                         && matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { .. }) {
-                        ui.small(tr(de, "Laser+ · Nach dem Scan Projekt speichern", "Laser+ · Save the project after scanning"));
+                        ui.small(tr(de, "Linien und Posen · Nach dem Scan Projekt speichern", "Lines and poses · Save the project after scanning"));
                     } else {
-                        ui.colored_label(STATUS_YELLOW, tr(de, "Laser+ inaktiv · 7 Linien, Marker und festes Raster nötig", "Laser+ inactive · Requires 7 lines, markers and a fixed grid"));
+                        ui.colored_label(STATUS_YELLOW, tr(de, "Linienhistorie benötigt 7 Linien, Marker und festes Raster", "Line history requires 7 lines, markers and a fixed grid"));
                     }
                 }
                 if ctx.snap.recording_raw {
@@ -2058,7 +2061,7 @@ mod profile_sync_tests {
                     if menu {
                         tree.ui_with_scan(ui, &mut ctx, true, (!studio).then_some(&panel));
                     } else {
-                        panel.ui(ui, &mut ctx, Tool::CaptureMode, true, &mut scan_backend::CaptureProfile::HighEnd, &mut tree);
+                        panel.ui(ui, &mut ctx, Tool::CaptureMode, true, &mut scan_backend::CaptureProfile::Standard, &mut tree);
                     }
                 });
                 out.textures_delta.clear();

@@ -180,7 +180,13 @@ pub fn record(args: &[String]) -> Result<(), String> {
         fourcc: 0,
         sequence: 0,
         timestamp_us: scan_driver::monotonic_us(),
-        payload: recording_config_payload(&cfg, session.precision_geometry()),
+        payload: {
+            let mut payload = recording_config_payload(&cfg, session.precision_geometry());
+            if session.v4l2_10bit() {
+                payload.extend_from_slice(b"laser_geometry=v4l2-centroid-10\n");
+            }
+            payload
+        },
     })
     .map_err(|e| e.to_string())?;
 
@@ -231,38 +237,45 @@ pub fn record(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-// Direct capture writes [image, schema-2 timing] as one batch. Look ahead
-// one record without consuming the next legacy image or a session boundary.
+mod v4l;
+
+// Keep direct PTS distinct from optional V4L2 metadata, even for PTS zero.
+type ReplayRecord = (RawRecord, Option<u32>, Option<(u32, Option<u32>)>);
 fn replay_records<R: std::io::Read>(
     mut reader: RawReader<R>,
-) -> impl Iterator<Item = Result<(RawRecord, Option<u32>), String>> {
+) -> impl Iterator<Item = Result<ReplayRecord, String>> {
     let mut records = std::iter::from_fn(move || reader.next_record().transpose()).peekable();
     std::iter::from_fn(move || {
         let rec = match records.next()? {
             Ok(rec) => rec,
             Err(e) => return Some(Err(e.to_string())),
         };
-        let direct =
-            |r: &RawRecord| r.kind == StreamKind::CaptureTiming && r.payload.first() == Some(&2);
-        if direct(&rec) {
-            return Some(Err("orphan direct CaptureTiming".into()));
+        if rec.kind == StreamKind::CaptureTiming && matches!(rec.payload.first(), Some(2 | 3)) {
+            return Some(Err("orphan IR CaptureTiming".into()));
         }
         if matches!(rec.kind, StreamKind::Ir1 | StreamKind::Ir2)
-            && let Some(Ok(meta)) = records.next_if(|item| matches!(item, Ok(meta) if direct(meta)))
+            && let Some(Ok(meta)) = records.next_if(|item| {
+                // Older schema-1 files can put a timing record *before* its
+                // image. Leave unrelated metadata for the following iteration.
+                matches!(item, Ok(m) if m.kind == StreamKind::CaptureTiming
+                    && (m.payload.first() != Some(&1)
+                        || (m.sequence == rec.sequence && m.payload.get(1) == Some(&(rec.kind as u8)))))
+            })
         {
             let clock = match CaptureTiming::decode(&meta.payload) {
                 Ok(clock) => clock,
                 Err(e) => return Some(Err(e.to_string())),
             };
-            if (clock.stream, clock.sequence, clock.host_receipt_us)
+            if (clock.stream, clock.sequence, clock.transport_timestamp_us)
                 != (rec.kind, rec.sequence, rec.timestamp_us)
-                || (meta.sequence, meta.timestamp_us) != (rec.sequence, rec.timestamp_us)
+                || (meta.sequence, meta.timestamp_us) != (rec.sequence, clock.host_receipt_us)
             {
-                return Some(Err("direct CaptureTiming does not match image".into()));
+                return Some(Err("CaptureTiming does not match image".into()));
             }
-            return Some(Ok((rec, clock.uvc_pts)));
+            let v4l = clock.uvc_pts.is_none().then_some((clock.transport_flags, clock.v4l2_pts));
+            return Some(Ok((rec, clock.uvc_pts, v4l)));
         }
-        Some(Ok((rec, None)))
+        Some(Ok((rec, None, None)))
     })
 }
 
@@ -273,6 +286,13 @@ struct DirectReplay {
     paused: bool,
     resume_at: Option<i64>,
     discarded: usize,
+}
+
+fn replay_gap(payload: &[u8], direct: &mut DirectReplay, v4l: &mut v4l::V4lReplay) {
+    if FrameGapRecord::decode(payload).is_ok_and(|gap| gap.stream == StreamKind::Ir2) {
+        direct.right.discontinuity();
+        v4l.right.discontinuity();
+    }
 }
 
 impl DirectReplay {
@@ -392,6 +412,7 @@ fn thermal_history(path: &str) -> Result<scan_cal::raptor_temperature::History, 
 enum LaserGeometry {
     #[default]
     Legacy,
+    V4lCentroid,
     Joint,
     Lines,
     Profile,
@@ -406,6 +427,7 @@ impl LaserGeometry {
     fn update(&mut self, context: &[u8]) -> Result<(), String> {
         for line in context.split(|&v| v == b'\n') {
             let next = match line {
+                b"laser_geometry=v4l2-centroid-10" => Self::V4lCentroid,
                 b"laser_geometry=joint-v1" => Self::Joint,
                 b"laser_geometry=lines-v2" => Self::Lines,
                 b"laser_geometry=profile-v3" => Self::Profile,
@@ -474,6 +496,7 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
     let mut rgb: Option<scan_driver::texture::RgbKeyframe> = None;
     let mut sync = StereoSynchronizer::default();
     let mut direct = DirectReplay::default();
+    let mut v4l = v4l::V4lReplay::default();
     let mut direct_stream = false;
     // Replay follows the recorded geometry, not the current capture environment.
     let mut geometry = LaserGeometry::default();
@@ -503,7 +526,7 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
     );
 
     for record in replay_records(reader) {
-        let (mut rec, pts) = record?;
+        let (mut rec, pts, timing) = record?;
         if report.is_some() {
             std::mem::discriminant(&rec.kind).hash(&mut fingerprint);
             rec.sequence.hash(&mut fingerprint);
@@ -561,6 +584,8 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
                     calibration = None;
                 }
                 geometry.update(&context.context)?;
+                v4l.recover |= context.context.split(|&v| v == b'\n')
+                    .any(|line| line == b"ir1_recovery=edges-v1");
                 config = Some((scan_mode, context.marker_tracking));
                 continue;
             }
@@ -589,15 +614,14 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
             StreamKind::SessionEvent => {
                 let event = SessionEventRecord::decode(&rec.payload).map_err(|e| e.to_string())?;
                 direct.boundary(event.phase, rec.timestamp_us);
+                if geometry == LaserGeometry::V4lCentroid {
+                    sync.drain_unpaired();
+                }
                 reset_pose = event.phase == SessionPhase::Resume;
                 continue;
             }
             StreamKind::FrameGap => {
-                if FrameGapRecord::decode(&rec.payload)
-                    .is_ok_and(|gap| gap.stream == StreamKind::Ir2)
-                {
-                    direct.right.reset();
-                }
+                replay_gap(&rec.payload, &mut direct, &mut v4l);
                 continue;
             }
             StreamKind::SettingsChanged | StreamKind::FrameRejected | StreamKind::CaptureTiming => {
@@ -630,7 +654,20 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
             "recording lacks embedded calibration; legacy IR1-only files cannot reproduce stereo geometry",
         )?;
         let mut low = None;
-        let gray = if let Some(pts) = pts {
+        let centroid = geometry == LaserGeometry::V4lCentroid;
+        let gray = if centroid {
+            if mode != ScanMode::BlueLaser7Line || (w, h) != (1920, 1200)
+                || rec.fourcc != u32::from_le_bytes(*b"MJPG") || pts.is_some() || direct_stream
+            {
+                return Err("invalid V4L2 precision recording".into());
+            }
+            let (flags, uvch) = timing.ok_or("missing V4L2 CaptureTiming")?;
+            let Ok(gray) = v4l.decode(&rec, flags, uvch) else {
+                rejected += 1;
+                continue;
+            };
+            gray
+        } else if let Some(pts) = pts {
             direct_stream = true;
             if (w, h) != (1920, 1200) || rec.fourcc != u32::from_le_bytes(*b"MJPG") {
                 return Err("unsupported direct Raptor image format".into());
@@ -675,12 +712,25 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
         let pair = if let Some(pts) = pts {
             direct.pair_with_low(pts, packet, low)
         } else {
-            sync.push(packet).map(|pair| (pair, None))
+            if centroid && (direct.paused || direct.resume_at.is_some_and(|t| rec.timestamp_us < t)) {
+                continue;
+            }
+            let Some(pair) = sync.push(packet) else { continue };
+            let low = if centroid {
+                let Some(bits) = v4l.take(&pair)? else {
+                    rejected += 1;
+                    continue;
+                };
+                Some(bits)
+            } else {
+                None
+            };
+            Some((pair, low))
         };
         let Some((pair, low)) = pair else {
             continue;
         };
-        if direct_stream && reset_pose {
+        if (direct_stream || centroid) && reset_pose {
             marker_pose = None;
             marker_time = None;
             registration.clear_pose();
@@ -712,11 +762,15 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
             DepthPipeline::cpu_reference(profile)
         });
 
-        let obs = if requires_markers {
+        let mut obs = if requires_markers {
             pipe.detect_and_triangulate_markers(&left, &right, width, height, Some(cal))
         } else {
             Default::default()
         };
+        if centroid && requires_markers && let Some(gap) = &v4l.gap {
+            obs.ir1_blobs.retain(|b| scan_driver::rle::outside_gap(b, gap));
+            obs.markers_3d = pipe.triangulate_markers(&obs.ir1_blobs, &obs.ir2_blobs, cal);
+        }
         if requires_markers && !compare {
             obs_count_last = obs.markers_3d.len();
             obs_last = obs.markers_3d.clone();
@@ -739,6 +793,16 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
                     (&[][..], &[][..])
                 };
                 let refine = match variant {
+                    LaserGeometry::V4lCentroid => {
+                        let [mut l, r] = pipe.extract_stripes_stereo(&left, &right, width, height)?;
+                        pipe.refine_ir1_10bit(&mut l, &left, &low, width, height)?;
+                        if let Some(gap) = &v4l.gap {
+                            scan_driver::rle::mask_ir1_gap(&mut l, gap);
+                        }
+                        return Ok(scan_cal::triangulate::triangulate_stereo_laser_masked_labeled(
+                            &l, &r, &obs.ir1_blobs, &obs.ir2_blobs, cal, 135., 520.,
+                        ));
+                    }
                     LaserGeometry::Legacy => {
                         return pipe.reconstruct_laser_points_masked(
                             &left, &right, width, height, m1, m2, cal, 100., 550.,
@@ -966,7 +1030,9 @@ fn process_impl(args: &[String], report: Option<&str>) -> Result<(), String> {
         println!("wrote marker trace to {tp}");
     }
     if refined_pairs > 0 {
-        let name = if geometry == LaserGeometry::Profile {
+        let name = if geometry == LaserGeometry::V4lCentroid {
+            "v4l2-centroid-10"
+        } else if geometry == LaserGeometry::Profile {
             "profile-v3"
         } else if geometry == LaserGeometry::Lines {
             "lines-v2"

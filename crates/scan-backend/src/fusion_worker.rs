@@ -52,6 +52,7 @@ pub(super) struct FusionInbox {
     pub adaptive_frame: Option<LiveFrameReport>,
     adaptive_capacity_seen: bool,
     pub shift_rejections: usize,
+    pub pose_corrections: Vec<(u64, usize, usize)>,
     pub tsdf_error: Option<String>,
     pub fusion_elapsed: Vec<Duration>,
     /// Recycled old surface vectors returned by the worker thread so freeing/reusing
@@ -60,6 +61,8 @@ pub(super) struct FusionInbox {
 }
 
 pub(super) struct IntegrateJob {
+    pub check_marker_pose: bool,
+    pub imu_turn: Option<f64>,
     pub timeline: Option<crate::timeline::Stamp>,
     pub manual_mode: bool,
     pub detail_active: bool,
@@ -409,6 +412,42 @@ fn clear_inbox(inbox: &Mutex<FusionInbox>) {
     }
 }
 
+// Peek at most one command, retaining its lease and FIFO position even on a
+// reset or a final publication. No volume or inbox lock during the wait.
+fn check_pose(job: &mut IntegrateJob, guard: &mut crate::live::pose_guard::Guard,
+    pending: &mut Option<FusionCmd>, rx: &Receiver<FusionCmd>, inbox: &Mutex<FusionInbox>) {
+    use crate::live::pose_guard::decode;
+    let Some(stamp) = job.timeline.as_mut().filter(|_| job.check_marker_pose) else {
+        *guard = Default::default(); return;
+    };
+    let Some(detail) = stamp.laser.as_mut() else { *guard = Default::default(); return; };
+    let pose = decode(detail.pose);
+    let t = stamp.timestamp;
+    if guard.suspicious(t, pose, job.imu_turn) {
+        *pending = rx.recv_timeout(Duration::from_millis(40)).ok();
+    }
+    let next = pending.as_ref().and_then(|cmd| {
+        let FusionCmd::Integrate(n, _) = cmd else { return None };
+        let s = n.timeline.as_ref()?;
+        if !n.check_marker_pose || !Arc::ptr_eq(&stamp.log, &s.log) { return None; }
+        Some((s.timestamp, decode(s.laser.as_ref()?.pose), n.points.as_slice()))
+    });
+    let Some((new, before, after)) = guard.resolve(t, pose, &job.points, job.imu_turn, next) else {
+        guard.remember(t, pose, &job.points); return;
+    };
+    let delta = new.compose(&pose.inverse());
+    for p in &mut job.points { *p = delta.transform_point(*p); }
+    for n in job.normals.iter_mut().chain(job.view_dirs.iter_mut().flatten()) {
+        *n = delta.transform_normal(*n);
+    }
+    for i in 0..9 { detail.pose[i] = new.r[i % 3][i / 3]; }
+    detail.pose[9..].copy_from_slice(&new.t);
+    detail.marker_rms_mm = None;
+    if let Ok(mut report) = inbox.lock() {
+        report.pose_corrections.push((job.frame_index, before, after));
+    }
+}
+
 fn fusion_thread_main(
     initial_voxel_size: f32,
     rx: Receiver<FusionCmd>,
@@ -426,13 +465,16 @@ fn fusion_thread_main(
     let mut latest_marker_holes: Vec<MarkerHole> = Vec::new();
     let mut marker_holes_changed = false;
 
-    while let Ok(cmd) = rx.recv() {
+    let mut poses = crate::live::pose_guard::Guard::default();
+    let mut pending = None;
+    while let Some(cmd) = pending.take().or_else(|| rx.recv().ok()) {
         match cmd {
             FusionCmd::Stop => break,
             FusionCmd::ShareVolume { reply } => {
                 let _ = reply.send(volume.share_fixed());
             }
             FusionCmd::Reset(next) => {
+                poses = Default::default();
                 // Fresh handle: previously shared handles keep the finished
                 // scan's volume alive, detached from the worker.
                 volume = next;
@@ -444,7 +486,8 @@ fn fusion_thread_main(
                 marker_holes_changed = false;
                 voxel_count.store(0, Ordering::Relaxed);
             }
-            FusionCmd::Integrate(first_job, lease) => {
+            FusionCmd::Integrate(mut first_job, lease) => {
+                check_pose(&mut first_job, &mut poses, &mut pending, &rx, &inbox);
                 process_integrate_job(
                     first_job,
                     &mut volume,
@@ -458,8 +501,9 @@ fn fusion_thread_main(
                 // Coalesce any additional already-queued integration jobs before meshing
                 // so a burst after pruning meshes once instead of per-frame.
                 loop {
-                    match rx.try_recv() {
-                        Ok(FusionCmd::Integrate(next_job, _lease)) => {
+                    match pending.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
+                        Ok(FusionCmd::Integrate(mut next_job, _lease)) => {
+                            check_pose(&mut next_job, &mut poses, &mut pending, &rx, &inbox);
                             process_integrate_job(
                                 next_job,
                                 &mut volume,
@@ -474,6 +518,7 @@ fn fusion_thread_main(
                             let _ = reply.send(volume.share_fixed());
                         }
                         Ok(FusionCmd::Reset(next)) => {
+                            poses = Default::default();
                             // Fresh handle: previously shared handles keep the finished
                             // scan's volume alive, detached from the worker.
                             volume = next;
@@ -630,6 +675,47 @@ pub(crate) mod capture_stop_tests {
     use super::*;
 
     #[test]
+    fn pose_guard_keeps_queue_order_and_rotates_rays_with_points() {
+        use crate::timeline::{LaserDetail, Stamp, Timeline};
+        let log = Arc::new(Mutex::new(Timeline::new(1., 2., [0; 32], scan_api::NoiseFilter::Off)));
+        let fusion = FusionWorker::new(1.);
+        for i in 1..=3 {
+            let mut job = adaptive_test_job(i);
+            let bad = i == 2;
+            let pose = if bad {
+                [0., 1., 0., -1., 0., 0., 0., 0., 1., 91., 0., 0.]
+            } else {
+                [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]
+            };
+            let transform = crate::live::pose_guard::decode(pose);
+            job.points = (0..256).map(|k| transform.transform_point([
+                (k % 16) as f64, (k / 16) as f64, 250.,
+            ])).collect();
+            job.normals = vec![transform.transform_normal([1., 0., 0.]); 256];
+            job.view_dirs = Some(job.normals.clone());
+            job.check_marker_pose = true;
+            job.timeline = Some(Stamp {
+                log: log.clone(), timestamp: i as i64 * 20000, markers: vec![],
+                laser: Some(Box::new(LaserDetail { pose, marker_rms_mm: Some(0.1), ids: vec![3; 256] })),
+            });
+            assert!(fusion.try_integrate(job));
+        }
+        assert!(fusion.share_volume().unwrap().lock().unwrap().voxel_count() > 0);
+        assert_eq!(fusion.poll_inbox().pose_corrections, [(2, 0, 100)]);
+        assert!(fusion.poll_inbox().pose_corrections.is_empty());
+        let timeline = log.lock().unwrap();
+        assert_eq!(timeline.frames.len(), 3);
+        let [a, b, c] = timeline.frames.as_slice() else { unreachable!() };
+        assert_eq!([a.timestamp, b.timestamp, c.timestamp], [20000, 40000, 60000]);
+        assert_eq!(a.points, b.points);
+        assert_eq!(a.rays, b.rays);
+        let detail = b.laser.as_ref().unwrap();
+        assert_eq!(detail.pose, a.laser.as_ref().unwrap().pose);
+        assert_eq!(detail.ids, vec![3; 256]);
+        assert!(detail.marker_rms_mm.is_none());
+    }
+
+    #[test]
     fn adaptive_noise_preserves_confirmed_fine_cloud_on_stop() {
         let mut volume = TsdfVolume::new(0.02);
         volume.set_metric_noise(true);
@@ -663,6 +749,8 @@ pub(crate) mod capture_stop_tests {
             .flat_map(|x| (0..8).map(move |y| [0.03 + x as f64 * 0.1, 0.03 + y as f64 * 0.1, 0.13]))
             .collect();
         IntegrateJob {
+            check_marker_pose: false,
+            imu_turn: None,
             timeline: None,
             manual_mode: false,
             detail_active: false,

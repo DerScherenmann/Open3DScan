@@ -1,4 +1,5 @@
 use super::*;
+mod relock;
 
 // Synthetic baseline tables: DC categories 0..11 have length 4; all 162 AC
 // symbols have length 8 with EOB first. A flat block costs 12 zero bits.
@@ -31,7 +32,21 @@ fn frame(n: usize, lead: bool) -> Vec<u8> {
 }
 
 #[test]
-fn non_byte_aligned_carry_restores_exact_pixels() {
+fn fresh_trial_uses_only_validated_tail_blocks() {
+    let raw = frame(BLOCKS, false);
+    let mut trial = Decoder::trial_from_tail(&raw, 100, 63).unwrap();
+    assert_eq!(trial.pending_blocks(), 63);
+    assert_eq!(trial.decode(&raw, 20105).unwrap(), vec![128; 1920 * 1200]);
+    assert_eq!(trial.pending_blocks(), 63);
+    trial.decode(&raw, 80000).unwrap();
+    assert_eq!(trial.pending_blocks(), 0);
+    assert!(Decoder::trial_from_tail(&raw, 100, ROW).is_err());
+    assert!(Decoder::trial_from_tail(&raw[..400], 100, 63).is_err());
+    assert!(Decoder::trial_from_tail(&frame(BLOCKS + 2, false), 100, 63).is_err());
+}
+
+#[test]
+fn v4l2_non_byte_aligned_carry_restores_exact_pixels() {
     // Synthetic DC category 7, amplitude +64, EOB: 19 bits, then five pad bits.
     let mut first = frame(BLOCKS, false);
     first.truncate(first.len() - 5);
@@ -43,11 +58,11 @@ fn non_byte_aligned_carry_restores_exact_pixels() {
     second[HEADER + 1] = 0xe0;
     second.insert(second.len() - 5, 1);
 
-    let mut decoder = Decoder::default();
-    decoder.decode(&first, 100000).unwrap();
+    let mut decoder = crate::transport::raptor_ir2::V4lDecoder::default();
+    decoder.decode(&first, 9, 100000, None).unwrap();
     let independent = crate::rle::decode_mjpg_gray(&second, 1920, 1200).unwrap();
     assert_eq!(independent[0], 104);
-    let pixels = decoder.decode(&second, 120005).unwrap();
+    let pixels = decoder.decode(&second, 10, 120005, Some(900)).unwrap();
     assert_eq!(decoder.pending_blocks(), 1);
     // Quantizer 3: +64 * 3 / 8 = 24 gray levels above neutral.
     assert_eq!(pixels.len(), 1920 * 1200);
@@ -55,6 +70,43 @@ fn non_byte_aligned_carry_restores_exact_pixels() {
         let bright = i / 1920 < 8 && i % 1920 < 8;
         assert_eq!(v, if bright { 152 } else { 128 }, "pixel {i}");
     }
+}
+
+#[test]
+fn v4l2_carry_requires_adjacent_frames_and_consistent_clocks() {
+    let mut decoder = crate::transport::raptor_ir2::V4lDecoder::default();
+    let excess = frame(BLOCKS + 1, false);
+    let regular = frame(BLOCKS, false);
+    for (seq, time, pts, carry) in [
+        (0, 120000, Some(19999), 1), // both sequence and PTS wrap
+        (0, 120000, None, 1),
+        (1, 120000, Some(19999), 0),
+        (0, 140000, None, 0),
+        (0, 120000, Some(40000), 0),
+        (0, 100000, None, 0),
+    ] {
+        decoder.reset();
+        decoder
+            .decode(&excess, u32::MAX, 100000, Some(u32::MAX))
+            .unwrap();
+        decoder.decode(&regular, seq, time, pts).unwrap();
+        assert_eq!(decoder.pending_blocks(), carry);
+    }
+    decoder.decode(&excess, 1, 120000, None).unwrap();
+    assert!(decoder.decode(&[0; 120], 2, 140000, None).is_err());
+    assert_eq!(decoder.pending_blocks(), 0);
+}
+
+#[test]
+fn v4l2_double_surplus_after_single_is_bounded() {
+    let mut d = crate::transport::raptor_ir2::V4lDecoder::default();
+    d.decode(&frame(BLOCKS + 1, false), 1, 20000, None).unwrap();
+    d.decode(&frame(BLOCKS + 2, false), 2, 40000, None).unwrap();
+    assert_eq!(d.pending_blocks(), 3);
+    d.decode(&frame(BLOCKS, false), 3, 60000, None).unwrap();
+    assert_eq!(d.pending_blocks(), 3);
+    assert!(d.decode(&frame(BLOCKS + 3, false), 4, 80000, None).is_err());
+    assert_eq!(d.pending_blocks(), 0);
 }
 
 #[test]

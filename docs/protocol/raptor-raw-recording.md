@@ -26,7 +26,7 @@ rejects CRC mismatches, truncated trailers/headers/payloads, and payloads above
 | 6 | Three bytes: schema version `1`, mode, require-markers | Mode `0` laser, `1` full NIR, `2` binned NIR; require-markers `0`/`1` |
 | 7 | Empty | Clean recording completion, emitted only after all preceding records were written without queue/disk errors |
 | 8 | Scanner identity metadata | Existing ScannerMeta payload |
-| 13 | Camera timing companion, schema 1 (28 bytes) | Same sequence as the image; header timestamp is host CLOCK_MONOTONIC receipt time |
+| 13 | Camera timing: V4L2 schema 1 (28 bytes) or schema 3 with UVCH (32 bytes), direct USB schema 2 (32 bytes) | Same sequence as the image; header timestamp is host CLOCK_MONOTONIC receipt time |
 
 Metadata precedes image data. NIR recordings must include active 4026 and 4027 blobs obtained
 after the mode switch, not laser calibration alone. New replay requires kind 6 and a clean kind 7;
@@ -90,6 +90,16 @@ original with timing and optional kind 12 rejection before pairing. Only match
 equal PTS in the same epoch. Live pair availability uses the later receipt;
 never overwrite the individual receipts in RAW. Sequence alone cannot detect
 USB losses before assembly; check framing, handoff drops and PTS gaps separately.
+
+V4L2 IR with a genuine, unambiguous UVCH stamp uses schema 3 (32 bytes):
+`[3, stream, 1, 0]` for streams 1/2, then the same fields as schema 1,
+then wrapping `u32` LE PTS at bytes 28–31. Preserve kernel time, host receipt
+and flags. PTS zero is valid. Missing metadata stays schema 1, even between
+two schema-3 records. Never substitute host time for PTS or select direct
+USB pairing from this field. Older readers need updating to parse schema 3.
+`laser_geometry=v4l2-centroid-10` in the capture configuration selects
+10-bit centroid replay and stateful IR2 decoding. Untagged historical files
+retain their old reconstruction mode. See orbbec-rle-frame.md §26.
 
 Every safely bounded V4L2 buffer, including empty and `V4L2_BUF_FLAG_ERROR` buffers,
 is now offered to the raw sink before rejection. Payloads extending outside an

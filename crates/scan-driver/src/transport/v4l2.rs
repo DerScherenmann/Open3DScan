@@ -1,5 +1,7 @@
 //! Minimal zero-dependency Linux V4L2 mmap camera capture for CR-Scan Raptor streams.
 
+mod metadata;
+
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -143,6 +145,8 @@ pub struct StreamFormat {
 pub struct CapturedFrame {
     pub format: StreamFormat,
     pub sequence: u32,
+    /// Unscaled device PTS, only from UVCH metadata with this kernel sequence.
+    pub uvc_pts: Option<u32>,
     /// Kernel V4L2 timestamp, NOT a known device exposure clock.
     pub timestamp_us: i64,
     /// CLOCK_MONOTONIC sampled immediately after DQBUF, before copy/decode.
@@ -153,25 +157,32 @@ pub struct CapturedFrame {
 
 pub struct V4l2Camera {
     file: File,
+    raptor_metadata: bool,
 }
 
 fn repoll_dequeue(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock)
 }
 
+const O_NONBLOCK: i32 = 0o4000; // Linux x86_64/aarch64
+
 impl V4l2Camera {
+    /// Opt in for continuous capture only. No device access until streaming.
+    pub(crate) fn enable_raptor_metadata(&mut self) {
+        self.raptor_metadata = true;
+    }
+
     // poll readiness can go stale. Live Stop must never join a blocking DQBUF.
     // Leave synchronous capture_frames and control descriptors blocking.
     pub(crate) fn open_streaming(path: &Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NONBLOCK: i32 = 0o4000; // Linux x86_64/aarch64
         let file = OpenOptions::new().read(true).write(true).custom_flags(O_NONBLOCK).open(path)?;
-        Ok(Self { file })
+        Ok(Self { file, raptor_metadata: false })
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        Ok(Self { file })
+        Ok(Self { file, raptor_metadata: false })
     }
 
     pub fn set_ctrl(&self, id: u32, value: i32) -> io::Result<()> {
@@ -311,6 +322,7 @@ impl V4l2Camera {
             frames.push(CapturedFrame {
                 format,
                 sequence: buf.sequence,
+                uvc_pts: None,
                 timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
                 host_receipt_us: crate::traits::monotonic_us(),
                 transport_flags: buf.flags,
@@ -412,6 +424,11 @@ impl V4l2Camera {
             }
         }
 
+        let mut companion = if self.raptor_metadata && !stop.load(Ordering::Relaxed) {
+            metadata::Companion::start(&self.file)
+        } else {
+            None
+        };
         let mut stream_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         if unsafe { ioctl(fd, VIDIOC_STREAMON, &mut stream_type) } < 0 {
             cleanup_mmap(&mappings);
@@ -480,6 +497,14 @@ impl V4l2Camera {
                 CapturedFrame {
                     format,
                     sequence: buf.sequence,
+                    uvc_pts: match companion.as_mut().map(|queue| queue.pts(&buf)) {
+                        Some(Ok(pts)) => pts,
+                        Some(Err(_)) => {
+                            companion = None;
+                            None
+                        }
+                        None => None,
+                    },
                     timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
                     host_receipt_us,
                     transport_flags: buf.flags,

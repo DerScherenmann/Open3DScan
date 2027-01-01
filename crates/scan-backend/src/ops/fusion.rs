@@ -19,6 +19,25 @@ mod region;
 mod rejection;
 mod ultra;
 
+#[test]
+fn sparse_replay_leaves_room_for_mesh_without_fixed_thirds() {
+    let gib = 1usize << 30;
+    assert!(check_replay_chunks(14 * gib, 36 * gib, false).is_ok());
+    assert!(check_replay_chunks(19 * gib, 36 * gib, false).is_err());
+    assert!(check_replay_chunks(14 * gib, 36 * gib, true).is_err());
+}
+
+fn check_replay_chunks(bytes: usize, budget: usize, local: bool) -> Result<(), String> {
+    // Local fields leave replay before extraction, so retain their full reserve.
+    // Whole fields get a separate cell-based mesh check after dropping scratch.
+    let limit = budget / if local { 3 } else { 2 };
+    if bytes > limit {
+        return Err(format!("Fusion: Volumen benötigt bereits {} MiB, Grenze {} MiB bei {} MiB Arbeitsbudget. Gröberes Raster oder kleineren Ausschnitt wählen.",
+            bytes.div_ceil(1 << 20), limit >> 20, budget >> 20));
+    }
+    Ok(())
+}
+
 fn version(r: Request) -> &'static str {
     match r.v2 {
         Some(v) if v.ultra => " V2 Ultra",
@@ -322,9 +341,7 @@ fn replay(
         volume
             .integrate_oriented_cloud(&points, &normals, (!rgb.is_empty()).then_some(&rgb), band)
             .map_err(|e| e.to_string())?;
-        if volume.chunk_bytes() > budget / 3 {
-            return Err("Speicherbudget für Fusion überschritten".into());
-        }
+        check_replay_chunks(volume.chunk_bytes(), budget, local)?;
     }
     // Fit only on the active journal branch, in precisely the coordinate system
     // and conservative replay region used below. No index survives extraction.
@@ -447,9 +464,7 @@ fn replay(
                 rgb, Some(&rays), None, band, &weighting, stats,
             )
         }.map_err(|e| e.to_string())?;
-        if volume.chunk_bytes() > budget / 3 {
-            return Err("Speicherbudget für Fusion überschritten".into());
-        }
+        check_replay_chunks(volume.chunk_bytes(), budget, local)?;
     }
     check(&stop)?;
     drop((field, margins, normals, region, pts, rays, colors));
@@ -462,6 +477,26 @@ fn replay(
     let opts = options(r.support, r.filter, MeshTopology::Triangles, ultra.is_some() || supported);
     if let Some(plan) = &ultra {
         plan.check_mesh(&volume, &opts, &stop)?;
+    } else {
+        // The TSDF is moved, not copied. Charge it once, plus headroom for
+        // indexing. Newly available RAM already excludes resident chunks.
+        let chunks = volume.chunk_bytes();
+        let remaining = budget.saturating_sub(chunks + chunks / 8);
+        let free = scan_api::memory::MemoryReading::read()
+            .map(|m| (m.budget(None, 20) as usize).saturating_mul(1 << 20))
+            .unwrap_or(remaining);
+        let scratch = remaining.min(free);
+        // Same per-cell allowance as Ultra for extraction, welding and output.
+        let max_cells = scratch / 1024;
+        if volume.voxel_count() > max_cells {
+            let cells = volume.mesh_cell_count(&opts, || check(&stop).is_err());
+            check(&stop)?;
+            let cells = cells.ok_or("Fusion abgebrochen")?;
+            if cells > max_cells {
+                return Err(format!("Fusion: Mesh benötigt geschätzt {} MiB, verfügbar {} MiB. Gröberes Raster oder kleineren Ausschnitt wählen.",
+                    cells.div_ceil(1024), scratch >> 20));
+            }
+        }
     }
     let mut m = volume.extract_mesh_opts(&opts);
     sources::weld_coincident(&mut m);

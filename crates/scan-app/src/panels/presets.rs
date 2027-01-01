@@ -281,6 +281,17 @@ fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
     };
     let mut out = Vec::new();
     let mut cur: Option<ScanPreset> = None;
+    let mut legacy_high_end = false;
+    let finish = |mut p: ScanPreset, legacy: bool| {
+        if let (Some(recipe), Some(policy)) = (&mut p.recipe, &mut p.recording) {
+            if recipe.profile == scan_backend::CaptureProfile::Standard
+                || (legacy && policy.mode == scan_api::RecordingMode::Full && policy.buffer_mib == 0) {
+                policy.mode = scan_api::RecordingMode::Standard;
+            }
+            recipe.profile = scan_backend::CaptureProfile::from_recording(*policy);
+        }
+        p
+    };
     let mut explicit_filter = false;
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -289,8 +300,9 @@ fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             if let Some(p) = cur.take() {
-                out.push(p);
+                out.push(finish(p, legacy_high_end));
             }
+            legacy_high_end = false;
             explicit_filter = false;
             let name = line[1..line.len() - 1].trim().to_string();
             if !name.is_empty() {
@@ -321,7 +333,10 @@ fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
             let v = v.trim();
             match k {
                 "recording" => p.recording = Some(crate::preferences::parse_recording(v).ok_or(io::ErrorKind::InvalidData)?),
-                "capture_v1" => p.recipe = Some(Recipe::decode(v).ok_or(io::ErrorKind::InvalidData)?),
+                "capture_v1" => {
+                    legacy_high_end = v.contains("\"HighEnd\"");
+                    p.recipe = Some(Recipe::decode(v).ok_or(io::ErrorKind::InvalidData)?);
+                }
                 "finish_supported" => p.finish.supported = v.parse().map_err(|_| io::ErrorKind::InvalidData)?,
                 "finish_v1" => {
                     let (mode, pitch) = v.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
@@ -426,7 +441,7 @@ fn load_custom_presets(path: &Path) -> io::Result<Vec<ScanPreset>> {
         }
     }
     if let Some(p) = cur {
-        out.push(p);
+        out.push(finish(p, legacy_high_end));
     }
     Ok(out)
 }
@@ -577,6 +592,22 @@ mod tests {
             dev.session_state = state;
             assert!(preset.fusion_commands(&dev).is_empty());
         }
+    }
+
+    #[test]
+    fn legacy_recipes_do_not_activate_inherited_raw_defaults() {
+        let path = std::env::temp_dir().join(format!("scan-policy-legacy-{}.ini", std::process::id()));
+        let recipe = Recipe::blue().encode();
+        let mut text = String::new();
+        for name in ["Classic", "LaserPlus", "HighEnd", "RawArchive"] {
+            text.push_str(&format!("[{name}]\nrecording = full:0\ncapture_v1 = {}\n", recipe.replacen("Standard", name, 1)));
+        }
+        std::fs::write(&path, text).unwrap();
+        let presets = load_custom_presets(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(presets.len(), 4);
+        assert!(presets[..3].iter().all(|p| p.recording.unwrap().mode == scan_api::RecordingMode::Standard));
+        assert_eq!(presets[3].recording.unwrap().mode, scan_api::RecordingMode::Full);
     }
 
     #[test]

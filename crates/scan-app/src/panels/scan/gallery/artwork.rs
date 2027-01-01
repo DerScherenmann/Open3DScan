@@ -54,7 +54,7 @@ fn scan_gallery_thumbnail_and_expert_fields_survive_restart() {
     r.adaptive = Some((0.05, 0.2, false));
     r.markers = MarkerMode::Hybrid;
     r.mask = 12;
-    r.profile = CaptureProfile::LaserPlus;
+    r.profile = CaptureProfile::RawArchive;
     for suffix in ["png", "jpg"] {
         let source = folder.join(format!("preview.{suffix}"));
         image::RgbImage::from_pixel(100, 50, image::Rgb([14, 66, 201]))

@@ -591,6 +591,7 @@ fn camera_timing_requires_matching_image_and_header_but_legacy_is_allowed() {
         transport_timestamp_us: 100,
         transport_flags: 0x2000,
         uvc_pts: None,
+        v4l2_pts: None,
     }
     .to_record();
     let bad = |records: &[RawRecord]| {
@@ -632,6 +633,7 @@ fn camera_host_receipt_and_transport_clocks_are_not_device_exposure_time() {
             transport_timestamp_us: 100,
             transport_flags: 0x2000,
             uvc_pts: None,
+            v4l2_pts: None,
         }
         .to_record(),
         CaptureTiming {
@@ -641,6 +643,7 @@ fn camera_host_receipt_and_transport_clocks_are_not_device_exposure_time() {
             transport_timestamp_us: 200,
             transport_flags: 0x2000,
             uvc_pts: None,
+            v4l2_pts: None,
         }
         .to_record(),
     ]);
