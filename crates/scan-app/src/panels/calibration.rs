@@ -5,6 +5,10 @@
 //! `Factory (Flash)` and `Custom (CBR1)`.
 
 mod finish;
+#[cfg(test)]
+mod layout_tests;
+mod qr;
+mod table;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,7 +17,6 @@ use egui::{
     TextureOptions, Vec2,
 };
 use scan_api::{CaptureCmd, ScanSessionState, UiCommand};
-use scan_backend::benchmark_worker::look_at_pose;
 use scan_backend::calibration_worker::{
     CalibrationWorker, CalibrationWorkerCmd, CalibrationWizardSnapshot, GUIDED_POSES,
 };
@@ -37,6 +40,7 @@ pub struct CalibrationWizard {
     pub open: bool,
     qr_text: String,
     qr_editor_open: bool,
+    qr_reader: qr::QrReader,
     parsed_board: Option<CalibrationBoard>,
     qr_error: Option<String>,
     worker: Option<CalibrationWorker>,
@@ -45,6 +49,8 @@ pub struct CalibrationWizard {
     preview_flip_h: bool,
     refine_stereo: bool,
     retake_slot: Option<usize>,
+    review_base: Option<PathBuf>,
+    review_extras: Vec<(usize, PathBuf)>,
     target: Option<scan_api::ScannerId>,
 }
 
@@ -63,14 +69,17 @@ impl Default for CalibrationWizard {
             open: false,
             qr_text,
             qr_editor_open: parsed_board.is_none(),
+            qr_reader: qr::QrReader::default(),
             parsed_board,
             qr_error,
             worker: None,
             preview_tex: None,
-            preview_rot_quarters: 1,
-            preview_flip_h: false,
+            preview_rot_quarters: 3,
+            preview_flip_h: true,
             refine_stereo: false,
             retake_slot: None,
+            review_base: None,
+            review_extras: Vec::new(),
             target:None,
         }
     }
@@ -93,18 +102,19 @@ fn load_initial_qr_text() -> String {
     String::new()
 }
 
-fn save_qr_text_to_config(payload: &str) {
-    if let Some(path) = default_cbr1_qr_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, payload.trim());
+fn save_qr_text_to_config(payload: &str) -> std::io::Result<()> {
+    let path = default_cbr1_qr_path().ok_or_else(|| std::io::Error::other("No QR config path"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    std::fs::write(path, payload.trim())
 }
 
 impl CalibrationWizard {
     pub fn begin(&mut self, s: &scan_api::AppStateSnapshot) {
         self.retake_slot = None;
+        self.review_base = None;
+        self.review_extras.clear();
         if crate::calibration_library::can_open(s) {
             self.target = s.device.active_scanner_id.clone();
             self.open = true;
@@ -112,6 +122,7 @@ impl CalibrationWizard {
     }
 
     pub fn close(&mut self) {
+        self.qr_reader = qr::QrReader::default();
         if let Some(mut w) = self.worker.take() {
             w.stop();
         }
@@ -134,9 +145,7 @@ impl CalibrationWizard {
             self.open = false;
         }
         if !self.open {
-            if let Some(mut w) = self.worker.take() {
-                w.stop();
-            }
+            self.close();
             return;
         }
 
@@ -180,7 +189,28 @@ impl CalibrationWizard {
             .show(ui, |ui| {
                 if let Some(s) = &snap && s.capture_complete {
                     if !open { return; }
-                    match finish::show(ui, s, &mut self.refine_stereo, &mut self.retake_slot) {
+                    match finish::show(ui, s, &mut self.refine_stereo, &mut self.retake_slot, de) {
+                        Some(finish::Action::Supplement(position, direction)) if is_idle && !s.solving
+                            && self.retake_slot.is_none() && s.supplemental_direction.is_none()
+                            && s.spatial.iter().any(|v| v.position == position && v.direction().is_some()) => {
+                            if let (Some(board), Some(id), Some(dir)) = (&self.parsed_board, &self.target, &s.raw_directory) {
+                                if self.review_base.as_ref() != Some(dir) { self.review_extras.clear(); }
+                                self.review_base = Some(dir.clone());
+                                if let Some(mut old) = self.worker.take() { old.stop(); }
+                                self.worker = Some(CalibrationWorker::capture_supplemental(
+                                    board.clone(), id.clone(), position, direction,
+                                ).expect("validated supplemental target"));
+                            }
+                        }
+                        Some(finish::Action::ReviewExtras) if s.supplemental_direction.is_some() && s.last_error.is_none() => {
+                            if let (Some(board), Some(id), Some(base), Some(dir)) = (&self.parsed_board, &self.target, &self.review_base, &s.raw_directory) {
+                                if let Some(mut old) = self.worker.take() { old.stop(); }
+                                self.review_extras.push((s.active_slot + 1, dir.clone()));
+                                self.worker = Some(CalibrationWorker::review_with_extras(
+                                    board.clone(), id.clone(), base.clone(), self.review_extras.clone(),
+                                ));
+                            }
+                        }
                         Some(finish::Action::Close) => open = false,
                         Some(finish::Action::Retake(slot)) if is_idle => {
                             if let (Some(board),Some(id),Some(dir)) = (&self.parsed_board,&self.target,&s.raw_directory) {
@@ -194,7 +224,7 @@ impl CalibrationWizard {
                         Some(finish::Action::Activate) => {
                             if let Some(w)=&self.worker {w.send(CalibrationWorkerCmd::SaveAndActivateOverride);}
                         }
-                        Some(finish::Action::Solve) => {
+                        Some(finish::Action::Solve) if ready_to_solve(s) => {
                             self.retake_slot = None;
                             if let Some(w)=&self.worker {w.send(CalibrationWorkerCmd::Solve {refine_stereo:self.refine_stereo});}
                         }
@@ -203,23 +233,23 @@ impl CalibrationWizard {
                     return;
                 }
                 // Header: Board QR & Safety Notice
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(ref b) = self.parsed_board {
                         status_pill(
                             ui,
-                            &format!("Board {} (38 CMM dots)", b.serial),
+                            &format!("{} {} · 38 CMM", tr("Platte", "Board"), b.serial),
                             STATUS_GREEN,
                         );
                     } else {
                         status_pill(ui, tr("CBR1-QR erforderlich", "CBR1 QR required"), STATUS_YELLOW);
                     }
                     if ui
-                        .add_enabled(self.worker.is_none(), egui::Button::new(if self.qr_editor_open { tr("QR ausblenden", "Hide QR") } else { tr("QR bearbeiten", "Edit QR") }).small())
+                        .add_enabled(self.worker.is_none() && !self.qr_reader.busy() && !self.qr_reader.awaiting_decision(), egui::Button::new(if self.qr_editor_open { tr("QR ausblenden", "Hide QR") } else { tr("QR bearbeiten", "Edit QR") }).small())
                         .clicked()
                     {
                         self.qr_editor_open = !self.qr_editor_open;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.vertical(|ui| {
                         ui.label(
                             RichText::new(
                                 tr("Flash nur lesen · Kalibrierung lokal speichern", "Flash read-only · Save calibration locally"),
@@ -233,23 +263,32 @@ impl CalibrationWizard {
                 if self.qr_editor_open && self.worker.is_none() {
                     ui.add_space(4.0);
                     card(ui, |ui| {
+                        let accepted = self.qr_reader.show(
+                            ui, de, is_idle && open, self.target.as_ref().expect("bound wizard"),
+                        );
+                        let changed = accepted.is_some();
+                        if let Some(payload) = accepted {
+                            self.qr_text = payload;
+                        }
                         ui.label(
                             RichText::new(tr("CBR1-QR-Daten (81 Werte) von der Rückseite der Glasplatte einfügen:", "Paste the 81-token CBR1 QR payload from the back of your glass plate:"))
                                 .size(11.0)
                                 .color(TEXT_SECONDARY),
                         );
-                        let resp = ui.add(
+                        let resp = ui.add_enabled(
+                            !self.qr_reader.busy() && !self.qr_reader.awaiting_decision(),
                             egui::TextEdit::multiline(&mut self.qr_text)
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY)
                                 .font(egui::TextStyle::Monospace),
                         );
-                        if resp.changed() {
+                        if changed || resp.changed() {
                             match CalibrationBoard::from_qr_payload(self.qr_text.trim()) {
                                 Ok(b) => {
-                                    save_qr_text_to_config(self.qr_text.trim());
                                     self.parsed_board = Some(b);
-                                    self.qr_error = None;
+                                    self.qr_error = save_qr_text_to_config(&self.qr_text).err().map(|e| {
+                                        format!("{}: {e}", tr("QR nur für diese Sitzung", "QR for this session only"))
+                                    });
                                 }
                                 Err(e) => {
                                     self.parsed_board = None;
@@ -269,7 +308,8 @@ impl CalibrationWizard {
                 // Connection / Session Control Strip
                 ui.horizontal_wrapped(|ui| {
                     if self.worker.is_none() {
-                        let can_start = open && self.parsed_board.is_some() && is_idle;
+                        let can_start = open && self.parsed_board.is_some() && is_idle
+                            && !self.qr_reader.busy() && !self.qr_reader.awaiting_decision();
                         if ui.add_enabled(can_start,egui::Button::new(tr("Neue Kalibrierung · Laser starten", "New calibration · Start laser"))).clicked() {
                             if let Some(ref board) = self.parsed_board {
                                 let worker = CalibrationWorker::start(board.clone(),self.target.clone().expect("bound wizard"));
@@ -279,6 +319,7 @@ impl CalibrationWizard {
                         }
                         if ui.add_enabled(can_start,egui::Button::new(tr("Letzten RAW-Satz prüfen", "Review last RAW set"))).clicked()
                             && let (Some(board),Some(id))=(&self.parsed_board,&self.target) {
+                            self.review_extras.clear();
                             self.worker=Some(CalibrationWorker::review_latest(board.clone(),id.clone()));
                         }
                         if !is_idle {
@@ -312,29 +353,31 @@ impl CalibrationWizard {
                     && let Some(ref err) = s.last_error
                 {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Error: {err}")).size(11.0).color(STATUS_RED));
+                    ui.label(RichText::new(format!("{}: {err}",tr("Fehler","Error"))).size(11.0).color(STATUS_RED));
                 }
 
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                // Two-column main workspace: Left = Live Camera & Target HUD, Right = 9-Pose Checklist & Validation Report
-                ui.columns(2, |cols| {
-                    // LEFT COLUMN: Live IR1 Camera + Overlay + Target Controls
-                    self.show_left_camera_column(&mut cols[0], snap.as_ref());
-
-                    // RIGHT COLUMN: Guided 9-Pose Checklist + Solve + Validation Report
-                    self.show_right_workflow_column(
-                        &mut cols[1],
-                        snap.as_ref(),
-
-                    );
-                });
+                if let Some(s) = &snap {
+                    if s.review_only { return; }
+                    if let Some(direction) = s.supplemental_direction {
+                        let spec = active_target(s);
+                        ui.strong(format!("{} · Pos. {} · {} {direction} · {:.0}–{:.0} mm",
+                            tr("Automatische Zusatzaufnahme", "Automatic supplemental view"), s.active_slot + 1,
+                            tr("Neigung", "Tilt"), spec.dist_min_mm, spec.dist_max_mm));
+                        ui.small(burst_label(s,de));
+                        self.capture_controls(ui, s, de);
+                        return;
+                    }
+                }
+                if let Some(s) = &snap { self.capture_controls(ui, s, de); }
+                self.checklist(ui, snap.as_ref(), de);
             });
 
-        if !open && let Some(mut w) = self.worker.take() {
-            w.stop();
+        if !open {
+            self.close();
         }
         self.open = open;
 
@@ -346,56 +389,45 @@ impl CalibrationWizard {
 
     /// Render the 3D CBR1 board, dots, 9 guided pose slots, and 6-DoF rotated Target & Live Scanner Models.
     pub fn render_viewport(
-        &self,
+        &mut self,
         viewport: &mut ViewportWidget,
         ui: &mut egui::Ui,
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
         let snap = self.worker.as_ref().map(CalibrationWorker::snapshot);
-        let active_slot = snap.as_ref().map_or(0, |s| s.active_slot.min(GUIDED_POSES.len() - 1));
-        let locked = snap.as_ref().is_some_and(|s| s.live_locked);
+        self.render_snapshot(viewport, ui, render_state, snap);
+    }
 
-        let markers: Vec<GuidanceMarker> = if let Some(ref board) = self.parsed_board {
-            let n = board.points_mm.len().max(1) as f64;
-            let cx: f64 = board.points_mm.iter().map(|p| p[0]).sum::<f64>() / n;
-            let cy: f64 = board.points_mm.iter().map(|p| p[1]).sum::<f64>() / n;
-            board
-                .points_mm
-                .iter()
-                .map(|p| GuidanceMarker {
-                    pos_mm: [(p[0] - cx) as f32, (p[1] - cy) as f32, 0.5],
-                    normal: [0.0, 0.0, 1.0],
-                    diameter_mm: 6.0,
-                    locked,
-                })
-                .collect()
-        } else {
-            let mut fallback = Vec::new();
-            for iy in -2..=2 {
-                for ix in -3..=3 {
-                    fallback.push(GuidanceMarker {
-                        pos_mm: [ix as f32 * 32.0, iy as f32 * 32.0, 0.5],
-                        normal: [0.0, 0.0, 1.0],
-                        diameter_mm: 6.0,
-                        locked,
-                    });
-                }
-            }
-            fallback
-        };
+    fn render_snapshot(
+        &mut self,
+        viewport: &mut ViewportWidget,
+        ui: &mut egui::Ui,
+        render_state: Option<&egui_wgpu::RenderState>,
+        snap: Option<CalibrationWizardSnapshot>,
+    ) {
+        let active_slot = snap
+            .as_ref()
+            .map_or(0, |s| s.active_slot.min(GUIDED_POSES.len() - 1));
+        let markers = table::markers(
+            self.parsed_board.as_ref(),
+            snap.as_ref().and_then(|s| s.preview.as_ref()),
+        );
 
         let pose_for_slot = |slot_idx: usize| -> Pose3 {
-            let spec = &GUIDED_POSES[slot_idx];
+            let spec = if let Some(s) = &snap
+                && slot_idx == active_slot
+            {
+                active_target(s)
+            } else {
+                GUIDED_POSES[slot_idx]
+            };
             let dist = 0.5 * (spec.dist_min_mm + spec.dist_max_mm);
             let (tx_deg, ty_deg) = match spec.target_tilt_axis {
                 Some((0, sign, min_d, max_d)) => (sign * 0.5 * (min_d + max_d), 0.0),
                 Some((1, sign, min_d, max_d)) => (0.0, sign * 0.5 * (min_d + max_d)),
                 _ => (0.0, 0.0),
             };
-            let rx = tx_deg.to_radians();
-            let ry = ty_deg.to_radians();
-            let cam_pos = [dist * rx.sin(), dist * ry.sin(), dist * rx.cos() * ry.cos()];
-            look_at_pose(cam_pos, [0.0, 0.0, 0.0])
+            table::target(dist, tx_deg, ty_deg)
         };
 
         let waypoints: Vec<GuidanceWaypoint> = GUIDED_POSES
@@ -416,23 +448,16 @@ impl CalibrationWizard {
             .collect();
 
         let target_scanner = Some(pose_for_slot(active_slot));
-        let live_scanner = snap.as_ref().and_then(|s| {
-            if !s.live_locked || !s.live_distance_mm.is_finite() || s.live_distance_mm < 50.0 {
-                return None;
-            }
-            let rx = s.live_tilt_xy_deg[0].to_radians();
-            let ry = s.live_tilt_xy_deg[1].to_radians();
-            let d = s.live_distance_mm;
-            let pos = [d * rx.sin(), d * ry.sin(), d * rx.cos() * ry.cos()];
-            Some(look_at_pose(pos, [0.0, 0.0, 0.0]))
-        });
-
-        let banner = snap
+        let live_scanner = snap
             .as_ref()
-            .map(|s| s.target_hint.as_str())
-            .filter(|s| !s.is_empty())
-            .or(Some(GUIDED_POSES[active_slot].instruction));
+            .filter(|s| s.live_locked)
+            .and_then(|s| s.scanner_in_board.as_ref())
+            .map(table::live);
 
+        let live = snap
+            .as_ref()
+            .filter(|s| !s.capture_complete && !s.review_only);
+        let banner = live.is_none().then_some("XY · +Y / UP · +X → · +Z ↑");
         let scene = GuidanceScene {
             target_mesh: GuidanceTargetMesh::Cbr1Board,
             markers,
@@ -442,41 +467,68 @@ impl CalibrationWizard {
             laser_hits_3d: &[],
             banner_text: banner,
         };
-        viewport.ui_guidance(ui, render_state, &scene);
+        if let Some(s) = live {
+            let board = self.live_layout(ui, s, viewport.german);
+            let mut view = ui.new_child(egui::UiBuilder::new().max_rect(board));
+            view.shrink_clip_rect(board);
+            viewport.ui_guidance(&mut view, render_state, &scene);
+        } else {
+            viewport.ui_guidance(ui, render_state, &scene);
+        }
     }
 
-    fn show_left_camera_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: Option<&CalibrationWizardSnapshot>,
-    ) {
-        ui.horizontal(|ui| {
-            section_title(ui, "Live IR1 Calibration View");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button(if self.preview_flip_h { "⇄ Mirrored" } else { "⇄ Mirror" })
-                    .on_hover_text("Mirror live preview horizontally")
-                    .clicked()
-                {
-                    self.preview_flip_h = !self.preview_flip_h;
-                }
-                if ui
-                    .small_button(format!("↻ {}°", u16::from(self.preview_rot_quarters) * 90))
-                    .on_hover_text("Rotate live preview 90° clockwise")
-                    .clicked()
-                {
-                    self.preview_rot_quarters = (self.preview_rot_quarters + 1) % 4;
-                }
+    // Reserve real space for the instruments so neither steals orbit/zoom from the board.
+    fn live_layout(&mut self, ui: &mut egui::Ui, s: &CalibrationWizardSnapshot, de: bool) -> Rect {
+        let area = ui.available_rect_before_wrap();
+        let panel_width = (area.width() * 0.30)
+            .clamp(174., 340.)
+            .min(area.width() * 0.45);
+        let mut board = area;
+        board.max.y -= 154.;
+        board.max.x -= panel_width + 6.;
+        let preview = Rect::from_min_max(
+            Pos2::new(board.right() + 6., area.top()),
+            Pos2::new(area.right(), board.bottom()),
+        );
+        let bottom = Rect::from_min_max(Pos2::new(area.left(), board.bottom() + 4.), area.max);
+        let hud = Rect::from_center_size(
+            bottom.center(),
+            Vec2::new(bottom.width().min(650.), bottom.height()),
+        );
+        let mut camera = ui.new_child(egui::UiBuilder::new().max_rect(preview));
+        camera.shrink_clip_rect(preview);
+        self.preview(&mut camera, s, de);
+        let mut instruments = ui.new_child(egui::UiBuilder::new().max_rect(hud));
+        instruments.shrink_clip_rect(hud);
+        self.level(&mut instruments, s, de);
+        board
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui, s: &CalibrationWizardSnapshot, de: bool) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button(format!("↻ {}°", u16::from(self.preview_rot_quarters) * 90))
+                .on_hover_text(if de {
+                    "90° im Uhrzeigersinn drehen"
+                } else {
+                    "Rotate 90° clockwise"
+                })
+                .clicked()
+            {
+                self.preview_rot_quarters = (self.preview_rot_quarters + 1) % 4;
+            }
+            ui.toggle_value(
+                &mut self.preview_flip_h,
+                if de { "Spiegeln" } else { "Mirror" },
+            )
+            .on_hover_text(if de {
+                "IR1 horizontal spiegeln"
+            } else {
+                "Mirror IR1 horizontally"
             });
         });
-        ui.add_space(4.0);
-
-        let avail_w = ui.available_width().max(260.0);
-        let view_h = if self.preview_rot_quarters % 2 == 1 {
-            340.0
-        } else {
-            (avail_w * (1200.0 / 1920.0)).clamp(180.0, 320.0)
-        };
+        let avail_w = ui.available_width();
+        let view_h = ui.available_height().max(1.);
         let (outer_rect, _) =
             ui.allocate_exact_size(Vec2::new(avail_w, view_h), egui::Sense::hover());
         let painter = ui.painter_at(outer_rect);
@@ -488,8 +540,7 @@ impl CalibrationWizard {
             egui::StrokeKind::Inside,
         );
 
-        if let Some(s) = snap
-            && let Some(ref prev) = s.preview
+        if let Some(ref prev) = s.preview
             && prev.width > 0
             && prev.height > 0
             && prev.gray8.len() == (prev.width * prev.height) as usize
@@ -569,392 +620,495 @@ impl CalibrationWizard {
             painter.text(
                 outer_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Click 'Start Calibration Camera' to view live CBR1 feed",
+                if de {
+                    "IR1 · Warte auf Bild"
+                } else {
+                    "IR1 · Waiting for image"
+                },
                 egui::FontId::proportional(12.0),
                 TEXT_MUTED,
             );
         }
+    }
 
-        ui.add_space(6.0);
+    fn level(&self, ui: &mut egui::Ui, s: &CalibrationWizardSnapshot, de: bool) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let bull_size = Vec2::splat(120.0);
+                let (brect, _) = ui.allocate_exact_size(bull_size, egui::Sense::hover());
+                let bp = ui.painter_at(brect);
+                let bc = brect.center();
+                let br = brect.width() * 0.44;
+                bp.circle_filled(bc, br, WELL_BG);
+                bp.circle_stroke(bc, br, Stroke::new(1.0, BORDER_CRISP));
+                bp.line_segment(
+                    [Pos2::new(bc.x - br, bc.y), Pos2::new(bc.x + br, bc.y)],
+                    Stroke::new(0.7, BORDER_CRISP),
+                );
+                bp.line_segment(
+                    [Pos2::new(bc.x, bc.y - br), Pos2::new(bc.x, bc.y + br)],
+                    Stroke::new(0.7, BORDER_CRISP),
+                );
 
-        if let Some(s) = snap {
-            // Visual Alignment HUD (CrealityScan-style Distance Ladder + 2D Tilt Bullseye)
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Left: 2D Tilt Bullseye (Bubble Level with directional target zone + arrow!)
-                    let bull_size = Vec2::splat(88.0);
-                    let (brect, _) = ui.allocate_exact_size(bull_size, egui::Sense::hover());
-                    let bp = ui.painter_at(brect);
-                    let bc = brect.center();
-                    let br = brect.width() * 0.44;
-                    bp.circle_filled(bc, br, WELL_BG);
-                    bp.circle_stroke(bc, br, Stroke::new(1.0, BORDER_CRISP));
-                    bp.line_segment(
-                        [Pos2::new(bc.x - br, bc.y), Pos2::new(bc.x + br, bc.y)],
-                        Stroke::new(0.7, BORDER_CRISP),
-                    );
-                    bp.line_segment(
-                        [Pos2::new(bc.x, bc.y - br), Pos2::new(bc.x, bc.y + br)],
-                        Stroke::new(0.7, BORDER_CRISP),
-                    );
-
-                    // Active target zone on the bullseye (center green ring for flat, cyan target ring for tilt!)
-                    // Transform both the target ring and live bubble by `preview_rot_quarters` + `preview_flip_h`
-                    // so the Wasserwaage always matches the rotated/mirrored live camera preview.
-                    let active_spec = &GUIDED_POSES[s.active_slot.min(GUIDED_POSES.len() - 1)];
-                    let (target_center, target_r, tilt_in_zone) =
-                        if let Some((axis, sign, min_d, max_d)) = active_spec.target_tilt_axis {
-                            let mid_d = 0.5 * (min_d + max_d);
-                            let half_d = 0.5 * (max_d - min_d);
-                            let raw_t = if axis == 0 {
-                                [(sign * mid_d / 32.0) as f32, 0.0]
-                            } else {
-                                [0.0, (sign * mid_d / 32.0) as f32]
-                            };
-                            let [tx, ty] = transform_tilt_vec(
-                                preview_axes(raw_t, s.preview_flip_x),
-                                self.preview_rot_quarters,
-                                self.preview_flip_h,
-                            );
-                            let tc = Pos2::new(bc.x + tx * br, bc.y + ty * br);
-                            let tr = ((half_d / 32.0) as f32 * br).max(9.0);
-                            bp.circle_filled(tc, tr, ACCENT_CYAN.linear_multiply(0.28));
-                            bp.circle_stroke(tc, tr, Stroke::new(1.6, ACCENT_CYAN));
-                            (tc, tr, scan_backend::calibration_worker::tilt_matches(active_spec, s.live_tilt_xy_deg))
+                // Active target zone on the bullseye (center green ring for flat, cyan target ring for tilt!)
+                // Transform both the target ring and live bubble by `preview_rot_quarters` + `preview_flip_h`
+                // so the Wasserwaage always matches the rotated/mirrored live camera preview.
+                let active_spec = &active_target(s);
+                let (target_center, target_r, tilt_in_zone) =
+                    if let Some((axis, sign, min_d, max_d)) = active_spec.target_tilt_axis {
+                        let mid_d = 0.5 * (min_d + max_d);
+                        let half_d = 0.5 * (max_d - min_d);
+                        let raw_t = if axis == 0 {
+                            [(sign * mid_d / 32.0) as f32, 0.0]
                         } else {
-                            let flat_r = br * (11.0 / 32.0);
-                            bp.circle_filled(bc, flat_r, STATUS_GREEN.linear_multiply(0.18));
-                            bp.circle_stroke(bc, flat_r, Stroke::new(1.5, STATUS_GREEN));
-                            (bc, flat_r, s.live_tilt_deg <= 11.0)
+                            [0.0, (sign * mid_d / 32.0) as f32]
                         };
-                    let _ = target_r;
-
-                    if s.live_locked {
-                        let raw_xy = [
-                            (s.live_tilt_xy_deg[0] as f32 / 32.0).clamp(-1.0, 1.0),
-                            (s.live_tilt_xy_deg[1] as f32 / 32.0).clamp(-1.0, 1.0),
-                        ];
-                        let [nx, ny] = transform_tilt_vec(
-                            preview_axes(raw_xy, s.preview_flip_x),
+                        let [tx, ty] = transform_tilt_vec(
+                            preview_axes(raw_t, s.preview_flip_x),
                             self.preview_rot_quarters,
                             self.preview_flip_h,
                         );
-                        let dot_pos = Pos2::new(bc.x + nx * br, bc.y + ny * br);
-                        // Guide line from current tilt dot -> target ring center
-                        if !tilt_in_zone {
-                            bp.line_segment(
-                                [dot_pos, target_center],
-                                Stroke::new(1.4, STATUS_YELLOW.linear_multiply(0.8)),
-                            );
-                        }
-                        let col = if tilt_in_zone {
-                            STATUS_GREEN
-                        } else {
-                            STATUS_YELLOW
-                        };
-                        bp.circle_filled(dot_pos, 5.5, col);
-                        bp.circle_stroke(dot_pos, 5.5, Stroke::new(1.0, Color32::WHITE));
+                        let tc = Pos2::new(bc.x + tx * br, bc.y + ty * br);
+                        let tr = ((half_d / 32.0) as f32 * br).max(9.0);
+                        bp.circle_filled(tc, tr, ACCENT_CYAN.linear_multiply(0.28));
+                        bp.circle_stroke(tc, tr, Stroke::new(1.6, ACCENT_CYAN));
+                        (
+                            tc,
+                            tr,
+                            scan_backend::calibration_worker::tilt_matches(
+                                active_spec,
+                                s.live_tilt_xy_deg,
+                            ),
+                        )
+                    } else {
+                        let flat_r = br * (11.0 / 32.0);
+                        bp.circle_filled(bc, flat_r, STATUS_GREEN.linear_multiply(0.18));
+                        bp.circle_stroke(bc, flat_r, Stroke::new(1.5, STATUS_GREEN));
+                        (bc, flat_r, s.live_tilt_deg <= 11.0)
+                    };
+                let _ = target_r;
+
+                if s.live_locked {
+                    let raw_xy = [
+                        (s.live_tilt_xy_deg[0] as f32 / 32.0).clamp(-1.0, 1.0),
+                        (s.live_tilt_xy_deg[1] as f32 / 32.0).clamp(-1.0, 1.0),
+                    ];
+                    let [nx, ny] = transform_tilt_vec(
+                        preview_axes(raw_xy, s.preview_flip_x),
+                        self.preview_rot_quarters,
+                        self.preview_flip_h,
+                    );
+                    let dot_pos = Pos2::new(bc.x + nx * br, bc.y + ny * br);
+                    // Guide line from current tilt dot -> target ring center
+                    if !tilt_in_zone {
+                        bp.line_segment(
+                            [dot_pos, target_center],
+                            Stroke::new(1.4, STATUS_YELLOW.linear_multiply(0.8)),
+                        );
                     }
-
-                    ui.add_space(6.0);
-
-                    // Right: Distance Ladder (5 Height Zones 160..440 mm) + Live Needle
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let dot_col = if s.live_locked { STATUS_GREEN } else { TEXT_MUTED };
-                            status_pill(
-                                ui,
-                                &format!("Stereo: {}/38", s.live_stereo_dots),
-                                dot_col,
-                            );
-                            if s.live_locked {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.0} mm · Tilt {:.1}° · CMM {:.3} mm",
-                                        s.live_distance_mm, s.live_tilt_deg, s.live_cmm_rms_mm
-                                    ))
-                                    .monospace()
-                                    .size(10.5),
-                                );
-                            }
-                        });
-                        ui.add_space(4.0);
-
-                        let bar_w = ui.available_width().max(160.0);
-                        let (drect, _) =
-                            ui.allocate_exact_size(Vec2::new(bar_w, 26.0), egui::Sense::hover());
-                        let dp = ui.painter_at(drect);
-                        dp.rect_filled(drect, CornerRadius::same(4), WELL_BG);
-                        let z_lo = 155.0f32;
-                        let z_hi = 440.0f32;
-                        let map_z = |z: f64| -> f32 {
-                            let t = ((z as f32 - z_lo) / (z_hi - z_lo)).clamp(0.0, 1.0);
-                            drect.min.x + t * drect.width()
-                        };
-                        // Draw 5 flat height zone bands
-                        for idx in 0..5 {
-                            let sp = &GUIDED_POSES[idx];
-                            let x0 = map_z(sp.dist_min_mm);
-                            let x1 = map_z(sp.dist_max_mm);
-                            let zrect = Rect::from_min_max(
-                                Pos2::new(x0 + 1.0, drect.min.y + 2.0),
-                                Pos2::new(x1 - 1.0, drect.max.y - 2.0),
-                            );
-                            let done = s.captured_slots[idx].is_some();
-                            let fill = if done {
-                                STATUS_GREEN.linear_multiply(0.55)
-                            } else if s.active_slot == idx {
-                                ACCENT_CYAN.linear_multiply(0.35)
-                            } else {
-                                Color32::from_gray(42)
-                            };
-                            dp.rect_filled(zrect, CornerRadius::same(3), fill);
-                            dp.text(
-                                zrect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if done { "✓" } else { match idx { 0 => "185", 1 => "230", 2 => "280", 3 => "335", _ => "390" } },
-                                egui::FontId::monospace(9.5),
-                                Color32::WHITE,
-                            );
-                        }
-                        // Live distance needle
-                        if s.live_locked && s.live_distance_mm > 50.0 {
-                            let nx = map_z(s.live_distance_mm);
-                            dp.line_segment(
-                                [Pos2::new(nx, drect.min.y), Pos2::new(nx, drect.max.y)],
-                                Stroke::new(2.5, Color32::WHITE),
-                            );
-                        }
-                        dp.rect_stroke(
-                            drect,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, BORDER_CRISP),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(
-                                "5 Abstände und 4 Neigungen. Nach 9/9 beginnt die Prüfung automatisch.",
-                            )
-                            .size(10.0)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                });
-
-                ui.add_space(4.0);
-                if let Some((axis,sign,lo,hi)) = GUIDED_POSES[s.active_slot].target_tilt_axis {
-                    let direction = tilt_direction(s.active_slot,self.preview_rot_quarters,self.preview_flip_h,s.preview_flip_x);
-                    ui.label(format!("Kugel {direction} · {:.1}° / {lo:.0}–{hi:.0}° · 235–335 mm",s.live_tilt_xy_deg[axis]*sign));
+                    let col = if tilt_in_zone {
+                        STATUS_GREEN
+                    } else {
+                        STATUS_YELLOW
+                    };
+                    bp.circle_filled(dot_pos, 5.5, col);
+                    bp.circle_stroke(dot_pos, 5.5, Stroke::new(1.0, Color32::WHITE));
                 }
-                let bar_text = if s.stability_progress > 0.01 && s.auto_capture {
-                    format!("Position {} · stabilisieren …", s.active_slot + 1)
-                } else if !s.target_hint.is_empty() {
-                    s.target_hint.clone()
-                } else {
-                    "Aim at board — center green bubble & sweep 185..390 mm".into()
-                };
-                ui.add(
-                    ProgressBar::new(s.stability_progress)
-                        .text(bar_text)
-                        .fill(STATUS_GREEN),
-                );
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let mut exp = s.exposure_us;
-                    ui.label(RichText::new("Belichtung fix (µs):").size(10.5).color(TEXT_MUTED));
-                    for (lbl, preset_us) in [("1800", 1800u32), ("2700", 2700u32), ("4000", 4000u32)]
-                    {
-                        let sel = exp.abs_diff(preset_us) <= 100;
-                        if ui.selectable_label(sel, RichText::new(lbl).monospace().size(10.5)).clicked() {
-                            if let Some(ref w) = self.worker {
-                                w.send(CalibrationWorkerCmd::SetExposureUs(preset_us));
-                            }
-                        }
-                    }
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut exp, 400..=7500)
-                                .suffix(" µs")
-                                .logarithmic(true),
-                        )
-                        .changed()
-                    {
-                        if let Some(ref w) = self.worker {
-                            w.send(CalibrationWorkerCmd::SetExposureUs(exp));
-                        }
-                    }
-                });
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.colored_label(if s.live_clipped_pct > 10. { STATUS_YELLOW } else { TEXT_SECONDARY }, format!("Überstrahlte Punkte: {:.1} %", s.live_clipped_pct));
-                    let mut auto_cap = s.auto_capture;
-                    if ui
-                        .checkbox(&mut auto_cap, "Automatisch auslösen")
-                        .changed()
-                    {
-                        if let Some(ref w) = self.worker {
-                            w.send(CalibrationWorkerCmd::SetAutoCapture(auto_cap));
-                        }
+                // Right: Distance Ladder (5 Height Zones 160..440 mm) + Live Needle
+                ui.vertical(|ui| {
+                    let spec = active_spec;
+                    let distance = if s.live_locked {
+                        format!("{:.1} mm", s.live_distance_mm)
+                    } else {
+                        "— mm".into()
+                    };
+                    let in_range =
+                        (spec.dist_min_mm..=spec.dist_max_mm).contains(&s.live_distance_mm);
+                    let color = if !s.live_locked {
+                        TEXT_MUTED
+                    } else if in_range {
+                        STATUS_GREEN
+                    } else {
+                        STATUS_YELLOW
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(distance).size(20.).strong().color(color));
+                        ui.label(format!(
+                            "{} {:.0}–{:.0} mm",
+                            if de { "Ziel" } else { "Target" },
+                            spec.dist_min_mm,
+                            spec.dist_max_mm
+                        ));
+                    });
+                    let bar_w = ui.available_width();
+                    let (drect, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 26.0), egui::Sense::hover());
+                    let dp = ui.painter_at(drect);
+                    dp.rect_filled(drect, CornerRadius::same(4), WELL_BG);
+                    let z_lo = 155.0f32;
+                    let z_hi = 440.0f32;
+                    let map_z = |z: f64| -> f32 {
+                        let t = ((z as f32 - z_lo) / (z_hi - z_lo)).clamp(0.0, 1.0);
+                        drect.min.x + t * drect.width()
+                    };
+                    // Draw 5 flat height zone bands
+                    for idx in 0..5 {
+                        let sp = &GUIDED_POSES[idx];
+                        let x0 = map_z(sp.dist_min_mm);
+                        let x1 = map_z(sp.dist_max_mm);
+                        let zrect = Rect::from_min_max(
+                            Pos2::new(x0 + 1.0, drect.min.y + 2.0),
+                            Pos2::new(x1 - 1.0, drect.max.y - 2.0),
+                        );
+                        let done = s.captured_slots[idx].is_some();
+                        let fill = if done {
+                            STATUS_GREEN.linear_multiply(0.55)
+                        } else if s.active_slot == idx {
+                            ACCENT_CYAN.linear_multiply(0.35)
+                        } else {
+                            Color32::from_gray(42)
+                        };
+                        dp.rect_filled(zrect, CornerRadius::same(3), fill);
+                        dp.text(
+                            zrect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if done {
+                                "✓"
+                            } else {
+                                match idx {
+                                    0 => "185",
+                                    1 => "230",
+                                    2 => "280",
+                                    3 => "335",
+                                    _ => "390",
+                                }
+                            },
+                            egui::FontId::monospace(9.5),
+                            Color32::WHITE,
+                        );
                     }
-                });
+                    // Live distance needle
+                    if s.live_locked && s.live_distance_mm > 50.0 {
+                        let nx = map_z(s.live_distance_mm);
+                        dp.line_segment(
+                            [Pos2::new(nx, drect.min.y), Pos2::new(nx, drect.max.y)],
+                            Stroke::new(2.5, Color32::WHITE),
+                        );
+                    }
+                    dp.rect_stroke(
+                        drect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0, BORDER_CRISP),
+                        egui::StrokeKind::Inside,
+                    );
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let busy = s.capturing_burst || s.solving;
-                    if primary_button(ui, "Capture Pose Now", s.live_locked && !busy).clicked() {
-                        if let Some(ref w) = self.worker {
-                            w.send(CalibrationWorkerCmd::CaptureActiveSlotNow);
+                    let slot = s.supplemental_direction.map_or(s.active_slot, |d| d - 1);
+                    let direction = tilt_direction(
+                        slot,
+                        self.preview_rot_quarters,
+                        self.preview_flip_h,
+                        s.preview_flip_x,
+                        de,
+                    );
+                    let angle = match spec.target_tilt_axis {
+                        Some((axis, sign, lo, hi)) => {
+                            (s.live_tilt_xy_deg[axis] * sign, format!("{lo:.0}–{hi:.0}°"))
                         }
-                    }
-                    if secondary_button(ui, "Quick Health Check", s.live_locked && !busy).clicked()
-                    {
-                        if let Some(ref w) = self.worker {
-                            w.send(CalibrationWorkerCmd::RunQuickHealthCheck);
+                        None => (
+                            s.live_tilt_deg,
+                            format!("≤ {:.0}°", spec.max_flat_tilt_deg.unwrap_or(11.)),
+                        ),
+                    };
+                    let actual = if s.live_locked {
+                        format!("{:.1}° / ", angle.0)
+                    } else {
+                        String::new()
+                    };
+                    ui.label(format!(
+                        "{}. {} {direction} · {actual}{}",
+                        s.active_slot + 1,
+                        if de { "Kugel" } else { "Bubble" },
+                        angle.1
+                    ));
+                    let burst = s.capturing_burst && s.supplemental_direction.is_none();
+                    let progress = if burst {
+                        s.burst_count as f32 / 16.
+                    } else {
+                        s.stability_progress
+                    };
+                    let text = if burst || s.supplemental_direction.is_some() {
+                        burst_label(s, de)
+                    } else if !s.live_locked {
+                        if de {
+                            "Platte zentrieren"
+                        } else {
+                            "Center board"
                         }
-                    }
+                        .into()
+                    } else if de {
+                        "Ruhig halten".into()
+                    } else {
+                        "Hold steady".into()
+                    };
+                    ui.add(ProgressBar::new(progress).text(text).fill(STATUS_GREEN));
                 });
             });
-        }
+        });
     }
 
-    fn show_right_workflow_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: Option<&CalibrationWizardSnapshot>,
-
-    ) {
-        egui::ScrollArea::vertical()
-            .id_salt("cbr1_wizard_right_scroll")
-            .show(ui, |ui| {
-                // Section 1: 9-Pose Checklist
-                section_title(ui, "Guided 9-Pose Calibration Checklist");
-                ui.add_space(4.0);
-
-                let captured_count = snap
-                    .map(|s| s.captured_slots.iter().filter(|x| x.is_some()).count())
-                    .unwrap_or(0);
-
-                card(ui, |ui| {
-                    for spec in &GUIDED_POSES {
-                        let slot_sum = snap.and_then(|s| s.captured_slots[spec.index].as_ref());
-                        let done = snap.is_some_and(|s| s.capture_complete);
-                        let is_active = snap.is_some_and(|s| !done && s.active_slot == spec.index);
-                        let label = if spec.target_tilt_axis.is_some() {
-                            let dir = tilt_direction(spec.index, self.preview_rot_quarters, self.preview_flip_h, snap.is_some_and(|s|s.preview_flip_x));
-                            format!("{}. Kugel {dir}", spec.index+1)
-                        } else { spec.label.to_owned() };
-                        ui.horizontal(|ui| {
-                            if done { ui.disable(); }
-                            let icon = if slot_sum.is_some() { "✓" } else if is_active { "▶" } else { "○" };
-                            let col = if slot_sum.is_some() {
-                                STATUS_GREEN
-                            } else if is_active {
-                                ACCENT_CYAN
-                            } else {
-                                TEXT_MUTED
-                            };
-                            if ui
-                                .selectable_label(
-                                    is_active,
-                                    RichText::new(format!("{icon} {label}"))
-                                        .size(11.5)
-                                        .color(col),
-                                )
-                                .clicked()
-                            {
-                                if let Some(ref w) = self.worker {
-                                    w.send(CalibrationWorkerCmd::SelectSlot(spec.index));
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(sum) = slot_sum {
-                                        if ui.small_button("×").on_hover_text("Clear pose").clicked()
-                                        {
-                                            if let Some(ref w) = self.worker {
-                                                w.send(CalibrationWorkerCmd::ClearSlot(spec.index));
-                                            }
-                                        }
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{:.0} mm · {:.0}° · {}d/{}L",
-                                                sum.distance_mm,
-                                                sum.tilt_deg,
-                                                sum.dot_count,
-                                                sum.laser_samples
-                                            ))
-                                            .monospace()
-                                            .size(10.0)
-                                            .color(TEXT_SECONDARY),
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    if ui.checkbox(
-                        &mut self.refine_stereo,
-                        "Also refine Stereo IR1↔IR2 (off = keep factory stereo, calibrate 7 laser planes)",
-                    ).changed() && let Some(w) = &self.worker {
-                        w.send(CalibrationWorkerCmd::SetRefineStereo(self.refine_stereo));
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let busy = snap.is_some_and(|s| s.capturing_burst || s.solving);
-                        let can_solve = captured_count >= 3 && !busy && self.worker.is_some();
-                        if primary_button(
-                            ui,
-                            &format!("Solve Calibration ({captured_count}/9 poses)"),
-                            can_solve,
-                        )
+    fn capture_controls(&mut self, ui: &mut egui::Ui, s: &CalibrationWizardSnapshot, de: bool) {
+        let tr = |a: &'static str, b: &'static str| if de { a } else { b };
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    if s.live_locked {
+                        STATUS_GREEN
+                    } else {
+                        TEXT_MUTED
+                    },
+                    format!("Stereo: {}/38", s.live_stereo_dots),
+                );
+                if s.live_locked {
+                    ui.small(format!(
+                        "CMM {:.3} mm · {:.1}°",
+                        s.live_cmm_rms_mm, s.live_tilt_deg
+                    ));
+                }
+            });
+            if !s.target_hint.is_empty() {
+                ui.add(egui::Label::new(localized_hint(&s.target_hint, de)).wrap());
+            }
+            ui.small(tr("Belichtung fix (µs)", "Fixed exposure (µs)"));
+            let mut exp = s.exposure_us;
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, preset_us) in [("1800", 1800u32), ("2700", 2700u32), ("4000", 4000u32)] {
+                    let sel = exp.abs_diff(preset_us) <= 100;
+                    if ui
+                        .selectable_label(sel, RichText::new(lbl).monospace().size(10.5))
                         .clicked()
-                        {
-                            if let Some(ref w) = self.worker {
-                                w.send(CalibrationWorkerCmd::Solve {
-                                    refine_stereo: self.refine_stereo,
-                                });
-                            }
+                    {
+                        if let Some(ref w) = self.worker {
+                            w.send(CalibrationWorkerCmd::SetExposureUs(preset_us));
                         }
-                        if secondary_button(ui, "Reset All", captured_count > 0 && !busy && !snap.is_some_and(|s| s.capture_complete)).clicked()
-                        {
-                            if let Some(ref w) = self.worker {
-                                w.send(CalibrationWorkerCmd::ClearAllSlots);
-                            }
-                        }
-                    });
-                });
+                    }
+                }
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 86.).max(60.);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut exp, 400..=7500)
+                            .suffix(" µs")
+                            .logarithmic(true),
+                    )
+                    .changed()
+                {
+                    if let Some(ref w) = self.worker {
+                        w.send(CalibrationWorkerCmd::SetExposureUs(exp));
+                    }
+                }
+            });
 
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.colored_label(
+                    if s.live_clipped_pct > 10. {
+                        STATUS_YELLOW
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                    format!(
+                        "{}: {:.1} %",
+                        tr("Überstrahlte Punkte", "Clipped dots"),
+                        s.live_clipped_pct
+                    ),
+                );
+                if s.supplemental_direction.is_some() {
+                    return;
+                }
+                let mut auto_cap = s.auto_capture;
+                if ui
+                    .checkbox(&mut auto_cap, tr("Automatisch auslösen", "Auto capture"))
+                    .changed()
+                {
+                    if let Some(ref w) = self.worker {
+                        w.send(CalibrationWorkerCmd::SetAutoCapture(auto_cap));
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                if s.supplemental_direction.is_some() {
+                    return;
+                }
+                let busy = s.capturing_burst || s.solving;
+                if primary_button(
+                    ui,
+                    tr("Jetzt aufnehmen", "Capture pose now"),
+                    s.live_locked && !busy,
+                )
+                .clicked()
+                {
+                    if let Some(ref w) = self.worker {
+                        w.send(CalibrationWorkerCmd::CaptureActiveSlotNow);
+                    }
+                }
+                if secondary_button(
+                    ui,
+                    tr("Schnellprüfung", "Quick health check"),
+                    s.live_locked && !busy,
+                )
+                .clicked()
+                {
+                    if let Some(ref w) = self.worker {
+                        w.send(CalibrationWorkerCmd::RunQuickHealthCheck);
+                    }
+                }
+            });
+        });
+    }
+
+    fn checklist(&mut self, ui: &mut egui::Ui, snap: Option<&CalibrationWizardSnapshot>, de: bool) {
+        let count = snap.map_or(0, |s| s.captured_slots.iter().flatten().count());
+        let busy = snap.is_some_and(|s| s.capturing_burst || s.solving);
+        let done = snap.is_some_and(|s| s.capture_complete);
+        let tr = |a: &'static str, b: &'static str| if de { a } else { b };
+        section_title(ui, &format!("{} · {count}/9", tr("Positionen", "Poses")));
+        ui.small(tr(
+            "5 Abstände, 4 Neigungen. Automatische Prüfung nach 9/9.",
+            "5 distances, 4 tilts. Automatic review at 9/9.",
+        ));
+        card(ui, |ui| {
+            for spec in &GUIDED_POSES {
+                let i = spec.index;
+                let summary = snap.and_then(|s| s.captured_slots[i].as_ref());
+                let active = snap.is_some_and(|s| !done && s.active_slot == i);
+                let target = if spec.target_tilt_axis.is_some() {
+                    let dir = tilt_direction(
+                        i,
+                        self.preview_rot_quarters,
+                        self.preview_flip_h,
+                        snap.is_none_or(|s| s.preview_flip_x),
+                        de,
+                    );
+                    format!("{} {dir}", tr("Kugel", "Bubble"))
+                } else {
+                    format!(
+                        "{} · {} mm",
+                        tr("Flach", "Flat"),
+                        [185, 230, 280, 335, 390][i]
+                    )
+                };
+                let (icon, color) = if summary.is_some() {
+                    ("✓", STATUS_GREEN)
+                } else if active {
+                    ("▶", ACCENT_CYAN)
+                } else {
+                    ("○", TEXT_MUTED)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if done || busy {
+                        ui.disable();
+                    }
+                    let label = RichText::new(format!("{icon} {}. {target}", i + 1))
+                        .size(12.)
+                        .color(color);
+                    if ui.selectable_label(active, label).clicked()
+                        && let Some(w) = &self.worker
+                    {
+                        w.send(CalibrationWorkerCmd::SelectSlot(i));
+                    }
+                    if summary.is_some()
+                        && ui
+                            .small_button("×")
+                            .on_hover_text(tr("Position löschen", "Clear pose"))
+                            .clicked()
+                        && let Some(w) = &self.worker
+                    {
+                        w.send(CalibrationWorkerCmd::ClearSlot(i));
+                    }
+                });
+                if active
+                    && let Some(s) = snap
+                    && s.capturing_burst
+                {
+                    ui.colored_label(ACCENT_CYAN, burst_label(s, de));
+                }
+                if let Some(p) = summary {
+                    ui.small(pose_stats(p));
+                    ui.small(format!(
+                        "n={} · {} {} · {} Laser",
+                        p.frame_count,
+                        p.dot_count,
+                        tr("Punkte", "dots"),
+                        p.laser_samples
+                    ));
+                }
+            }
+            ui.separator();
+            if ui
+                .checkbox(
+                    &mut self.refine_stereo,
+                    tr("Stereo IR1↔IR2 mitoptimieren", "Also refine stereo IR1↔IR2"),
+                )
+                .changed()
+                && let Some(w) = &self.worker
+            {
+                w.send(CalibrationWorkerCmd::SetRefineStereo(self.refine_stereo));
+            }
+            ui.small(tr(
+                "Aus: Werkstereo behalten, 7 Laserebenen kalibrieren.",
+                "Off: keep factory stereo and calibrate 7 laser planes.",
+            ));
+            let can_solve = self.worker.is_some() && snap.is_some_and(ready_to_solve);
+            if primary_button(
+                ui,
+                &format!("{} ({count}/9)", tr("Berechnen", "Solve")),
+                can_solve,
+            )
+            .clicked()
+                && let Some(w) = &self.worker
+            {
+                w.send(CalibrationWorkerCmd::Solve {
+                    refine_stereo: self.refine_stereo,
+                });
+            }
+            if secondary_button(
+                ui,
+                tr("Alle zurücksetzen", "Reset all"),
+                count > 0 && !busy && !done,
+            )
+            .clicked()
+                && let Some(w) = &self.worker
+            {
+                w.send(CalibrationWorkerCmd::ClearAllSlots);
+            }
+        });
+         ui.scope(|ui| {
                 // Section 2: Quick Health Check Result (if run)
                 if let Some(s) = snap
                     && let Some(ref qh) = s.quick_health
                 {
                     ui.add_space(8.0);
-                    section_title(ui, "Quick Factory Health Check");
+                    section_title(ui, tr("Werkprüfung", "Quick factory check"));
                     card(ui, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Stereo CMM RMS: {:.4} mm ({} dots @ {:.0} mm, tilt {:.1}°)",
-                                qh.cmm_rms_3d_mm, qh.dot_count, qh.distance_mm, qh.tilt_deg
+                                "Stereo CMM RMS: {:.4} mm ({} {} @ {:.0} mm, {:.1}°)",
+                                qh.cmm_rms_3d_mm, qh.dot_count, tr("Punkte", "dots"), qh.distance_mm, qh.tilt_deg
                             ))
                             .monospace()
                             .size(11.0),
                         );
                         ui.label(
                             RichText::new(format!(
-                                "7-Plane Laser Depth RMS: {:.4} mm ({} glass pts)",
+                                "{}: {:.4} mm ({} {})", tr("Lasertiefe RMS · 7 Ebenen", "7-plane laser depth RMS"),
                                 qh.laser.overall_rms_depth_mm,
-                                qh.laser.samples.len()
+                                qh.laser.samples.len(),tr("Glaspunkte", "glass pts")
                             ))
                             .monospace()
                             .size(11.0)
@@ -968,7 +1122,7 @@ impl CalibrationWizard {
                         for p in &qh.laser.per_plane {
                             ui.label(
                                 RichText::new(format!(
-                                    "  Plane {} : {:4} pts | offset {:+.4} mm | dZ {:+.4} mm (RMS {:.4} mm)",
+                                    "{} {} : n={:4} | Offset {:+.4} mm | dZ {:+.4} mm (RMS {:.4} mm)",tr("Ebene", "Plane"),
                                     p.plane_index,
                                     p.sample_count,
                                     p.mean_signed_offset_mm,
@@ -1201,22 +1355,131 @@ fn preview_axes([x,y]: [f32;2], flip_x: bool) -> [f32;2] {
     [if flip_x { -x } else { x }, y]
 }
 
-fn tilt_direction(slot: usize, rotation: u8, mirror: bool, flip_x: bool) -> &'static str {
-    let Some((axis,sign,_,_)) = GUIDED_POSES[slot].target_tilt_axis else { return "Mitte" };
-    let mut v = [0.;2];
+// Worker diagnostics can include a position prefix and measured values. Keep both,
+// and pass unknown device messages through rather than guessing a translation.
+fn localized_hint(hint: &str, de: bool) -> String {
+    if de {
+        hint.replace(
+            "Aim scanner at CBR1 board (center 4 large dots)",
+            "Platte anvisieren, vier große Punkte zentrieren",
+        )
+        .replace("Move BACK", "Abstand erhöhen")
+        .replace("Move CLOSER", "Abstand verringern")
+        .replace("Need >= ", "Mindestens ")
+        .replace(" stereo dots (currently ", " Stereopunkte (aktuell ")
+        .replace("Hold flatter (tilt", "Flacher halten (Neigung")
+        .replace("Tilt more", "Stärker neigen")
+        .replace("Tilt slightly less", "Weniger neigen")
+        .replace("In target! Hold steady…", "Im Zielbereich. Ruhig halten …")
+    } else {
+        hint.replace(
+            "Bild zu hell? Reflexion vermeiden oder Belichtung senken.",
+            "Too bright? Avoid reflections or reduce exposure.",
+        )
+        .replace("Messfehler:", "Measurement error:")
+        .replace(
+            "Seitliche Neigung reduzieren – Kugel zum Zielring bewegen",
+            "Reduce sideways tilt – move the bubble into the ring",
+        )
+        .replace("Bewegung IR1/IR2", "Motion IR1/IR2")
+        .replace("beide unter 12 px halten", "keep both below 12 px")
+        .replace(
+            "Zu wenige gemeinsame Punkte – Platte zentrieren",
+            "Too few matching dots – center the board",
+        )
+    }
+}
+
+fn pose_stats(p: &scan_backend::calibration_worker::CapturedPoseSummary) -> String {
+    if p.frame_count > 1 {
+        format!(
+            "{:.2} ± {:.2} mm · {:.2} ± {:.2}°",
+            p.distance_mm, p.distance_std_mm, p.tilt_deg, p.tilt_std_deg
+        )
+    } else {
+        format!("{:.2} mm · {:.2}°", p.distance_mm, p.tilt_deg)
+    }
+}
+
+fn burst_label(s: &CalibrationWizardSnapshot, de: bool) -> String {
+    if s.supplemental_direction.is_some() {
+        return if de {
+            "Zusatzaufnahme · Einzelbild"
+        } else {
+            "Supplement · single frame"
+        }
+        .into();
+    }
+    format!(
+        "{} {}/16",
+        if de { "Serie" } else { "Burst" },
+        s.burst_count
+    )
+}
+
+fn ready_to_solve(s: &CalibrationWizardSnapshot) -> bool {
+    !s.capturing_burst
+        && !s.solving
+        && !s.review_only
+        && s.supplemental_direction.is_none()
+        && s.captured_slots.iter().all(Option::is_some)
+}
+
+fn active_target(
+    s: &CalibrationWizardSnapshot,
+) -> scan_backend::calibration_worker::GuidedPoseSpec {
+    s.supplemental_direction
+        .and_then(|d| {
+            scan_backend::calibration_worker::supplemental_target(s.active_slot + 1, d).ok()
+        })
+        .unwrap_or(GUIDED_POSES[s.active_slot.min(GUIDED_POSES.len() - 1)])
+}
+
+fn tilt_direction(slot: usize, rotation: u8, mirror: bool, flip_x: bool, de: bool) -> &'static str {
+    let Some((axis, sign, _, _)) = GUIDED_POSES[slot].target_tilt_axis else {
+        return if de { "Mitte" } else { "Center" };
+    };
+    let mut v = [0.; 2];
     v[axis] = sign as f32;
-    let [x,y] = transform_tilt_vec(preview_axes(v,flip_x),rotation,mirror);
-    if x < 0. { "← links" } else if x > 0. { "→ rechts" } else if y < 0. { "↑ oben" } else { "↓ unten" }
+    let [x, y] = transform_tilt_vec(preview_axes(v, flip_x), rotation, mirror);
+    if !de {
+        return if x < 0. {
+            "← left"
+        } else if x > 0. {
+            "→ right"
+        } else if y < 0. {
+            "↑ up"
+        } else {
+            "↓ down"
+        };
+    }
+    if x < 0. {
+        "← links"
+    } else if x > 0. {
+        "→ rechts"
+    } else if y < 0. {
+        "↑ oben"
+    } else {
+        "↓ unten"
+    }
 }
 
 #[test]
 fn tilt_guidance_matches_preview_orientation() {
-    assert_eq!(tilt_direction(7, 0, false, false), "↑ oben");
-    assert_eq!(tilt_direction(8, 0, false, false), "↓ unten");
-    assert_eq!(tilt_direction(7, 1, false, true), "→ rechts");
-    assert_eq!(tilt_direction(8, 1, false, true), "← links");
-    assert_eq!(tilt_direction(7, 1, true, true), "← links");
-    assert_eq!(tilt_direction(5, 1, false, true), "↓ unten");
+    let wizard = CalibrationWizard::default();
+    let rot = wizard.preview_rot_quarters;
+    let mirror = wizard.preview_flip_h;
+    assert_eq!((rot, mirror), (3, true));
+    assert_eq!(
+        [5, 6, 7, 8].map(|i| tilt_direction(i, rot, mirror, true, true)),
+        ["↑ oben", "↓ unten", "→ rechts", "← links"]
+    );
+    assert_eq!(tilt_direction(7, 0, false, false, true), "↑ oben");
+    assert_eq!(tilt_direction(8, 0, false, false, true), "↓ unten");
+    assert_eq!(tilt_direction(7, 1, false, true, true), "→ rechts");
+    assert_eq!(tilt_direction(8, 1, false, true, true), "← links");
+    assert_eq!(tilt_direction(7, 1, true, true, true), "← links");
+    assert_eq!(tilt_direction(5, 1, false, true, true), "↓ unten");
 }
 
 /// Apply the exact same rotation + horizontal mirror to a centered 2D vector `[-1..1, -1..1]`

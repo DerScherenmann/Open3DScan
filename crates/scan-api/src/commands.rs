@@ -31,6 +31,7 @@ pub enum UiCommand {
 /// Hardware discovery, scan modes, laser/LED parameters, and capture session controls.
 #[derive(Debug, Clone)]
 pub enum CaptureCmd {
+    SetRecording(crate::RecordingSettings),
     SetMarkerMode(crate::MarkerMode),
     /// Change the registration eligibility of scan-local markers only.
     SetMarkerRole {
@@ -103,6 +104,8 @@ pub enum CaptureCmd {
     SaveGlobalMarkers(PathBuf),
     LoadGlobalMarkers(PathBuf),
     ClearGlobalMarkers,
+    /// Level the reusable template for new acquisitions, never a stored scan.
+    SetTurntablePlane(bool),
     /// Suspend or resume idle physical scanner button polling (e.g. while the dedicated
     /// CBR1 Calibration Wizard owns the USB scanner).
     SetIdleButtonsSuspended(bool),
@@ -129,8 +132,23 @@ pub enum SceneCmd {
 /// Point cloud cleanup and multi-scan alignment commands.
 #[derive(Debug, Clone)]
 pub enum EditCmd {
+    ReviseCut {
+        epoch: u64,
+        history: crate::CutHistory,
+        index: usize,
+        step: crate::FloorCut,
+    },
     /// Run one point filter on the explicit, revision-bound selection only.
     OnSelection { target: SceneNodeId, epoch: u64, revision: u64, command: Box<EditCmd> },
+    SelectBody {
+        target: SceneNodeId,
+        epoch: u64,
+        revision: u64,
+        seed: u32,
+        gap_mm: f32,
+        additive: bool,
+        deselect: bool,
+    },
     SelectPoints {
         target: SceneNodeId,
         indices: Vec<u32>,
@@ -193,6 +211,13 @@ pub enum EditCmd {
         pairs: Vec<([f32; 3], [f32; 3])>,
         refine_icp: bool,
     },
+    RebuildMerge {
+        project_epoch: u64,
+        recipe: crate::MergeRecipe,
+        sources: Vec<(SceneNodeId, u64)>,
+        voxel_mm: f32,
+        variant: bool,
+    },
     /// Studio merge binds each chosen source to the reviewed revision.
     MergeCloudInputs {
         project_epoch: u64,
@@ -219,6 +244,17 @@ pub enum ReplayMethod {
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
+    QualityMerge {
+        source: SceneNodeId,
+        tolerance_mm: f32,
+        seam: Option<std::sync::Arc<crate::SeamRule>>,
+    },
+    Rebuild {
+        project_epoch: u64,
+        expected: Box<crate::ParametricMesh>,
+        draft: Box<crate::ParametricMesh>,
+        action: crate::RebuildAction,
+    },
     SmoothFusion {
         source: SceneNodeId,
         project_epoch: u64,
@@ -443,6 +479,8 @@ pub enum ProjectCmd {
 /// Asynchronous notifications emitted by [`super::ScannerBackend`] for toasts, dialogs, and redraws.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
+    /// Once after a successful Stop and final surface/recording drain, never on pause or load.
+    ScanFinalized { epoch: u64, node: SceneNodeId, revision: u64, cursor: usize },
     ToastInfo(String),
     ToastWarning(String),
     ToastError(String),

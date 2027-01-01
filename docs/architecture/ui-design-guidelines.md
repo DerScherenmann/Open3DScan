@@ -38,7 +38,7 @@ Entering a category and running a tool are separate decisions. Category availabi
 
 | Category | Scene prerequisite | Ordered workflow groups | Examples of secondary access |
 | --- | --- | --- | --- |
-| Cloud | Non-empty point cloud | Model → Selection → Cleanup | Fusion model and Clone original act on the selected cloud. Rectangle ▾ offers Lasso and Brush. Selection footer includes invert, clear and deletion. Cleanup footer includes islands and quality. |
+| Cloud | Non-empty point cloud | Model → Selection → Cleanup | Fusion model and Clone original act on the selected cloud. Rectangle ▾ offers Lasso, Brush and Connected body. Click the frontmost point to expand through the active cloud by Euclidean neighbor distance (Max. gap, mm), including hidden back surfaces. Shift subtracts. Invert then confirm deletion to keep just the selection. Selection footer includes invert, clear and deletion. Cleanup footer includes islands and quality. |
 | Ausrichten / Align | Non-empty cloud or mesh | Reference → Registration | Coordinates, base and transform precede multi-scan, register and merge. |
 | Netz / Mesh | Non-empty cloud or mesh | Build → Repair → Surface | Build footer exposes Reconstruct. Surface footer exposes Features. Whole-mesh smoothing is a Mesh tool. |
 | Textur / Texture | Mesh with triangles | Mapping → Shading | Baking is an operation. The textured-view arrow offers vertex colors, Matcap and solid shading without rebaking. |
@@ -76,10 +76,11 @@ Solid requires one connected oriented shell without boundary, pinched vertices, 
 | Surface | Reference size | Responsibility |
 | --- | --- | --- |
 | Left sidebar | 316 wide, range 268–420 | Keep the scene tree above the inspector in Studio and Export. In Scan, pin transport and the initially collapsed scene tree above the scrolling timeline and parameters. Long trees scroll independently. Keep scene actions disabled during capture. Use icons and labels alongside mint start, amber pause, coral stop and blue continuation. In docked mode place only the active inspector underneath, not a stack of all tools. With no operation, prompt for a tool. |
+| CAD object rows | 18 pt glyph | Use scene order without type folders. Keep the eye, colored vector glyph, left-aligned name and count. Right-click the name for clone, rebuild and object actions; double-click a parametric mesh to edit. Never require reselecting a different source. |
 | Dashboard | Project actions | Keep New project available beside Open and Back even with a document open. Confirm before discarding the current project; Escape cancels. |
 | Floating inspector | Default 334 × 410, minimum 255 × 160 | One movable, non-modal `studio.operation` window. Keep its identity across title, tool and language changes. Leave viewport picking usable. Do not also render docked controls. |
 | Center | Remaining space | Vulkan viewport, camera controls, selection overlays and operation previews. |
-| Optional right panel | 296 wide, range 250–400 | Camera and distance HUD in Scan; [feature tree](images/studio-trees.png) outside Scan. Match the left card, title, total count, group spacing, visibility controls and type badges. Place the deviation legend below measured and detected features. Keep widths and scrolling independent. |
+| Optional right panel | 296 wide, range 250–400 | Camera and distance HUD in Scan; [feature tree](images/studio-trees.png) outside Scan. Match the left card, title, total count, group spacing, visibility controls and colored feature glyphs. Place the deviation legend below measured and detected features. Keep widths and scrolling independent. |
 | Bottom | Status 26; console 150, range 90–340 | Keep transient status separate from scrollable diagnostics and job details. |
 
 ### Shared tool fields (docked and floating)

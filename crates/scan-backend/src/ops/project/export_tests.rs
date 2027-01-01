@@ -124,6 +124,25 @@ fn cloud_file(cloud: &PointCloudBuffer, format: ExportFormat) -> Vec<u8> {
 }
 
 #[test]
+fn dxf_uses_xy_for_clouds_but_preserves_section_coordinates() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    store.clouds.insert(
+        CLOUD,
+        Arc::new(PointCloudBuffer {
+            positions: vec![[3., 5., 7.]],
+            ..Default::default()
+        }),
+    );
+    let dxf = |store: &mut SceneStore, state: &mut AppStateSnapshot| {
+        String::from_utf8(file(store, state, CLOUD, ExportFormat::DxfCrossSection)).unwrap()
+    };
+    assert!(dxf(&mut store, &mut state).contains("10\n3.000000\n20\n5.000000\n"));
+    store.cross_sections.insert(CLOUD, vec![[-5., 7.]]);
+    assert!(dxf(&mut store, &mut state).contains("10\n-5.000000\n20\n7.000000\n"));
+}
+
+#[test]
 fn cloud_files_exclude_only_detached_disc_and_keep_backing_attributes() {
     for diameter in [3., 6.] {
         let cloud = layers(diameter);

@@ -79,7 +79,7 @@ pub(crate) fn feature_tree(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut 
                             ui.push_id(n.id, |ui| {
                                 let mut toggle = false;
                                 super::feature_row(ui, ui.make_persistent_id("details"), &n.name,
-                                    ("PRM", super::STATUS_YELLOW), |ui| {
+                                    (super::Icon::Metrology, super::STATUS_YELLOW), |ui| {
                                         let icon = if n.visible { super::Icon::Eye } else { super::Icon::EyeOff };
                                         toggle = super::icon_button(ui, icon,
                                             if n.visible { super::ACCENT_CYAN } else { super::TEXT_DISABLED },
@@ -128,54 +128,55 @@ fn detected(ui: &mut Ui, snap: &AppStateSnapshot, commands: &mut Vec<UiCommand>,
 }
 
 /// Only show settings bound to this exact mesh; never substitute current slider values.
-pub(super) fn node_details(ui: &mut Ui, snap: &AppStateSnapshot, n: &SceneNode, commands: &mut Vec<UiCommand>) {
+pub(super) fn node_details(ui: &mut Ui, snap: &AppStateSnapshot, n: &SceneNode, commands: &mut Vec<UiCommand>, de: bool) {
+    let tr = |a,b| if de { a } else { b };
     if n.kind == SceneNodeKind::Mesh {
         if let Some(binding) = snap.feature_meshes.iter().find(|h| h.result == n.id) {
             let r = binding.recipe;
-            ui.collapsing("Feature-Filter", |ui| {
-                ui.label(format!("Ebenen {:.0} % · Zylinder {:.0} %", r.plane_strength*100.,r.cylinder_strength*100.));
-                ui.label(format!("Limit {:.3} mm · {} deaktiviert",r.limit_mm,r.disabled.count_ones()));
+            ui.collapsing(tr("Feature-Filter", "Feature filter"), |ui| {
+                ui.label(format!("{} {:.0} % · {} {:.0} %", tr("Ebenen", "Planes"), r.plane_strength*100., tr("Zylinder", "Cylinders"), r.cylinder_strength*100.));
+                ui.label(format!("Limit {:.3} mm · {} {}", r.limit_mm, r.disabled.count_ones(), tr("deaktiviert", "disabled")));
             });
         }
         if let Some(h) = snap.precision_history.iter().find(|h| h.result == Some(n.id)) {
             let r = h.recipe;
-            ui.collapsing("Präzisionsfilter", |ui| {
-                ui.label(format!("Glättung {:.0} % · Limit {:.3} mm", 100.*r.strength, r.limit_mm));
-                ui.label(format!("Randabstand {:.3} / {:.3} mm", r.inset[0], r.inset[1]));
-                ui.label(if r.sigma == 0. { "Ausreißer · Auto".into() } else { format!("Ausreißer · {:.2} σ", r.sigma) });
+            ui.collapsing(tr("Präzisionsfilter", "Precision filter"), |ui| {
+                ui.label(format!("{} {:.0} % · Limit {:.3} mm", tr("Glättung", "Smoothing"), 100.*r.strength, r.limit_mm));
+                ui.label(format!("{} {:.3} / {:.3} mm", tr("Randabstand", "Edge distance"), r.inset[0], r.inset[1]));
+                ui.label(if r.sigma == 0. { tr("Ausreißer · Auto", "Outliers · Auto").into() } else { format!("{} · {:.2} σ", tr("Ausreißer", "Outliers"), r.sigma) });
             });
         }
         if let Some(report) = snap.mesh_report.as_ref().filter(|_| snap.mesh_report_node == Some(n.id)) {
-            ui.collapsing("Vernetzungsfilter", |ui| {
+            ui.collapsing(tr("Vernetzungsfilter", "Meshing report"), |ui| {
                 ui.label(format!("{:?} · {:.3} mm", report.method, report.voxel_mm));
                 if let Some(r) = &report.effective_recipe {
-                    ui.collapsing("Glättung", |ui| {
-                        ui.label(format!("Eben: {} · Rund: {} Durchgänge", r.smooth_iterations_flat, r.smooth_iterations_round));
-                        ui.label(format!("λ {:.3} · Rundung {:.3}", r.smooth_lambda, r.round_strength));
+                    ui.collapsing(tr("Glättung", "Smoothing"), |ui| {
+                        ui.label(format!("{}: {} · {} {} {}", tr("Eben", "Flat"), r.smooth_iterations_flat, tr("Rund:", "Round:"), r.smooth_iterations_round, tr("Durchgänge", "passes")));
+                        ui.label(format!("λ {:.3} · {} {:.3}", r.smooth_lambda, tr("Rundung", "Roundness"), r.round_strength));
                     });
-                    ui.collapsing("Kantenschutz", |ui| {
-                        ui.label(format!("{:.1}° · {} Schärfungen", r.edge_angle_deg, r.sharpen_iterations));
-                        ui.label(format!("Max. Korrektur {:.3} mm", r.sharpen_max_snap_mm));
+                    ui.collapsing(tr("Kantenschutz", "Edge protection"), |ui| {
+                        ui.label(format!("{:.1}° · {} {}", r.edge_angle_deg, r.sharpen_iterations, tr("Schärfungen", "sharpening passes")));
+                        ui.label(format!("{} {:.3} mm", tr("Max. Korrektur", "Max. correction"), r.sharpen_max_snap_mm));
                     });
-                    ui.collapsing("Bereinigung und Reduktion", |ui| {
-                        ui.label(format!("{} Spitzen entfernt · {} Löcher geschlossen", report.spikes_suppressed, report.holes_filled));
-                        ui.label(format!("Beibehaltungsziel {:.1} %", r.decimate_keep_ratio*100.));
+                    ui.collapsing(tr("Bereinigung und Reduktion", "Cleanup and reduction"), |ui| {
+                        ui.label(format!("{} {} · {} {}", report.spikes_suppressed, tr("Spitzen entfernt", "spikes removed"), report.holes_filled, tr("Löcher geschlossen", "holes closed")));
+                        ui.label(format!("{} {:.1} %", tr("Beibehaltungsziel", "Retention target"), r.decimate_keep_ratio*100.));
                     });
-                } else { ui.small("Keine Filterparameter gespeichert"); }
+                } else { ui.small(tr("Keine Filterparameter gespeichert", "No filter parameters saved")); }
             });
         } else if let Some(v) = snap.archived_variants.iter().find(|v| v.result_node == n.id) {
-            if ui.small_button("Vernetzungsfilter laden").clicked() {
+            if ui.small_button(tr("Vernetzungsfilter laden", "Load meshing report")).clicked() {
                 commands.push(UiCommand::Scene(SceneCmd::SelectArchivedVariant(ArchivedVariantSelection {
                     project_epoch: snap.project_epoch, result_node: n.id, iteration_id: v.iteration_id,
                 })));
             }
-        } else if !snap.precision_history.iter().any(|h| h.result == Some(n.id)) && !snap.feature_meshes.iter().any(|h| h.result == n.id) {
-            ui.small("Kein Filterbericht verfügbar");
+        } else if !snap.parametric.iter().any(|r| r.target == n.id) && !snap.precision_history.iter().any(|h| h.result == Some(n.id)) && !snap.feature_meshes.iter().any(|h| h.result == n.id) {
+            ui.small(tr("Kein Filterbericht verfügbar", "No filter report available"));
         }
     }
-    ui.collapsing("Geometrie", |ui| {
+    ui.collapsing(tr("Geometrie", "Geometry"), |ui| {
         let [a,b] = n.bounds_mm;
         ui.label(format!("{:.2} × {:.2} × {:.2} mm", b[0]-a[0], b[1]-a[1], b[2]-a[2]));
-        ui.label(format!("{} Punkte · {} Dreiecke", n.vertex_count, n.triangle_count));
+        ui.label(format!("{} {} · {} {}", n.vertex_count, tr("Punkte", "points"), n.triangle_count, tr("Dreiecke", "triangles")));
     });
 }

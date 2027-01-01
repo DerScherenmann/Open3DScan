@@ -1,3 +1,4 @@
+use crate::worker::job_checkpoint;
 use scan_api::{MeshRecipe, MeshSafetyAttempt};
 use scan_geom::{RepairMesh, RepairParams, RepairReport};
 
@@ -23,13 +24,27 @@ fn simplification_protects_supported_measurements() {
     assert!(check_support(&original, &candidate, 0.1).is_err());
 }
 
+#[test]
+fn support_guard_propagates_cancel_instead_of_retrying() {
+    let mut m = RepairMesh::default();
+    m.positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    m.tri_faces = vec![[0, 1, 2]];
+    m.quality = vec![Default::default(); 3];
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let result = crate::worker::with_job_token(Some(stop), || check_support(&m, &m, 0.1));
+    assert_eq!(result, Err("Berechnung abgebrochen".into()));
+}
+
 // Extra reverse-distance guard, never a relaxation of the global safety budget.
 fn check_support(original: &RepairMesh, candidate: &RepairMesh, budget: f32) -> Result<(), String> {
     if original.quality.is_empty() {
         return Ok(());
     }
-    let surface = scan_geom::safety::SurfaceReference::new(candidate);
-    for (&p, q) in original.positions.iter().zip(&original.quality) {
+    let surface = scan_geom::safety::SurfaceReference::try_new(candidate, &job_checkpoint)?;
+    for (i, (&p, q)) in original.positions.iter().zip(&original.quality).enumerate() {
+        if i % 1024 == 0 {
+            job_checkpoint()?;
+        }
         if q.quality > 0. && surface.distance(p) > budget * (1. - 0.5 * q.quality.clamp(0., 1.)) {
             return Err("simplification moved supported geometry beyond local budget".into());
         }
@@ -85,6 +100,7 @@ pub(super) fn run(
     rounding: f32,
     finish: impl FnOnce(&RepairMesh, &mut RepairMesh) -> Result<(), String>,
 ) -> Result<SafeOutcome, String> {
+    job_checkpoint()?;
     let metrics = scan_geom::safety::geometry_metrics(m);
     if metrics.invalid > 0 || metrics.degenerate > 0 || m.face_count() == 0 {
         return Err(format!(
@@ -112,15 +128,19 @@ pub(super) fn run(
     );
     let mut p = params;
     for attempt in 0..=4 {
+        job_checkpoint()?;
         let mut candidate = original.clone();
         out.repair_attempts.push(p);
+        job_checkpoint()?;
         let report = scan_geom::goal_repair(&mut candidate, &p);
+        job_checkpoint()?;
         if attempt < 4 && rounding > 0. {
             scan_geom::solid::round_creases(&mut candidate, rounding / (1 << attempt) as f32, budget * 0.8);
         }
         let result =
-            scan_geom::safety::validate_stage(&original, &original, &candidate, budget, false)
+            scan_geom::safety::validate_stage_with_checkpoint(&original, &original, &candidate, budget, false, job_checkpoint)
                 .map(|_| ());
+        job_checkpoint()?;
         if record(
             &mut out.attempts,
             "repair",
@@ -169,14 +189,17 @@ pub(super) fn run(
     let fill_requested = perimeter > if small_gaps { 0.0 } else { 2.0 };
     if fill_requested {
         for attempt in 0..4 {
+            job_checkpoint()?;
             let mut candidate = before.clone();
-            let added = match super::holes::checked_fill(
+            let fill = super::holes::checked_fill(
                 &mut candidate.positions,
                 &mut candidate.tri_faces,
                 &candidate.quad_faces,
                 perimeter,
                 false,
-            ) {
+            );
+            job_checkpoint()?;
+            let added = match fill {
                 Ok(n) => n,
                 Err(reason) => {
                     record(&mut out.attempts, "fill (inferred)", attempt, &candidate, perimeter, Err(reason.into()));
@@ -185,8 +208,9 @@ pub(super) fn run(
                 }
             };
             let result = if added == 0 { Ok(()) } else {
-                scan_geom::safety::validate_stage(&original, &before, &candidate, budget, true).map(|_| ())
+                scan_geom::safety::validate_stage_with_checkpoint(&original, &before, &candidate, budget, true, job_checkpoint).map(|_| ())
             };
+            job_checkpoint()?;
             if record(
                 &mut out.attempts,
                 "fill (inferred)",
@@ -223,6 +247,7 @@ pub(super) fn run(
     out.effective.decimate_keep_ratio = 1.0;
     if ratio < 0.999 && m.quad_faces.is_empty() {
         for attempt in 0..4 {
+            job_checkpoint()?;
             let (positions, tri_faces) =
                 scan_geom::decimate_qem(&before.positions, &before.tri_faces, ratio);
             let candidate = RepairMesh {
@@ -231,8 +256,9 @@ pub(super) fn run(
                 ..Default::default()
             };
             let result =
-                scan_geom::safety::validate_stage(&reference, &before, &candidate, budget, false)
+                scan_geom::safety::validate_stage_with_checkpoint(&reference, &before, &candidate, budget, false, job_checkpoint)
                     .and_then(|_| check_support(&original, &candidate, budget));
+            job_checkpoint()?;
             if record(
                 &mut out.attempts,
                 "simplify",
@@ -257,6 +283,8 @@ pub(super) fn run(
         out.attempts.last_mut().unwrap().reason =
             "all simplification candidates rejected; retained complete stage input".into();
     }
+    job_checkpoint()?;
     finish(&reference, m)?;
+    job_checkpoint()?;
     Ok(out)
 }

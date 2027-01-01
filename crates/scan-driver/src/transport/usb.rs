@@ -73,8 +73,19 @@ fn parse_hex_u16(path: &Path) -> Option<u16> {
 
 /// Enumerate all USB devices exposed under `/sys/bus/usb/devices` that have valid VID/PID.
 pub fn enumerate_usb_devices() -> io::Result<Vec<UsbDeviceInfo>> {
+    enumerate_usb_matching(|_, _| true)
+}
+
+/// Avoid blocking on string descriptors of unrelated devices during hotplug.
+pub fn enumerate_usb_matching(accept: impl Fn(u16, u16) -> bool) -> io::Result<Vec<UsbDeviceInfo>> {
+    enumerate_matching_at(Path::new("/sys/bus/usb/devices"), accept)
+}
+
+pub(crate) fn enumerate_matching_at(
+    usb_root: &Path,
+    accept: impl Fn(u16, u16) -> bool,
+) -> io::Result<Vec<UsbDeviceInfo>> {
     let mut found = Vec::new();
-    let usb_root = Path::new("/sys/bus/usb/devices");
     if !usb_root.exists() {
         return Ok(found);
     }
@@ -89,6 +100,9 @@ pub fn enumerate_usb_devices() -> io::Result<Vec<UsbDeviceInfo>> {
             continue;
         };
 
+        if !accept(vid, pid) {
+            continue;
+        }
         let bus_num = read_trimmed(&dir.join("busnum"))
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);

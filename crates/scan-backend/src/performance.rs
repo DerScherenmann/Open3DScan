@@ -8,7 +8,6 @@ pub(super) enum Stage {
     Pair,
     Depth,
     Registration,
-    TsdfGpu,
     Fusion,
     SurfaceMesh,
     SurfacePublish,
@@ -17,12 +16,11 @@ pub(super) enum Stage {
     CommandWait,
     CommandRun,
 }
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 11] = [
     "queue_age",
     "pair",
     "depth",
     "registration",
-    "tsdf_gpu",
     "fusion",
     "surface_mesh",
     "surface_publish",

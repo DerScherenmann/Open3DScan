@@ -38,6 +38,28 @@ impl ViewportWidget {
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let aspect = rect.width() / rect.height().max(1.0);
 
+        // The quality editor owns the primary gesture, never the active selection tool.
+        if let Some(mut editor) = self.seam.take()
+            && show_selection_tools && !self.export_preview && self.offline_preview.is_none()
+            && interaction.preview_transform.is_none() && !interaction.hole_tool.active
+            && interaction.single_pick_mode == SinglePickMode::None
+            && shading.mode == scan_api::ShadingMode::ScanQuality
+            && let Some(map) = super::toolbar::visible_overlap(snap, |id| backend.mesh_buffer(id))
+            && let Some(node) = editor.target(snap, map)
+        {
+            self.clear_active_stroke();
+            self.brush = None;
+            editor.input(ui, &response, &mut self.main_pane);
+            self.main_pane.render_into_rect(ui, rect, render_state, backend, snap,
+                &[(node, scan_compute::camera::identity_mat4())], &[], false, false,
+                scan_api::ShadingMode::VertexColor, self.show_grid, Some((node.id, &editor.overlay)));
+            editor.cursor(ui, &response, &self.main_pane.camera);
+            if editor.controls(ui, rect, shading.prefs, commands) {
+                self.seam = Some(editor);
+            }
+            return rect;
+        }
+
         let active_cloud_id = snap.active_node.filter(|id| {
             snap.scene
                 .iter()
@@ -54,10 +76,39 @@ impl ViewportWidget {
         let shift_held = ui.input(|i| i.modifiers.shift);
         let scanner_pose_active = !show_selection_tools && snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
 
+        let cube = super::view_cube::Cube::new(ui, &response, rect, 8.);
+        let snapped = cube.input(&mut self.main_pane.camera);
         let user_moved_camera = self
             .main_pane
-            .handle_camera_input(ui, &response, selection_active || hole_mode);
+            .handle_camera_input(ui, &response, selection_active || hole_mode) || snapped;
         let brushing = selection_active && matches!(snap.selection_tool, SelectionTool::Brush { .. });
+        let previous = self.body_press.take();
+        if selection_active && snap.selection_tool == SelectionTool::ConnectedBody
+            && !user_moved_camera && !self.export_preview && self.offline_preview.is_none()
+            && interaction.preview_transform.is_none() && snap.active_job.is_none()
+            && !self.whole_cloud_tool && ui.input(|i| i.focused)
+            && let Some(target) = active_cloud_id
+            && let Some(node) = snap.scene.iter().find(|n| n.id == target && n.visible && !n.locked)
+            && let Some(buf) = backend.point_cloud_buffer(target)
+        {
+            let binding = (target, snap.project_epoch, buf.revision, rect);
+            let primary = egui::PointerButton::Primary;
+            let pressed = ui.input(|i| i.pointer.button_pressed(primary));
+            if (pressed || previous == Some(binding)) && response.clicked_by(primary)
+                && let Some(pos) = response.interact_pointer_pos()
+                && let Some(index) = super::picking::pick_surface_index(
+                    &self.main_pane.camera, rect, aspect, node.transform, &buf.positions, pos, 5.,
+                )
+                && let Ok(seed) = u32::try_from(index)
+            {
+                commands.push(UiCommand::Edit(EditCmd::SelectBody {
+                    target, epoch: snap.project_epoch, revision: buf.revision, seed,
+                    gap_mm: self.body_gap_mm, additive: self.selection_additive, deselect: shift_held,
+                }));
+            } else if response.is_pointer_button_down_on() && (pressed || previous == Some(binding)) {
+                self.body_press = Some(binding);
+            }
+        }
         if !brushing || user_moved_camera {
             self.brush = None;
         }
@@ -199,6 +250,7 @@ impl ViewportWidget {
             !show_selection_tools && self.show_laser_lines,
             shading.mode,
             render_grid,
+            None,
         );
 
         let painter = ui.painter_at(rect);
@@ -303,28 +355,31 @@ impl ViewportWidget {
         }
 
         // Paint 3-point Floor & Coord System plane previews
-        if show_selection_tools && !interaction.floor_pick_points.is_empty() {
+        let pick_node = snap.active_node.and_then(|id| snap.scene.iter().find(|n| n.id == id));
+        if show_selection_tools && !interaction.floor_pick_points.is_empty() && let Some(node) = pick_node {
             paint_three_point_plane_overlay(
                 &painter,
                 &self.main_pane.camera,
                 rect,
                 aspect,
                 &interaction.floor_pick_points,
+                node.transform,
+                true,
                 interaction.floor_flip_normal,
                 STATUS_RED,
-                "F",
             );
         }
-        if show_selection_tools && !interaction.coord_pick_points.is_empty() {
+        if show_selection_tools && !interaction.coord_pick_points.is_empty() && let Some(node) = pick_node {
             paint_three_point_plane_overlay(
                 &painter,
                 &self.main_pane.camera,
                 rect,
                 aspect,
                 &interaction.coord_pick_points,
+                node.transform,
+                false,
                 interaction.coord_flip_up,
                 ACCENT_CYAN,
-                "C",
             );
         }
 
@@ -357,6 +412,7 @@ impl ViewportWidget {
             );
         }
 
+        cube.paint(ui, &self.main_pane.camera);
         self.ui_floating_toolbar(
             ui,
             rect,
@@ -388,7 +444,7 @@ impl ViewportWidget {
                     self.lasso_points.push(pos);
                 }
             }
-            SelectionTool::Brush { .. } | SelectionTool::None => {}
+            SelectionTool::ConnectedBody | SelectionTool::Brush { .. } | SelectionTool::None => {}
         }
     }
 
@@ -452,7 +508,7 @@ impl ViewportWidget {
                     }));
                 }
             }
-            SelectionTool::Brush { .. } | SelectionTool::None => {}
+            SelectionTool::ConnectedBody | SelectionTool::Brush { .. } | SelectionTool::None => {}
         }
     }
 
@@ -609,7 +665,7 @@ impl ViewportWidget {
                 interaction.selected_markers.len()
             ),
             SinglePickMode::CoordThreePoint => format!(
-                "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Z plane",
+                "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Y plane",
                 interaction.coord_pick_points.len()
             ),
             SinglePickMode::MetrologyCyl => {

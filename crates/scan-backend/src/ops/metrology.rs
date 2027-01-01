@@ -25,7 +25,7 @@ fn world_vertices(
     let positions = store.clouds.get(&id).map(|c| &c.positions)
         .or_else(|| store.meshes.get(&id).map(|m| &m.positions))
         .filter(|p| !p.is_empty())
-        .ok_or("Heatmap requires two non-empty clouds or meshes")?;
+        .ok_or("Expected a non-empty cloud or mesh")?;
     let m = state.scene.iter().find(|n| n.id == id)
         .map_or_else(identity_mat4, |n| n.transform);
     positions.iter().map(|p| {
@@ -33,7 +33,7 @@ fn world_vertices(
             m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2] + m[3][i]
         });
         world.iter().all(|x| x.is_finite()).then_some(world)
-            .ok_or_else(|| "Non-finite heatmap coordinates".into())
+            .ok_or_else(|| "Non-finite world coordinates".into())
     }).collect()
 }
 
@@ -657,27 +657,46 @@ pub fn handle_metrology_cmd(
             plane_normal,
             offset_mm,
         } => {
-            let pts64 = collect_node_points64(store, target)
-                .ok_or_else(|| "Target node has no points".to_string())?;
-            let normal64 = [
-                plane_normal[0] as f64,
-                plane_normal[1] as f64,
-                plane_normal[2] as f64,
-            ];
-            let slice_2d =
-                metrology::slice_cross_section_2d(&pts64, normal64, offset_mm as f64, 2.0);
+            use scan_slam::math::{cross, dot, norm, normalize, scale, sub};
+            let normal = plane_normal.map(f64::from);
+            let length = norm(normal);
+            if !length.is_finite() || length == 0.0 || !offset_mm.is_finite() {
+                return Err("Invalid section plane".into());
+            }
+            let n = normal.map(|v| v / length);
+            // Keep the remaining world axes in order for YZ, XZ and XY sections.
+            // Oblique cuts retain the scan-slam slice basis.
+            let x = [1., 0., 0.];
+            let y = [0., 1., 0.];
+            let z = [0., 0., 1.];
+            let (u, v) = match n {
+                [_, 0., 0.] => (y, z),
+                [0., _, 0.] => (x, z),
+                [0., 0., _] => (x, y),
+                _ => {
+                    let up = if n[2].abs() < 0.9 { z } else { x };
+                    let u = normalize(cross(up, n));
+                    (u, normalize(cross(n, u)))
+                }
+            };
+            let mut slice_2d = Vec::new();
+            let mut positions = Vec::new();
+            for point in world_vertices(store, state, target)? {
+                let p = point.map(f64::from);
+                let distance = dot(p, n) - f64::from(offset_mm);
+                if distance.abs() <= 2.0 {
+                    slice_2d.push([dot(p, u), dot(p, v)]);
+                    positions.push(sub(p, scale(n, distance)).map(|v| v as f32));
+                }
+            }
             let slice_id = store.alloc_id();
-            let positions: Vec<[f32; 3]> = slice_2d
-                .iter()
-                .map(|p| [p[0] as f32, offset_mm, p[1] as f32])
-                .collect();
             let bounds = compute_bounds(&positions);
             let count = positions.len();
             store.clouds.insert(
                 slice_id,
                 Arc::new(PointCloudBuffer {
                     positions,
-                    normals: vec![[0.0, 1.0, 0.0]; count],
+                    normals: vec![n.map(|v| v as f32); count],
                     colors_rgba: vec![[255, 210, 60, 255]; count],
                     deviation_mm: None,
                     quality: None,
@@ -711,4 +730,54 @@ pub fn handle_metrology_cmd(
         }
     }
     Ok(())
+}
+
+#[test]
+fn section_axes_project_onto_the_requested_plane() {
+    for (normal, offset, position, uv) in [
+        ([0., 0., 1.], 6., [3., 5., 6.], [3., 5.]),
+        ([0., 1., 0.], 4., [3., 4., 7.], [3., 7.]),
+        ([1., 0., 0.], 2., [2., 5., 7.], [5., 7.]),
+        ([0.6, 0.8, 0.], 5., [2.52, 4.36, 7.], [0.6, 7.]),
+    ] {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let target = store.alloc_id();
+        store.clouds.insert(
+            target,
+            Arc::new(PointCloudBuffer {
+                positions: vec![[3., 5., 7.], [20.; 3]],
+                ..Default::default()
+            }),
+        );
+        handle_metrology_cmd(
+            &mut store,
+            &mut state,
+            &mut Vec::new(),
+            MetrologyCmd::SliceCrossSection {
+                target,
+                plane_normal: normal.map(|v| v * 2.),
+                offset_mm: offset,
+            },
+        )
+        .unwrap();
+        let id = state.active_node.unwrap();
+        let cloud = &store.clouds[&id];
+        assert_eq!(cloud.positions.len(), 1);
+        for (actual, expected) in cloud.positions[0].into_iter().zip(position) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        assert_eq!(cloud.normals, [normal]);
+        let points = cloud.positions.clone();
+        let path = std::env::temp_dir().join(format!("section-{}-{}.raptor-proj", std::process::id(), scan_driver::monotonic_us()));
+        for cmd in [scan_api::ProjectCmd::SaveProject(path.clone()), scan_api::ProjectCmd::OpenProject(path.clone())] {
+            super::handle_project_cmd(&mut store, &mut state, &mut Vec::new(), cmd).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(store.clouds[&id].positions, points);
+        assert_eq!(store.clouds[&id].normals, [normal]);
+        for (actual, expected) in store.cross_sections[&id][0].into_iter().zip(uv) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+    }
 }

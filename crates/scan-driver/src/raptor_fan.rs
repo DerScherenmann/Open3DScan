@@ -4,7 +4,7 @@ use std::{
     fs, io,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -86,23 +86,24 @@ pub(crate) fn before_capture(dev: &DiscoveredScanner, xu: &XuHandle, unit: u8) -
     Ok(())
 }
 
-fn check_temperature(data: &[u8]) -> io::Result<()> {
+fn check_temperature(data: &[u8]) -> io::Result<[f32; 10]> {
     // FW 1.5.9: ten float slots and two trailing bytes. Optional slots read zero.
-    if data.len() != 42
-        || data.as_chunks::<4>().0.iter().enumerate().any(|(i, b)| {
-            let t = f32::from_le_bytes(*b);
-            !(i >= 6 && t == 0. || (0.1..IDLE_LIMIT_C).contains(&t))
-        })
-    {
-        return Err(io::Error::other(
-            "Raptor temperature too high or unavailable",
-        ));
+    let invalid = || io::Error::other("Raptor temperature too high or unavailable");
+    if data.len() != 42 {
+        return Err(invalid());
     }
-    Ok(())
+    let words = data.as_chunks::<4>().0;
+    let slots = std::array::from_fn(|i| f32::from_le_bytes(words[i]));
+    if slots.iter().enumerate().any(|(i, &t)| {
+        !(i >= 6 && t == 0. || (0.1..IDLE_LIMIT_C).contains(&t))
+    }) {
+        return Err(invalid());
+    }
+    Ok(slots)
 }
 
-fn idle(c: &OrbbecXuClient<'_>) -> io::Result<()> {
-    check_temperature(&c.get_struct(TEMPERATURE)?)?;
+fn idle(c: &OrbbecXuClient<'_>) -> io::Result<[f32; 10]> {
+    let temperatures = check_temperature(&c.get_struct(TEMPERATURE)?)?;
     for id in [
         PROP_EMITTER_ENABLE,
         PROP_LASER_STROBE,
@@ -116,7 +117,7 @@ fn idle(c: &OrbbecXuClient<'_>) -> io::Result<()> {
             return Err(io::Error::other("Raptor illumination not idle"));
         }
     }
-    Ok(())
+    Ok(temperatures)
 }
 
 // Keep the same open FD through restoration: never reopen a reused video node.
@@ -153,7 +154,25 @@ enum Stop {
     CloseIdle,
 }
 
+// Per lease, never shared across devices. Diagnostics may miss a sample rather
+// than delay either the cooling guard or the backend snapshot.
+#[derive(Default)]
+struct History(Mutex<Arc<Vec<scan_api::IdleTemperature>>>);
+
+impl History {
+    fn record(&self, slots_c: [f32; 10]) {
+        if let Ok(mut history) = self.0.try_lock() {
+            let samples = Arc::make_mut(&mut history);
+            if samples.len() == 60 {
+                samples.remove(0);
+            }
+            samples.push(scan_api::IdleTemperature { at: std::time::Instant::now(), slots_c });
+        }
+    }
+}
+
 pub struct QuietFan {
+    history: Arc<History>,
     lease: Arc<Lease>,
     stop: mpsc::Sender<Stop>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
@@ -190,6 +209,7 @@ impl QuietFan {
         let (stop, rx) = mpsc::channel();
         // A failed SET/readback may already have changed the hardware.
         let fan = slot.insert(Self {
+            history: Arc::default(),
             lease: Arc::new(Lease { xu, restored: AtomicBool::new(false), leave_idle: AtomicBool::new(false) }),
             stop,
             worker: None,
@@ -205,6 +225,7 @@ impl QuietFan {
 
     fn enable_and_monitor(&mut self, rx: mpsc::Receiver<Stop>, already_quiet: bool) -> io::Result<()> {
         let lease = Arc::clone(&self.lease);
+        let history = Arc::clone(&self.history);
         if !already_quiet {
             set(&OrbbecXuClient::new(&lease.xu), QUIET)?;
         }
@@ -225,7 +246,7 @@ impl QuietFan {
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
                         confirm(QUIET, c.get_int(FAN))?;
-                        idle(&c)?;
+                        history.record(idle(&c)?);
                     }
                 })();
                 // Return the restore failure to the UI; Drop is a fallback on unwinding.
@@ -246,6 +267,13 @@ impl QuietFan {
             *slot = None;
         }
         result
+    }
+
+    pub fn temperatures(&self) -> Option<Arc<Vec<scan_api::IdleTemperature>>> {
+        if self.worker.as_ref()?.is_finished() || self.restored() {
+            return None;
+        }
+        self.history.0.try_lock().ok().map(|samples| Arc::clone(&samples))
     }
 
     pub fn finished(&self) -> bool {
@@ -305,7 +333,8 @@ mod tests {
             observed.leave_idle.store(true, Ordering::Release);
             Ok(())
         });
-        let fan = QuietFan { lease: lease.clone(), stop, worker: Some(worker) };
+        let fan = QuietFan { history: Arc::default(), lease: lease.clone(), stop, worker: Some(worker) };
+        assert!(fan.temperatures().unwrap().is_empty());
         fan.close_idle().unwrap();
         assert!(!lease.restored.load(Ordering::Acquire));
         assert_eq!(Arc::strong_count(&lease), 1);
@@ -341,12 +370,14 @@ mod tests {
         let lease = Arc::new(Lease { xu, restored: AtomicBool::new(false), leave_idle: AtomicBool::new(false) });
         let worker_lease = Arc::clone(&lease);
         let mut fan = QuietFan {
+            history: Arc::default(),
             lease,
             stop,
             worker: Some(thread::spawn(move || worker_lease.restore())),
         };
         assert!(fan.restore().is_err());
         assert!(!fan.finished());
+        assert!(fan.temperatures().is_none());
         assert!(fan.restore().is_err());
         assert!(!fan.restored());
     }
@@ -380,6 +411,25 @@ mod tests {
         assert!(confirm(NORMAL, Err(io::Error::other("offline"))).is_err());
         assert!(confirm(NORMAL, Ok(NORMAL)).is_ok());
     }
+    #[test]
+    fn raptor_diagnostics_preserve_slots_and_bound_history_without_waiting() {
+        let mut data = [0; 42];
+        for i in [0, 1, 2, 3, 4, 5, 8] {
+            data[i*4..i*4+4].copy_from_slice(&(30. + i as f32).to_le_bytes());
+        }
+        let slots = check_temperature(&data).unwrap();
+        assert_eq!(slots, [30.,31.,32.,33.,34.,35.,0.,0.,38.,0.]);
+        let history = History::default();
+        for _ in 0..65 {
+            history.record(slots);
+        }
+        let guard = history.0.lock().unwrap();
+        assert_eq!(guard.len(), 60);
+        history.record(slots); // busy reader cannot delay the safety loop
+        data[36..40].copy_from_slice(&50f32.to_le_bytes());
+        assert!(check_temperature(&data).is_err());
+    }
+
     #[test]
     fn use_absolute_temperature_not_elapsed_time_or_delta() {
         let mut data = [0; 42];

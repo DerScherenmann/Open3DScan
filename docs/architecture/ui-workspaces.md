@@ -4,6 +4,7 @@
 
 Capture the empty rotating plate in Local mode and save its marker map. Load that file as a reusable setup. Keep the workpiece fixed relative to the rotating plate during one acquisition. Do not include markers on a stationary table in the setup. The setup selector is for **new** acquisitions, not for modifying an existing scan.
 
+- **Turntable as Z = 0** optionally fits all loaded template centers by orthogonal least squares. The centroid defines the origin (not the spindle center), the marked side defines +Z, and the projected template X defines the heading. The RMS is the spread of measured marker heights, not scanner accuracy. The whole setup moves rigidly; no points are flattened or dropped. A peak deviation above 1 mm, collinear centers or ambiguous facing prevents activation. Switching off restores the original template; loading a new template resets the option. Local scans, Continue and existing clouds are unaffected.
 - **Local** starts independently. Legacy scans keep their existing alignment behavior.
 - **Reference** uses the known setup without learning additional landmarks.
 - **Hybrid** starts from the same setup and can learn additional tracking markers on the workpiece. Start with enough known markers in view to locate the scanner. Show the stickers and plate together before moving to a view that hides the plate. This is separate from geometry-assisted tracking.

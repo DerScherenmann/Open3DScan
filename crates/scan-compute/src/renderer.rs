@@ -89,6 +89,7 @@ struct MeshVertex {
 }
 
 struct GpuPointCloud {
+    sampled: bool,
     revision: u64,
     chunks: Vec<PointChunk>,
     count: usize,
@@ -107,6 +108,7 @@ fn point_chunk_len(max_bytes: u64) -> usize {
 }
 
 struct GpuMesh {
+    overlay: Option<std::sync::Weak<[u8]>>,
     revision: u64,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
@@ -522,10 +524,38 @@ impl ViewportRenderer {
         id: SceneNodeId,
         buf: &PointCloudBuffer,
     ) {
+        self.sync_cloud(device, queue, id, buf, false);
+    }
+
+    /// Display only. The backend buffer stays authoritative for queries and edits.
+    pub fn sync_live_point_cloud(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: SceneNodeId,
+        buf: &PointCloudBuffer,
+    ) {
+        self.sync_cloud(device, queue, id, buf, true);
+    }
+
+    fn sync_cloud(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: SceneNodeId,
+        buf: &PointCloudBuffer,
+        live: bool,
+    ) {
+        let preview = if live {
+            crate::live_preview::PreviewFrame::lookup(buf)
+        } else {
+            None
+        };
+        let sampled = preview.is_some();
         if self
             .clouds
             .get(&id)
-            .is_some_and(|g| g.revision == buf.revision)
+            .is_some_and(|g| g.revision == buf.revision && g.sampled == sampled)
         {
             return;
         }
@@ -537,12 +567,14 @@ impl ViewportRenderer {
         let stride = std::mem::size_of::<PointInstance>();
         let chunk_len = point_chunk_len(device.limits().max_buffer_size);
         let cloud = self.clouds.entry(id).or_insert_with(|| GpuPointCloud {
+            sampled,
             revision: buf.revision,
             chunks: Vec::new(),
             count: 0,
             point_spacing_mm: buf.point_spacing_mm,
         });
-        let prefix = if cloud.revision.wrapping_add(1) == buf.revision
+        let prefix = if cloud.sampled == sampled
+            && cloud.revision.wrapping_add(1) == buf.revision
             && buf.unchanged_prefix_len <= cloud.count
         {
             buf.unchanged_prefix_len.min(instance_count)
@@ -575,12 +607,28 @@ impl ViewportRenderer {
             if first == len {
                 continue;
             }
-            Self::pack_points(&mut self.scratch_instances, buf, base + first..base + len);
+            Self::pack_display_points(
+                &mut self.scratch_instances, buf, base + first..base + len, preview.as_deref(),
+            );
             queue.write_buffer(&chunk.buffer, (first * stride) as u64, bytemuck::cast_slice(&self.scratch_instances));
         }
+        cloud.sampled = sampled;
         cloud.revision = buf.revision;
         cloud.count = instance_count;
         cloud.point_spacing_mm = buf.point_spacing_mm;
+    }
+
+    fn pack_display_points(
+        out: &mut Vec<PointInstance>,
+        buf: &PointCloudBuffer,
+        range: std::ops::Range<usize>,
+        preview: Option<&crate::live_preview::PreviewFrame>,
+    ) {
+        Self::pack_points(out, buf, range.clone());
+        if let Some(frame) = preview {
+            let start = range.start;
+            frame.positions(buf, range, |i, p| out[i - start].position = p);
+        }
     }
 
     fn pack_points(out: &mut Vec<PointInstance>, buf: &PointCloudBuffer, range: std::ops::Range<usize>) {
@@ -618,10 +666,22 @@ impl ViewportRenderer {
 
     /// Upload or update a triangle mesh GPU buffer when its `revision` changes.
     pub fn sync_mesh(&mut self, device: &wgpu::Device, id: SceneNodeId, buf: &MeshBuffer) {
-        if self
-            .meshes
-            .get(&id)
-            .is_some_and(|g| g.revision == buf.revision)
+        self.sync_mesh_overlay(device, id, buf, None);
+    }
+
+    pub fn sync_mesh_overlay(
+        &mut self, device: &wgpu::Device, id: SceneNodeId, buf: &MeshBuffer,
+        map: Option<&scan_api::OverlapMap>,
+    ) {
+        let map = map.filter(|m| m.matches(id, buf));
+        let overlay = map.map(|m| std::sync::Arc::downgrade(&m.classes));
+        if self.meshes.get(&id).is_some_and(|g| {
+            g.revision == buf.revision && match (&g.overlay, &overlay) {
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
+        })
         {
             return;
         }
@@ -648,12 +708,13 @@ impl ViewportRenderer {
                 normal,
                 uv,
                 deviation: dev,
-                color: [
-                    rgba[0] as f32 / 255.0,
-                    rgba[1] as f32 / 255.0,
-                    rgba[2] as f32 / 255.0,
-                    rgba[3] as f32 / 255.0,
-                ],
+                color: if let Some(map) = map {
+                    let [r, g, b] = scan_api::OverlapMap::color(map.classes[i]);
+                    // Negative alpha is reserved for GPU-only conflict colors.
+                    [r as f32 / 255., g as f32 / 255., b as f32 / 255., -1.]
+                } else {
+                    rgba.map(|v| f32::from(v) / 255.)
+                },
             });
         }
         // Triangulate quad faces on upload (a,b,c,d) → (a,b,c) + (a,c,d); the scene
@@ -698,6 +759,7 @@ impl ViewportRenderer {
         self.meshes.insert(
             id,
             GpuMesh {
+                overlay,
                 revision: buf.revision,
                 vertex_buf,
                 index_buf,
@@ -790,9 +852,10 @@ impl ViewportRenderer {
 
         let aspect = self.width as f32 / self.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
-        let eye = camera.eye();
+        // Homogeneous eye: a direction for parallel rays, a point otherwise.
+        let (eye, w) = if camera.orthographic { (camera.back(), 0.0) } else { (camera.eye(), 1.0) };
         let shading_id = shading_mode_id(shading) as f32;
-        let proj_y = 1.0 / (camera.fov_y_rad * 0.5).tan();
+        let proj_y = camera.proj_matrix(aspect)[1][1];
         let world_radius_mm = 0.55 * (self.point_size_px / 3.0);
         let viewport = [self.width as f32, self.height as f32, proj_y, 0.0];
 
@@ -800,7 +863,7 @@ impl ViewportRenderer {
         let grid_u = CameraUniform {
             view_proj,
             model: identity_mat4(),
-            eye_pos: [eye[0], eye[1], eye[2], 1.0],
+            eye_pos: [eye[0], eye[1], eye[2], w],
             params: [
                 shading_id,
                 self.point_size_px,
@@ -828,7 +891,7 @@ impl ViewportRenderer {
             let u = CameraUniform {
                 view_proj,
                 model: item.transform,
-                eye_pos: [eye[0], eye[1], eye[2], 1.0],
+                eye_pos: [eye[0], eye[1], eye[2], w],
                 params: [
                     shading_id,
                     self.point_size_px,
@@ -1030,19 +1093,19 @@ fn build_grid_and_axes(extent_mm: f32, step_mm: f32) -> Vec<LineVertex> {
         let col = if i % 5 == 0 { major } else { minor };
         if i != 0 {
             v.push(LineVertex {
-                position: [-extent_mm, 0.0, p],
+                position: [-extent_mm, p, 0.0],
                 color: col,
             });
             v.push(LineVertex {
-                position: [extent_mm, 0.0, p],
+                position: [extent_mm, p, 0.0],
                 color: col,
             });
             v.push(LineVertex {
-                position: [p, 0.0, -extent_mm],
+                position: [p, -extent_mm, 0.0],
                 color: col,
             });
             v.push(LineVertex {
-                position: [p, 0.0, extent_mm],
+                position: [p, extent_mm, 0.0],
                 color: col,
             });
         }
@@ -1051,11 +1114,11 @@ fn build_grid_and_axes(extent_mm: f32, step_mm: f32) -> Vec<LineVertex> {
     // Origin axes: X = Red, Y = Green, Z = Blue
     let axis_len = 60.0;
     v.push(LineVertex {
-        position: [0.0, 0.05, 0.0],
+        position: [0.0, 0.0, 0.0],
         color: [0.95, 0.25, 0.25, 1.0],
     });
     v.push(LineVertex {
-        position: [axis_len, 0.05, 0.0],
+        position: [axis_len, 0.0, 0.0],
         color: [0.95, 0.25, 0.25, 1.0],
     });
     v.push(LineVertex {
@@ -1067,11 +1130,11 @@ fn build_grid_and_axes(extent_mm: f32, step_mm: f32) -> Vec<LineVertex> {
         color: [0.25, 0.90, 0.35, 1.0],
     });
     v.push(LineVertex {
-        position: [0.0, 0.05, 0.0],
+        position: [0.0, 0.0, 0.0],
         color: [0.25, 0.55, 0.98, 1.0],
     });
     v.push(LineVertex {
-        position: [0.0, 0.05, axis_len],
+        position: [0.0, 0.0, axis_len],
         color: [0.25, 0.55, 0.98, 1.0],
     });
     v
@@ -1083,6 +1146,26 @@ mod surfel_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cad_grid_spans_xy_with_rgb_axes_at_origin() {
+        let vertices = build_grid_and_axes(200., 20.);
+        let (grid, axes) = vertices.split_at(vertices.len() - 6);
+        assert!(grid.iter().all(|v| v.position[2] == 0.));
+        for axis in 0..2 {
+            assert!(grid.chunks_exact(2).any(|line| {
+                line[0].position[axis] == -200. && line[1].position[axis] == 200.
+            }));
+        }
+        for (axis, line) in axes.chunks_exact(2).enumerate() {
+            let mut end = [0.; 3];
+            end[axis] = 60.;
+            assert_eq!(line[0].position, [0.; 3]);
+            assert_eq!(line[1].position, end);
+            assert_eq!(line[0].color, line[1].color);
+            assert!(line[0].color[axis] >= 0.9);
+        }
+    }
 
     #[test]
     #[ignore = "Vulkan stress test: large point cloud"]

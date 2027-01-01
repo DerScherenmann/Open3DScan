@@ -16,6 +16,35 @@ use std::{
 };
 mod graph;
 mod region;
+mod rejection;
+mod ultra;
+
+#[test]
+fn sparse_replay_leaves_room_for_mesh_without_fixed_thirds() {
+    let gib = 1usize << 30;
+    assert!(check_replay_chunks(14 * gib, 36 * gib, false).is_ok());
+    assert!(check_replay_chunks(19 * gib, 36 * gib, false).is_err());
+    assert!(check_replay_chunks(14 * gib, 36 * gib, true).is_err());
+}
+
+fn check_replay_chunks(bytes: usize, budget: usize, local: bool) -> Result<(), String> {
+    // Local fields leave replay before extraction, so retain their full reserve.
+    // Whole fields get a separate cell-based mesh check after dropping scratch.
+    let limit = budget / if local { 3 } else { 2 };
+    if bytes > limit {
+        return Err(format!("Fusion: Volumen benötigt bereits {} MiB, Grenze {} MiB bei {} MiB Arbeitsbudget. Gröberes Raster oder kleineren Ausschnitt wählen.",
+            bytes.div_ceil(1 << 20), limit >> 20, budget >> 20));
+    }
+    Ok(())
+}
+
+fn version(r: Request) -> &'static str {
+    match r.v2 {
+        Some(v) if v.ultra => " V2 Ultra",
+        Some(_) => " V2",
+        None => "",
+    }
+}
 pub(super) use graph::solve;
 use region::ReplayRegion;
 
@@ -27,6 +56,7 @@ pub(super) struct Pending {
     stop: Arc<AtomicBool>,
 }
 fn check(stop: &AtomicBool) -> Result<(), String> {
+    crate::worker::job_checkpoint()?;
     if stop.load(Ordering::Acquire) {
         Err("Vorschau abgebrochen".into())
     } else {
@@ -71,6 +101,9 @@ fn validate(s: &SceneStore, a: &AppStateSnapshot, r: Request) -> Result<usize, S
     {
         return Err("Projekt, Auswahl oder Revision geändert oder Aufnahme aktiv".into());
     }
+    if r.v2.is_some_and(|v| v.ultra) && (r.cursor == 0 || !s.timelines.contains_key(&r.source)) {
+        return Err("Ultra benötigt eine originale Laser+ Messzeitleiste; kein Import oder zusammengeführtes Modell".into());
+    }
     if let Some(log) = s.timelines.get(&r.source) {
         if r.cursor == 0 || log.lock().map_err(|_| "Zeitleiste gesperrt")?.cursor != r.cursor {
             return Err("Messstand geändert".into());
@@ -80,6 +113,8 @@ fn validate(s: &SceneStore, a: &AppStateSnapshot, r: Request) -> Result<usize, S
         || r.optimize
         || r.balance
         || r.robust
+        || r.local_normals
+        || r.v2.is_some()
         || r.support != 1
     {
         return Err("Messzeitleiste fehlt".into());
@@ -114,8 +149,10 @@ pub(super) fn cancel(s: &mut SceneStore, a: &mut AppStateSnapshot) {
     s.pending_fusion = None;
     a.fusion_preview = None;
 }
-fn options(min_obs_frames: u16, filter: bool, topology: MeshTopology) -> ExtractOptions<'static> {
+fn options(min_obs_frames: u16, filter: bool, topology: MeshTopology, fractional: bool) -> ExtractOptions<'static> {
     ExtractOptions {
+        // Ultra counts measured frames, not an additional confidence cutoff.
+        min_weight: if fractional { f32::MIN_POSITIVE } else { 1. },
         min_obs_frames,
         min_component_faces: if filter { 12 } else { 0 },
         topology,
@@ -129,14 +166,71 @@ pub(super) fn preview(
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     cancel(s, a);
+    replay(s, a, r, stop, None).map(|_| ())
+}
+
+/// Private replay only: no preview, cloud, or archive publication.
+pub(super) fn detail_field(
+    s: &mut SceneStore,
+    a: &mut AppStateSnapshot,
+    mut r: Request,
+    feature_mm: f32,
+    points: &[[f32; 3]],
+) -> Result<TsdfVolume, String> {
+    let pitch = feature_mm / 3.;
+    if !(0.06..=6.).contains(&feature_mm)
+        || pitch >= r.voxel
+        || r.optimize
+        || r.cursor < 2
+        || points.is_empty()
+    {
+        return Err(
+            "Feineres Raster und mindestens zwei unveränderte Messframes erforderlich".into(),
+        );
+    }
+    let base = r.voxel;
+    r.voxel = pitch;
+    r.band = 2. * pitch;
+    r.raster = 0.;
+    r.filter = false;
+    r.support = r.support.max(2);
+    let region = ReplayRegion::new(points, base, r);
+    replay(s, a, r, Default::default(), Some(region))?.ok_or_else(|| "Lokales Feld fehlt".into())
+}
+
+pub(super) fn scan_surface(
+    t: &crate::timeline::Timeline,
+    base: &TsdfSource,
+) -> Result<Vec<[f32; 3]>, String> {
+    let (w, n, faces) = t.thresholds();
+    let v = base.volume.lock().map_err(|_| "TSDF gesperrt")?;
+    if v.voxel_size_mm != t.voxel {
+        return Err("Falsches Quellraster".into());
+    }
+    let mut m = v.extract_mesh_filtered(w, n, faces);
+    if m.vertices.is_empty() && t.noise == scan_api::NoiseFilter::Classic {
+        m = v.extract_mesh(1.);
+    }
+    Ok(m.vertices)
+}
+
+fn replay(
+    s: &mut SceneStore,
+    a: &mut AppStateSnapshot,
+    r: Request,
+    stop: Arc<AtomicBool>,
+    detail: Option<ReplayRegion>,
+) -> Result<Option<TsdfVolume>, String> {
     validate(s, a, r)?;
     check(&stop)?;
     let v = scan_api::normalize_voxel_mm(r.voxel);
+    let supported = r.v2.is_some_and(|v| v.supported);
     let band = r.band / r.voxel;
     if !r.voxel.is_finite()
         || v.clamped
         || !(0.5..=8.).contains(&band)
         || r.support == 0
+        || r.v2.is_some_and(|v| !v.valid_for(r.voxel))
         || !(r.raster == 0. || (r.voxel..=50.).contains(&r.raster))
     {
         return Err("Raster, Band (0,5–8 Zellen), Stützung oder Ausgaberaster ungültig".into());
@@ -155,6 +249,14 @@ pub(super) fn preview(
         .map(|t| t.path(r.cursor))
         .transpose()?
         .unwrap_or_default();
+    let ultra_length = if r.v2.is_some_and(|v| v.ultra) {
+        if timeline.as_ref().is_none_or(|t| t.binding == [0; 32]) {
+            return Err("Ultra: Scanner- und Kalibrierungsbindung fehlt".into());
+        }
+        Some(ultra::extent(&path, &stop)?)
+    } else {
+        None
+    };
     let input = s.clouds[&r.source].clone();
     let src = s.shared_sources(r.source);
     let pose = match (timeline.as_ref(), src.as_slice()) {
@@ -181,21 +283,21 @@ pub(super) fn preview(
         (vec![Pose3::identity(); path.len()], None, 0)
     };
     let geometry = crate::live::history::geometry(&input);
+    let local = detail.is_some();
+    if local
+        && (pose != Pose3::identity()
+            || timeline.as_ref().is_none_or(|t| t.geometry != geometry)
+            || path.len() < 2)
+    {
+        return Err(
+            "Lokale Fusion benötigt den unveränderten Messzweig ohne Zuschnitt oder Transformation"
+                .into(),
+        );
+    }
     let edits = if let (Some(t), [base]) = (&timeline, src.as_slice())
         && (geometry != t.geometry || pose != Pose3::identity())
     {
-        let (w, n, faces) = t.thresholds();
-        let original = {
-            let v = base.volume.lock().map_err(|_| "TSDF gesperrt")?;
-            if v.voxel_size_mm != t.voxel {
-                return Err("Falsches Quellraster".into());
-            }
-            let mut m = v.extract_mesh_filtered(w, n, faces);
-            if m.vertices.is_empty() && t.noise == scan_api::NoiseFilter::Classic {
-                m = v.extract_mesh(1.);
-            }
-            m.vertices
-        };
+        let original = scan_surface(t, base)?;
         check(&stop)?;
         Some((original, base, t.voxel))
     } else {
@@ -203,14 +305,22 @@ pub(super) fn preview(
     };
     // Marker-only changes and rigid transforms need all observations: the exact
     // transfer below deliberately keeps the full replay if no owner was deleted.
-    let region = edits.as_ref().and_then(|(original, base, pitch)| {
-        (base.support.len() < original.len()).then(|| ReplayRegion::new(&base.support, *pitch, r))
+    let region = detail.or_else(|| {
+        edits.as_ref().and_then(|(original, base, pitch)| {
+            (base.support.len() < original.len())
+                .then(|| ReplayRegion::new(&base.support, *pitch, r))
+        })
     });
     let mut volume = TsdfVolume::new(v.effective_mm);
     let mut frames = vec![];
-    let budget = scan_api::memory::MemoryReading::read()
-        .map(|m| (m.budget(None, 20) as usize).saturating_mul(1 << 20))
-        .unwrap_or(1 << 30);
+    let ultra = ultra_length
+        .map(|length| ultra::plan(a, r, length, &path, &poses, region.as_ref(), local, &stop))
+        .transpose()?;
+    let budget = ultra.as_ref().map_or_else(|| {
+        scan_api::memory::MemoryReading::read()
+            .map(|m| (m.budget(None, 20) as usize).saturating_mul(1 << 20))
+            .unwrap_or(1 << 30)
+    }, |plan| plan.budget);
     let mut weighting = scan_slam::FusionWeighting::UNIFORM;
     if r.robust {
         weighting.mode = scan_slam::WeightingMode::Huber {
@@ -218,7 +328,7 @@ pub(super) fn preview(
         };
     }
     if let Some(t) = &timeline {
-        volume.set_metric_noise(t.noise == scan_api::NoiseFilter::Adaptive);
+        volume.set_metric_noise(!supported && ultra.is_none() && t.noise == scan_api::NoiseFilter::Adaptive);
     } else {
         // A single oriented surface is not a recorded sequence of observations.
         let points: Vec<_> = input.positions.iter().map(|p| p.map(f64::from)).collect();
@@ -229,23 +339,52 @@ pub(super) fn preview(
             .map(|c| [c[0], c[1], c[2]])
             .collect();
         volume
-            .integrate_oriented_cloud(
-                &points,
-                &normals,
-                (!rgb.is_empty()).then_some(&rgb),
-                band,
-            )
+            .integrate_oriented_cloud(&points, &normals, (!rgb.is_empty()).then_some(&rgb), band)
             .map_err(|e| e.to_string())?;
-        if volume.chunk_bytes() > budget / 3 {
-            return Err("Speicherbudget für Fusion überschritten".into());
-        }
+        check_replay_chunks(volume.chunk_bytes(), budget, local)?;
     }
+    // Fit only on the active journal branch, in precisely the coordinate system
+    // and conservative replay region used below. No index survives extraction.
+    let mask = rejection::classify(r.v2, &path, &poses, region.as_ref(), budget / 5, &stop)?;
+    let field = if r.local_normals || r.v2.is_some() {
+        if path.len() < 2 {
+            return Err("Lokale Normalen benötigen mindestens zwei Frames".into());
+        }
+        let mut field = scan_slam::replay_normals::ReplayNormals::new(budget / 5);
+        for (frame, (&(id, f), delta)) in path.iter().zip(&poses).enumerate() {
+            check(&stop)?;
+            if f.points.len() != f.rays.len() {
+                return Err("Unvollständige Messdaten für Fusion".into());
+            }
+            for (i, (&point, &ray)) in f.points.iter().zip(&f.rays).enumerate() {
+                if i % 4096 == 0 {
+                    check(&stop)?;
+                }
+                let p = delta.transform_point(point);
+                if !mask.rejected(frame, i) && region.as_ref().is_none_or(|mask| mask.contains(p)) {
+                    field.push(p, delta.transform_normal(ray), id)?;
+                }
+            }
+        }
+        field.build(&mut || stop.load(Ordering::Acquire) || crate::worker::job_checkpoint().is_err())?;
+        Some(field)
+    } else {
+        None
+    };
+    let mut margins = Vec::new();
+    let mut normals = Vec::new();
     let mut pts = Vec::new();
     let mut rays = Vec::new();
     let mut colors = Vec::new();
-    for (&(id, f), delta) in path.iter().zip(&poses) {
+    for (frame, (&(id, f), delta)) in path.iter().zip(&poses).enumerate() {
         check(&stop)?;
-        if f.prune
+        if let Some(plan) = &ultra {
+            plan.monitor(volume.chunk_bytes())?;
+        }
+        // Preserve V1 replay. V2 uses its explicit whole-journal filters, never
+        // the acquisition-time eviction schedule of the live preview.
+        if r.v2.is_none()
+            && f.prune
             && let Some(t) = &timeline
         {
             volume.prune_noise_voxels(t.thresholds().0, 180);
@@ -278,15 +417,28 @@ pub(super) fn preview(
         }
         pts.clear();
         rays.clear();
+        normals.clear();
+        margins.clear();
         colors.clear();
         for (i, &point) in f.points.iter().enumerate() {
             let p = delta.transform_point(point);
-            if region.as_ref().is_some_and(|mask| !mask.contains(p)) {
+            if mask.rejected(frame, i) || region.as_ref().is_some_and(|mask| !mask.contains(p)) {
                 continue;
             }
             pts.push(p);
-            rays.push(delta.transform_normal(f.rays[i]));
-            if region.is_some()
+            let ray = delta.transform_normal(f.rays[i]);
+            rays.push(ray);
+            if let Some(field) = &field {
+                if pts.len() % 256 == 0 {
+                    check(&stop)?;
+                }
+                let (normal, margin) = field.estimate_supported(p, ray);
+                normals.push(normal);
+                if supported {
+                    margins.push(margin);
+                }
+            }
+            if (region.is_some() || r.v2.is_some())
                 && let Some(src) = &f.colors
             {
                 colors.push(src[i]);
@@ -294,27 +446,59 @@ pub(super) fn preview(
         }
         // Even a fully excluded frame must advance the pruning clock.
         let mut report = scan_slam::tsdf::SplatReport::default();
-        volume
-            .integrate_frame_reported(
-                &pts,
-                &rays,
-                f.colors.as_deref().map(|rgb| {
-                    if region.is_some() { &colors[..] } else { rgb }
-                }),
-                Some(&rays),
-                None,
-                band,
-                &weighting,
-                r.balance.then_some(&mut report),
+        let rgb = f.colors.as_deref().map(|rgb| {
+            if region.is_some() || r.v2.is_some() { &colors[..] } else { rgb }
+        });
+        let stats = r.balance.then_some(&mut report);
+        if let Some(v2) = r.v2.filter(|v| v.supported) {
+            volume.integrate_frame_v2_supported(
+                &pts, &normals, rgb, &rays, band, v2.radius_mm, &weighting, stats, &margins,
             )
-            .map_err(|e| e.to_string())?;
-        if volume.chunk_bytes() > budget / 3 {
-            return Err("Speicherbudget für Fusion überschritten".into());
-        }
+        } else if let Some(v2) = r.v2 {
+            volume.integrate_frame_v2(
+                &pts, &normals, rgb, &rays, band, v2.radius_mm, &weighting, stats,
+            )
+        } else {
+            volume.integrate_frame_reported(
+                &pts, if field.is_some() { &normals } else { &rays },
+                rgb, Some(&rays), None, band, &weighting, stats,
+            )
+        }.map_err(|e| e.to_string())?;
+        check_replay_chunks(volume.chunk_bytes(), budget, local)?;
     }
     check(&stop)?;
-    drop((region, pts, rays, colors));
-    let mut m = volume.extract_mesh_opts(&options(r.support, r.filter, MeshTopology::Triangles));
+    drop((field, margins, normals, region, pts, rays, colors));
+    if let Some(plan) = &ultra {
+        plan.monitor(volume.chunk_bytes())?;
+    }
+    if local {
+        return Ok(Some(volume));
+    }
+    let opts = options(r.support, r.filter, MeshTopology::Triangles, ultra.is_some() || supported);
+    if let Some(plan) = &ultra {
+        plan.check_mesh(&volume, &opts, &stop)?;
+    } else {
+        // The TSDF is moved, not copied. Charge it once, plus headroom for
+        // indexing. Newly available RAM already excludes resident chunks.
+        let chunks = volume.chunk_bytes();
+        let remaining = budget.saturating_sub(chunks + chunks / 8);
+        let free = scan_api::memory::MemoryReading::read()
+            .map(|m| (m.budget(None, 20) as usize).saturating_mul(1 << 20))
+            .unwrap_or(remaining);
+        let scratch = remaining.min(free);
+        // Same per-cell allowance as Ultra for extraction, welding and output.
+        let max_cells = scratch / 1024;
+        if volume.voxel_count() > max_cells {
+            let cells = volume.mesh_cell_count(&opts, || check(&stop).is_err());
+            check(&stop)?;
+            let cells = cells.ok_or("Fusion abgebrochen")?;
+            if cells > max_cells {
+                return Err(format!("Fusion: Mesh benötigt geschätzt {} MiB, verfügbar {} MiB. Gröberes Raster oder kleineren Ausschnitt wählen.",
+                    cells.div_ceil(1024), scratch >> 20));
+            }
+        }
+    }
+    let mut m = volume.extract_mesh_opts(&opts);
     sources::weld_coincident(&mut m);
     let full = m.vertices.len();
     if full == 0 || m.stats.len() != full || m.normals.len() != full || m.quality.len() != full {
@@ -376,10 +560,18 @@ pub(super) fn preview(
         .iter()
         .sum::<f32>()
         / cloud.positions.len() as f32;
+    if let Some(plan) = &ultra {
+        plan.monitor(volume.chunk_bytes())?;
+    }
     let history = serde_json::to_vec(&serde_json::json!({
+        "ultra_plan":ultra.map(|p| p.history),
         "source":r.source.0, "revision":r.revision, "geometry":geometry,
         "binding":timeline.as_ref().map(|t| t.binding), "cursor":r.cursor, "frames":frames,
         "grid":r.voxel, "band":r.band, "output":r.raster, "optimize":r.optimize,
+        "local_normals":r.local_normals,
+        "v2":r.v2.map(|v|serde_json::json!({"radius_mm":v.radius_mm,
+            "ultra":v.ultra,"supported":v.supported,"isolated":v.isolated,"outliers":v.outliers,
+            "isolated_removed":mask.isolated,"outliers_removed":mask.outliers})),
         "robust":r.robust, "balance":r.balance, "rms":rms, "pairs":pairs, "evidence":evidence
     }))
     .map_err(|e| e.to_string())?;
@@ -405,6 +597,8 @@ pub(super) fn preview(
     });
     a.fusion_preview = Some(Arc::new(FusionPreview {
         request: r,
+        isolated_removed: mask.isolated,
+        outliers_removed: mask.outliers,
         cloud: Arc::new(cloud),
         full,
         frames: path.len(),
@@ -414,7 +608,7 @@ pub(super) fn preview(
         quality,
         evidence,
     }));
-    Ok(())
+    Ok(None)
 }
 
 const MAGIC: &[u8; 8] = b"FUSION01";
@@ -431,8 +625,12 @@ pub(super) fn recipe(s: &SceneStore, id: SceneNodeId) -> Option<&[u8]> {
 }
 pub(super) fn from_import(record: &[u8]) -> bool {
     // FUSION01: magic, owner, support, filter, field origin, then history JSON.
-    record.get(27..).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-        .is_some_and(|h| h["cursor"].as_u64() == Some(0) && h.get("binding").is_some_and(|v| v.is_null()))
+    record
+        .get(27..)
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .is_some_and(|h| {
+            h["cursor"].as_u64() == Some(0) && h.get("binding").is_some_and(|v| v.is_null())
+        })
 }
 pub(super) fn support(b: &[u8]) -> Result<u16, String> {
     let x = b.get(16..18).ok_or("Fusion unvollständig")?;
@@ -496,27 +694,7 @@ pub(super) fn apply(
     check_capacity(s, record.len())?;
     // Nothing is published until the full (not display-thinned) surface exists.
     let model = if model_revision.is_some() {
-        let (m, _) = surface(&p.source, &record, MeshTopology::Triangles)?;
-        if m.indices.is_empty() {
-            return Err(
-                "Keine zusammenhängenden Dreiecke. Raster oder Mindestbeobachtungen anpassen."
-                    .into(),
-            );
-        }
-        let mesh = MeshBuffer {
-            uvs: compute_planar_uvs(&m.vertices),
-            positions: m.vertices,
-            normals: m.normals,
-            colors_rgba: m
-                .colors
-                .into_iter()
-                .map(|[r, g, b]| [r, g, b, 255])
-                .collect(),
-            indices: m.indices,
-            revision: 1,
-            ..Default::default()
-        };
-        Some(Arc::new(mesh))
+        Some(raw_model(&p.source, &record)?)
     } else {
         None
     };
@@ -529,14 +707,21 @@ pub(super) fn apply(
             "Fusion Cloud"
         },
     );
-    s.inherit_marker_roles(r.source, SceneNodeId(s.next_id), &cloud.markers, false, Some(record.len()))?;
+    crate::worker::job_checkpoint()?;
+    s.inherit_marker_roles(
+        r.source,
+        SceneNodeId(s.next_id),
+        &cloud.markers,
+        false,
+        Some(record.len()),
+    )?;
     let mut node = a.scene[index].clone();
     node.visible = model.is_none();
     let id = s.alloc_id();
     let mut source = s.pending_fusion.take().unwrap().source;
     source.origin = id;
     node.id = id;
-    node.name = format!("Fusion #{} · {:.3} mm · {}", id.0, r.voxel, node.name);
+    node.name = format!("Fusion{} #{} · {:.3} mm · {}", version(r), id.0, r.voxel, node.name);
     a.scene[index].visible = false;
     a.scene.push(node);
     a.active_node = Some(id);
@@ -551,26 +736,77 @@ pub(super) fn apply(
     e.push(BackendEvent::NodeUpdated(r.source));
     e.push(BackendEvent::NodeCreated(id));
     if let Some(mesh) = model {
-        let mid = s.alloc_id();
-        a.scene.push(SceneNode {
-            id: mid,
-            name: format!("Fusionsmodell #{} · {:.3} mm", mid.0, r.voxel),
-            kind: SceneNodeKind::Mesh,
-            visible: true,
-            locked: false,
-            vertex_count: mesh.positions.len(),
-            triangle_count: mesh.indices.len(),
-            bounds_mm: compute_bounds(&mesh.positions),
-            transform: identity_mat4(),
-        });
-        s.meshes.insert(mid, mesh);
-        a.active_node = Some(mid);
-        a.markers.clear();
-        a.device.detected_markers = 0;
-        e.push(BackendEvent::NodeCreated(mid));
+        publish_model(s, a, e, id, r, mesh);
     }
     s.push_undo(before, a);
     Ok(())
+}
+
+pub(super) fn raw_model(src: &TsdfSource, record: &[u8]) -> Result<Arc<MeshBuffer>, String> {
+    let (m, _) = surface(src, record, MeshTopology::Triangles)?;
+    if m.indices.is_empty() {
+        return Err(
+            "Keine zusammenhängenden Dreiecke. Raster oder Mindestbeobachtungen anpassen.".into(),
+        );
+    }
+    let mesh = MeshBuffer {
+        uvs: compute_planar_uvs(&m.vertices),
+        positions: m.vertices,
+        normals: m.normals,
+        colors_rgba: m
+            .colors
+            .into_iter()
+            .map(|[r, g, b]| [r, g, b, 255])
+            .collect(),
+        indices: m.indices,
+        revision: 1,
+        ..Default::default()
+    };
+    Ok(Arc::new(mesh))
+}
+
+pub(super) fn publish_model(
+    s: &mut SceneStore,
+    a: &mut AppStateSnapshot,
+    e: &mut Vec<BackendEvent>,
+    id: SceneNodeId,
+    r: Request,
+    mesh: Arc<MeshBuffer>,
+) {
+    let mid = s.alloc_id();
+    a.scene.push(SceneNode {
+        id: mid,
+        name: format!("Fusionsmodell{} #{} · {:.3} mm", version(r), mid.0, r.voxel),
+        kind: SceneNodeKind::Mesh,
+        visible: true,
+        locked: false,
+        vertex_count: mesh.positions.len(),
+        triangle_count: mesh.indices.len(),
+        bounds_mm: compute_bounds(&mesh.positions),
+        transform: identity_mat4(),
+    });
+    s.meshes.insert(mid, mesh);
+    a.active_node = Some(mid);
+    a.markers.clear();
+    a.device.detected_markers = 0;
+    e.push(BackendEvent::NodeCreated(mid));
+    a.parametric.push(scan_api::ParametricMesh {
+        pending_merge: None,
+        paint: Default::default(),
+        direct: true,
+        import_mm: None,
+        target: mid,
+        version: 1,
+        source: id,
+        goals: scan_api::MeshGoals::METROLOGY,
+        method: scan_api::ReconstructionMethod::SurfaceNets,
+        topology: scan_api::MeshOutputTopology::Triangles,
+        max_perimeter_mm: 0.,
+        solid: false,
+        main_only: false,
+        fusion: Some(r),
+        enabled: true,
+    });
 }
 
 pub(super) fn extract(
@@ -582,7 +818,8 @@ pub(super) fn extract(
         return Err("Fusionsrevision fehlt".into());
     };
     if b.get(19..27) != Some(s.origin.0.to_le_bytes().as_slice())
-        || (!s.original && (s.smoothing.is_some() || !from_import(b))) {
+        || (!s.original && (s.smoothing.is_some() || !from_import(b)))
+    {
         return Err("Falsche Fusionsrevision".into());
     }
     surface(s, b, topology)
@@ -590,7 +827,10 @@ pub(super) fn extract(
 
 fn surface(s: &TsdfSource, b: &[u8], topology: MeshTopology) -> Result<(TsdfMesh, f32), String> {
     let v = s.volume.lock().map_err(|_| "TSDF gesperrt")?;
-    let mut m = v.extract_mesh_opts(&options(support(b)?, b.get(18) == Some(&1), topology));
+    let fractional = b.get(27..)
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .is_some_and(|h| h["v2"]["ultra"] == true || h["v2"]["supported"] == true);
+    let mut m = v.extract_mesh_opts(&options(support(b)?, b.get(18) == Some(&1), topology, fractional));
     let kept: HashSet<_> = s.support.iter().copied().map(point_key).collect();
     let valid = |&i: &u32| kept.contains(&point_key(m.vertices[i as usize]));
     m.indices.retain(|f| f.iter().all(valid));

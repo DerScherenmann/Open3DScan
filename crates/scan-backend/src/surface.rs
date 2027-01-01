@@ -1,11 +1,13 @@
 //! Incremental dirty-chunk TSDF surface cache for instant live scan display.
 use scan_api::PointCloudBuffer;
+use scan_compute::live_preview::{PreviewChunk, PreviewPublisher};
 use scan_slam::tsdf::TsdfVolume;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct ChunkEntry {
-    positions: Vec<[f32; 3]>,
+    preview: Arc<PreviewChunk>,
     normals: Vec<[f32; 3]>,
     colors_rgba: Vec<[u8; 4]>,
     quality: Vec<f32>,
@@ -14,6 +16,7 @@ struct ChunkEntry {
 
 #[derive(Default)]
 pub(super) struct LiveSurfaceCache {
+    publisher: PreviewPublisher,
     chunks: HashMap<[i32; 3], ChunkEntry>,
     /// Stable insertion order of active non-empty chunks so unchanged prefixes stay aligned.
     chunk_order: Vec<[i32; 3]>,
@@ -25,6 +28,7 @@ pub(super) struct LiveSurfaceCache {
 
 impl LiveSurfaceCache {
     pub fn clear(&mut self) {
+        self.publisher = PreviewPublisher::default();
         self.chunks.clear();
         self.chunk_order.clear();
         self.chunk_index.clear();
@@ -52,7 +56,7 @@ impl LiveSurfaceCache {
         let extracted = volume.extract_chunks_surface(&dirty, min_weight, min_obs_frames);
         for (chunk, surface) in extracted {
             if let Some(prev) = self.chunks.remove(&chunk) {
-                self.total_vertices -= prev.positions.len();
+                self.total_vertices -= prev.preview.positions.len();
             }
             if surface.vertices.is_empty() {
                 if let Some(idx) = self.chunk_index.remove(&chunk) {
@@ -90,7 +94,11 @@ impl LiveSurfaceCache {
             self.chunks.insert(
                 chunk,
                 ChunkEntry {
-                    positions: surface.vertices,
+                    preview: Arc::new(PreviewChunk::new(
+                        chunk,
+                        surface.vertices,
+                        surface.preview_cells,
+                    )),
                     normals: surface.normals,
                     colors_rgba,
                     quality: surface.quality,
@@ -123,14 +131,16 @@ impl LiveSurfaceCache {
         let mut unchanged_prefix_len = 0usize;
         let mut bmin = [f32::INFINITY; 3];
         let mut bmax = [f32::NEG_INFINITY; 3];
+        let mut chunks = Vec::with_capacity(self.chunk_order.len());
         for (i, chunk_key) in self.chunk_order.iter().enumerate() {
             let Some(entry) = self.chunks.get(chunk_key) else {
                 continue;
             };
             if i < dirty_start {
-                unchanged_prefix_len += entry.positions.len();
+                unchanged_prefix_len += entry.preview.positions.len();
             }
-            buf.positions.extend_from_slice(&entry.positions);
+            chunks.push((buf.positions.len(), Arc::clone(&entry.preview)));
+            buf.positions.extend_from_slice(&entry.preview.positions);
             buf.normals.extend_from_slice(&entry.normals);
             buf.colors_rgba.extend_from_slice(&entry.colors_rgba);
             quality.extend_from_slice(&entry.quality);
@@ -145,6 +155,7 @@ impl LiveSurfaceCache {
         buf.point_spacing_mm = voxel_size_mm;
         buf.unchanged_prefix_len = unchanged_prefix_len;
         buf.revision += 1;
+        self.publisher.publish(buf, chunks);
 
         let bounds = if self.total_vertices == 0 {
             [[0.0; 3], [0.0; 3]]
@@ -188,7 +199,7 @@ impl LiveSurfaceCache {
                     let Some(entry) = self.chunks.get(&[cx, cy, cz]) else {
                         continue;
                     };
-                    for (vi, vp) in entry.positions.iter().enumerate() {
+                    for (vi, vp) in entry.preview.positions.iter().enumerate() {
                         let dx = f64::from(vp[0]) - center[0];
                         let dy = f64::from(vp[1]) - center[1];
                         let dz = f64::from(vp[2]) - center[2];
@@ -230,6 +241,31 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn live_preview_resamples_supported_surface_without_editing_cloud() {
+        let mut vol = TsdfVolume::new(1.0);
+        vol.integrate_samples(&patch_samples(0));
+        let mut cache = LiveSurfaceCache::default();
+        let mut buf = PointCloudBuffer::default();
+        cache.update_dirty(&mut vol, 1.0, 1).unwrap();
+        cache.write_to_buffer(&mut buf, 1.0);
+        let original = vol.extract_chunk_surface([0, 0, -1], 1.0, 1);
+        assert_eq!(buf.positions, original.vertices);
+        let mut drawn = buf.positions.clone();
+        let preview = scan_compute::live_preview::PreviewFrame::lookup(&buf).unwrap();
+        preview.positions(&buf, 0..drawn.len(), |i, p| drawn[i] = p);
+        assert_eq!(drawn.len(), original.vertices.len());
+        assert!(drawn.iter().zip(&original.vertices).all(|(p, q)| p != q));
+        for (i, &[x, y, z]) in drawn.iter().enumerate() {
+            assert!((1.0..=5.0).contains(&x) && (1.0..=5.0).contains(&y));
+            assert!(z.abs() < 1e-6);
+            for &[u, v, _] in &drawn[..i] {
+                assert!((x - u).hypot(y - v) >= 0.1);
+            }
+        }
+        assert_eq!(buf.positions, original.vertices);
     }
 
     #[test]

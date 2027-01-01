@@ -612,7 +612,24 @@ fn print_compute_table(report: &Value) {
     );
 }
 
+pub(crate) fn raw_report(fingerprint: u64, pairs: usize, rejected: usize, unpaired: usize,
+    stages: Vec<Value>, lines: Value) -> Value {
+    json!({
+        "schema_version": SCHEMA_VERSION, "tier":"raw",
+        "workload_id":format!("raw-stereo-v1-{fingerprint:016x}-{pairs}"),
+        "package_version":env!("CARGO_PKG_VERSION"),
+        "build_profile":if cfg!(debug_assertions) {"debug"} else {"release"},
+        "host":collect_host_info(&[]), "pairs":pairs, "rejected":rejected,
+        "unpaired":unpaired, "stages": stages, "profile_v3_vs_lines_v2": lines,
+        "scope":"camera Z differences by unique sheet/row, not nominal error; pre-fusion CPU only"
+    })
+}
+
 fn compare_reports(base: &Value, target: &Value) -> Result<String, String> {
+    if (base["tier"] == "raw" || target["tier"] == "raw") &&
+        (base["tier"] != target["tier"] || base["workload_id"] != target["workload_id"] || !base["workload_id"].is_string()) {
+        return Err("Different RAW workload; compare the same recording".into());
+    }
     if base["schema_version"].as_str() != Some(SCHEMA_VERSION)
         || target["schema_version"].as_str() != Some(SCHEMA_VERSION)
     {
@@ -671,6 +688,7 @@ fn print_bench_usage() {
     eprintln!(
         "Usage:\n\
          \x20 scan-cli bench compute [--backend auto|vulkan|cpu|all] [--gpu INDEX] [--iters N] [--warmup N] [--out FILE.json]\n\
+         \x20 scan-cli bench raw <INPUT.raptor-raw> <NEW.json>\n\
          \x20 scan-cli bench compare <BASE.json> <TARGET.json>"
     );
 }
@@ -681,6 +699,13 @@ pub fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     match sub {
+        "raw" => {
+            let [_, input, report] = args else { return Err("bench raw <INPUT.raptor-raw> <NEW.json>".into()); };
+            if input == report || std::path::Path::new(report).exists() {
+                return Err("Report must be a distinct new file".into());
+            }
+            crate::recording::process_raw_benchmark(input, report)
+        }
         "compute" => {
             let mut backend = BackendSelection::All;
             let mut gpu_index: Option<usize> = None;
@@ -781,6 +806,16 @@ pub fn cmd_bench(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_requires_new_report_and_matching_input() {
+        let error = cmd_bench(&["raw".into(), "x".into(), "x".into()]).unwrap_err();
+        assert!(error.contains("distinct"), "{error}");
+        let a = json!({"schema_version":"bench-v1", "tier":"raw", "workload_id":"a", "stages":[]});
+        let mut b = a.clone();
+        b["workload_id"] = json!("b");
+        assert!(compare_reports(&a, &b).unwrap_err().contains("workload"));
+    }
 
     #[test]
     fn percentile_computes_expected_quantiles() {

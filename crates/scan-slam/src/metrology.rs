@@ -97,7 +97,7 @@ pub fn datum_align_321(
 
 /// Symmetric 3×3 Jacobi eigendecomposition returning eigenvalues and unit eigenvectors
 /// sorted in **descending** eigenvalue order `[(lambda_0, v_0), (lambda_1, v_1), (lambda_2, v_2)]`.
-fn eigen_sym3_desc(mut a: [[f64; 3]; 3]) -> [(f64, [f64; 3]); 3] {
+pub(crate) fn eigen_sym3_desc(mut a: [[f64; 3]; 3]) -> [(f64, [f64; 3]); 3] {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..20 {
         for (p, q) in [(0, 1), (0, 2), (1, 2)] {
@@ -148,16 +148,7 @@ fn eigen_sym3_desc(mut a: [[f64; 3]; 3]) -> [(f64, [f64; 3]); 3] {
     eigs
 }
 
-/// Automatically align a scanned object into the world CAD coordinate system via PCA:
-/// - Largest extent along `+X`, second largest along `+Z`, thinnest (height) along `+Y`.
-/// - If `center_xz` is true, centers the object so the Y axis passes through its X/Z midpoint.
-/// - If `place_on_xz` is true, translates Y so the lowest point rests flush on the X-Z plane (`Y = 0`);
-///   otherwise centers Y at `0`.
-pub fn auto_align_to_coord_system(
-    points: &[[f64; 3]],
-    place_on_xz: bool,
-    center_xz: bool,
-) -> Option<Pose3> {
+fn principal_axes(points: &[[f64; 3]]) -> Option<[(f64, [f64; 3]); 3]> {
     if points.len() < 3 {
         return None;
     }
@@ -177,7 +168,91 @@ pub fn auto_align_to_coord_system(
         }
     }
 
-    let eigs = eigen_sym3_desc(cov);
+    Some(eigen_sym3_desc(cov))
+}
+
+fn rotated_bounds(points: &[[f64; 3]], r: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for p in points {
+        let rp = mat3_mul_vec(&r, *p);
+        for k in 0..3 {
+            mn[k] = mn[k].min(rp[k]);
+            mx[k] = mx[k].max(rp[k]);
+        }
+    }
+
+    (mn, mx)
+}
+
+/// CAD frame: longest principal axis along X, thinnest along Z.
+pub fn auto_align_to_xy(points: &[[f64; 3]], place_on_xy: bool, center_xy: bool) -> Option<Pose3> {
+    let eigs = principal_axes(points)?;
+    let mut x = eigs[0].1;
+    let mut z = eigs[2].1;
+    if x[0] < 0. {
+        x = scale(x, -1.);
+    }
+    if z[2] < 0. {
+        z = scale(z, -1.);
+    }
+    let y = normalize(cross(z, x));
+    let r = [normalize(cross(y, z)), y, z];
+    let (mn, mx) = rotated_bounds(points, r);
+    let mut t = [0.; 3];
+    if center_xy {
+        t[0] = -0.5 * (mn[0] + mx[0]);
+        t[1] = -0.5 * (mn[1] + mx[1]);
+    }
+    t[2] = if place_on_xy {
+        -mn[2]
+    } else {
+        -0.5 * (mn[2] + mx[2])
+    };
+    Some(Pose3 { r, t })
+}
+
+/// P0→P1 defines X. Orient the normal toward world +Z (vertical: use pick
+/// winding), then apply the explicit flip. Never infer up from the cloud.
+pub fn align_plane_to_xy(
+    points: &[[f64; 3]],
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    flip_up: bool,
+    center_xy: bool,
+) -> Option<Pose3> {
+    let edge = sub(p1, p0);
+    let n = cross(edge, sub(p2, p0));
+    if !norm(n).is_finite() || norm(n) < 1e-6 || norm(edge) < 1e-6 {
+        return None;
+    }
+    let mut z = normalize(n);
+    if (z[2] < 0.) != flip_up {
+        z = scale(z, -1.);
+    }
+    let y = normalize(cross(z, normalize(edge)));
+    let r = [normalize(cross(y, z)), y, z];
+    let mut t = scale(mat3_mul_vec(&r, p0), -1.);
+    if center_xy && !points.is_empty() {
+        let (mn, mx) = rotated_bounds(points, r);
+        t[0] = -0.5 * (mn[0] + mx[0]);
+        t[1] = -0.5 * (mn[1] + mx[1]);
+    }
+    Some(Pose3 { r, t })
+}
+
+/// Automatically align a scanned object into the world CAD coordinate system via PCA:
+/// - Largest extent along `+X`, second largest along `+Z`, thinnest (height) along `+Y`.
+/// - If `center_xz` is true, centers the object so the Y axis passes through its X/Z midpoint.
+/// - If `place_on_xz` is true, translates Y so the lowest point rests flush on the X-Z plane (`Y = 0`);
+///   otherwise centers Y at `0`.
+pub fn auto_align_to_coord_system(
+    points: &[[f64; 3]],
+    place_on_xz: bool,
+    center_xz: bool,
+) -> Option<Pose3> {
+    let eigs = principal_axes(points)?;
     let mut x_axis = eigs[0].1;
     let mut y_axis = eigs[2].1;
 
@@ -195,15 +270,7 @@ pub fn auto_align_to_coord_system(
 
     let r = [x_axis, y_axis, z_axis];
 
-    let mut mn = [f64::INFINITY; 3];
-    let mut mx = [f64::NEG_INFINITY; 3];
-    for p in points {
-        let rp = mat3_mul_vec(&r, *p);
-        for k in 0..3 {
-            mn[k] = mn[k].min(rp[k]);
-            mx[k] = mx[k].max(rp[k]);
-        }
-    }
+    let (mn, mx) = rotated_bounds(points, r);
 
     let tx = if center_xz {
         -0.5 * (mn[0] + mx[0])
@@ -275,15 +342,7 @@ pub fn align_plane_to_xz(
     let r = [x_axis, y_axis, z_axis];
 
     let rp0 = mat3_mul_vec(&r, p0);
-    let mut mn = [f64::INFINITY; 3];
-    let mut mx = [f64::NEG_INFINITY; 3];
-    for p in points {
-        let rp = mat3_mul_vec(&r, *p);
-        for k in 0..3 {
-            mn[k] = mn[k].min(rp[k]);
-            mx[k] = mx[k].max(rp[k]);
-        }
-    }
+    let (mn, mx) = rotated_bounds(points, r);
 
     let (tx, tz) = if center_xz && !points.is_empty() {
         (-0.5 * (mn[0] + mx[0]), -0.5 * (mn[2] + mx[2]))
@@ -450,6 +509,33 @@ mod tests {
         // Extent along X > Z > Y
         assert!((mx[0] - mn[0]) > (mx[2] - mn[2]));
         assert!((mx[2] - mn[2]) > (mx[1] - mn[1]));
+    }
+
+    #[test]
+    fn xy_plane_uses_world_up_not_winding_or_centroid() {
+        let a = [1., 2., 4.];
+        let b = [5., 2., 4.];
+        let c = [1., -2., 6.];
+        let below = [1., 2., -10.];
+        for (u, v) in [(b, c), (c, b)] {
+            for flip in [false, true] {
+                let pose = align_plane_to_xy(&[a, b, c, below], a, u, v, flip, false).unwrap();
+                assert_eq!(pose.r[2][2] < 0., flip);
+                assert_eq!(pose.transform_point(below)[2] > 0., flip);
+                assert_eq!(pose.transform_point(a), [0.; 3]);
+                assert!(pose.transform_point(u)[0] > 3.99);
+                assert!(pose.transform_point(v)[2].abs() < 1e-8);
+                assert!(dot(cross(pose.r[0], pose.r[1]), pose.r[2]) > 0.99999);
+            }
+        }
+    }
+
+    #[test]
+    fn xy_pca_places_shortest_extent_on_z() {
+        let pts = [[1., 2., 4.], [9., 2., 4.], [1., 6., 4.], [9., 6., 4.]];
+        let pose = auto_align_to_xy(&pts, true, true).unwrap();
+        assert_eq!(pose.transform_point(pts[0]), [-4., -2., 0.]);
+        assert_eq!(pose.transform_point(pts[3]), [4., 2., 0.]);
     }
 
     #[test]

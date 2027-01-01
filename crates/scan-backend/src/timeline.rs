@@ -73,6 +73,9 @@ pub(crate) struct Timeline {
     pub geometry: [u8; 32],
     preview: std::sync::OnceLock<Arc<Vec<scan_api::ScanStep>>>,
     journal: journal::Journal,
+    // Stop can bridge additional stereo footprints not admitted to the tracker.
+    // These describe the final surface only, never registration correspondences.
+    pub(crate) final_holes: Option<Arc<[MarkerHole]>>,
 }
 
 impl Timeline {
@@ -87,6 +90,7 @@ impl Timeline {
             geometry: [0; 32],
             preview: Default::default(),
             journal: Default::default(),
+            final_holes: None,
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -139,11 +143,8 @@ impl Timeline {
     }
 
     pub fn thresholds(&self) -> (f32, u16, usize) {
-        if self.noise == NoiseFilter::Classic && self.voxel <= 0.2 {
-            (1., 1, 0)
-        } else {
-            self.noise.thresholds()
-        }
+        // Match live fusion for both pruning and surface extraction at every pitch.
+        self.noise.thresholds()
     }
     pub(crate) fn path(&self, mut cursor: usize) -> Result<Vec<(usize, &Frame)>, String> {
         if cursor == 0 || cursor > self.frames.len() {
@@ -325,7 +326,11 @@ fn write_frame(z: &mut impl Write, f: &Frame, extended: bool) -> io::Result<()> 
             z.write_all(&d.ids)?;
         }
     }
-    for m in &f.markers {
+    write_holes(z, &f.markers)
+}
+
+fn write_holes(z: &mut impl Write, holes: &[MarkerHole]) -> io::Result<()> {
+    for m in holes {
         for v in m
             .center_mm
             .into_iter()
@@ -388,6 +393,20 @@ fn read_frame(mut r: &mut impl Read, i: usize, extended: bool) -> io::Result<Fra
     } else {
         None
     };
+    let markers = read_holes(r, m)?;
+    Ok(Frame {
+        parent,
+        timestamp,
+        prune,
+        points,
+        rays,
+        colors,
+        markers,
+        laser,
+    })
+}
+
+fn read_holes(mut r: &mut impl Read, m: usize) -> io::Result<Vec<MarkerHole>> {
     let mut markers = Vec::new();
     for _ in 0..m {
         let center_mm = xyz(&mut r)?;
@@ -402,16 +421,7 @@ fn read_frame(mut r: &mut impl Read, i: usize, extended: bool) -> io::Result<Fra
             inner_diameter_mm,
         });
     }
-    Ok(Frame {
-        parent,
-        timestamp,
-        prune,
-        points,
-        rays,
-        colors,
-        markers,
-        laser,
-    })
+    Ok(markers)
 }
 
 fn bytes<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {

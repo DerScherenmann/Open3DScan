@@ -20,6 +20,7 @@ use scan_api::{
 };
 
 use super::PanelCtx;
+mod comparison;
 mod features;
 mod smoothing;
 mod solid_copy;
@@ -76,6 +77,7 @@ fn replay_label(method: ReplayMethod, de: bool) -> &'static str {
 }
 
 pub struct MeshPanel {
+    pub(crate) comparison: comparison::Editor,
     smoothing: smoothing::Editor,
     solid_copy: solid_copy::Editor,
     gap_mode: GapMode,
@@ -105,6 +107,7 @@ pub struct MeshPanel {
     /// (project load) override the local selector.
     last_seen_snap_resolution: Option<ResolutionMode>,
     // --- Expert mode (previous technical controls) ---
+    conflict_mm: f32,
     watertight: bool,
     poisson_depth: u32,
     max_hole_perimeter_mm: f32,
@@ -122,6 +125,7 @@ impl Default for MeshPanel {
             measured_dialog: Default::default(),
             #[cfg(feature = "experimental-t14")]
             replay: ReplayMethod::Ray,
+            comparison: Default::default(),
             variants: variants::SavedVariants::default(),
             precision: Default::default(),
             features: Default::default(),
@@ -137,6 +141,7 @@ impl Default for MeshPanel {
             method: ReconstructionMethod::SurfaceNets,
             resolution_mode: ResolutionMode::Fixed { voxel_mm: 0.5 },
             last_seen_snap_resolution: None,
+            conflict_mm: 0.25,
             watertight: false,
             poisson_depth: 9,
             max_hole_perimeter_mm: 40.0,
@@ -418,6 +423,22 @@ impl MeshPanel {
             Tool::SmoothFusion => self.smoothing.ui(ui, ctx, de, input),
             Tool::SolidCopy => self.solid_copy.ui(ui, de),
             Tool::Generate => {
+                if let Some(info) = input.filter(|i| i.retained_fields >= 2) {
+                    ui.strong(tr(de, "Mehrfachfusion (Test)", "Multi-scan fusion (test)"));
+                    labeled_slider(ui, tr(de, "Konfliktgrenze", "Conflict threshold"),
+                        &mut self.conflict_mm, 0.02..=2., |v| format!("{v:.3} mm"));
+                    ui.small(tr(de,
+                        "Bei Widerspruch gewinnt die klar besser gestützte Messung. Unklare Stellen bleiben offen. Separate Kopie ohne Glättung oder Füllung. Zahlen in der Konsole.",
+                        "A clearly stronger measurement wins. Ambiguous areas stay open. Separate copy without smoothing or filling. Counts in console."));
+                    if ui.add_enabled(super::edit::offline_ready(ctx.snap, info),
+                        egui::Button::new(tr(de, "Qualitätsnetz als Kopie", "Create quality mesh copy"))).clicked() {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::QualityMerge {
+                            source: info.node, tolerance_mm: self.conflict_mm, seam: None,
+                        }));
+                    }
+                    ui.separator();
+                    ui.strong(tr(de, "Standardnetz · OK", "Standard mesh · OK"));
+                }
                 let mut rounding = 1. - self.goals.edge_sharpness;
                 if labeled_slider(ui, tr(de, "Kantenverrundung", "Edge rounding"),
                     &mut rounding, 0.0..=1.0, |v| format!("{:.0} %", v * 100.)) {
@@ -555,6 +576,7 @@ impl MeshPanel {
 
     pub(crate) fn cancel_operation(&mut self, tool: Tool, ctx: &mut PanelCtx<'_>) {
         match tool {
+            Tool::Deviation => self.comparison.close(),
             Tool::SmoothFusion => self.smoothing.cancel(ctx),
             Tool::Precision | Tool::Features => {
                 self.precision.open = false;

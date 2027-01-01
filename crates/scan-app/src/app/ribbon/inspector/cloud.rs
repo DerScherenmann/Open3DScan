@@ -212,6 +212,7 @@ pub(super) fn wrap(commands: &mut [UiCommand], epoch: u64, info: CloudSourceInfo
         if matches!(
             mesh,
             MeshCmd::PartMesh { .. }
+                | MeshCmd::QualityMerge { .. }
                 | MeshCmd::GoalMesh { .. }
                 | MeshCmd::SmoothFusion { .. }
                 | MeshCmd::FusionPreview(..)

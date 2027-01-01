@@ -4,6 +4,9 @@ use Tool::*;
 impl RaptorStudioApp {
     pub(crate) fn missing(&self, t: Tool, s: &AppStateSnapshot) -> Option<String> {
         let tr = |de, en| self.settings.tr(de, en).to_owned();
+        if capture_active(s) && t.owner() == Owner::Scan && !matches!(t, Exposure | ScanDiagnostics) {
+            return Some(tr("Zuerst Aufnahme beenden", "Stop capture first"));
+        }
         if t.owner() == Owner::Scan && self.stage != WorkflowStage::Scan {
             return Some(tr("Nur im Scanmodus", "Scan mode only"));
         }
@@ -56,7 +59,7 @@ impl RaptorStudioApp {
             }),
             Decimate => target(SceneNodeKind::Mesh).err(),
             Fit => (!selected).then(|| tr("Objekt wählen", "Select an object")),
-            Paint => Some(self.text(t.item().tip).into()),
+            Paint => crate::paint::target(s, de).err().map(str::to_owned),
             Undo | Redo => (!(if t == Undo { s.can_undo } else { s.can_redo }))
                 .then(|| tr("Kein Eintrag", "No history entry")),
             Smooth => target(SceneNodeKind::Mesh).err(),
@@ -89,7 +92,7 @@ impl RaptorStudioApp {
                     tr("Punktwolke mit Messzeitleiste wählen", "Select a cloud with a scan timeline")
                 })
             }),
-            BoxPick | Lasso | Brush | Clear | Invert | Generate | Outliers | Reconstruct
+            BoxPick | Lasso | Brush | ConnectedBody | Clear | Invert | Generate | Outliers | Reconstruct
             | Selection | DeletePoints | DeleteMarkers | Islands | Quality | Floor => {
                 target(SceneNodeKind::PointCloud).err()
             }
@@ -120,9 +123,16 @@ impl RaptorStudioApp {
         if self.missing(t, s).is_some() {
             return;
         }
+        if t == Paint && self.inspected_tool() == Some(Paint) {
+            return; // A second click must not silently replace uncommitted strokes.
+        }
         if matches!(t, Preferences | Diagnostics) {
             use crate::settings_nav::Page;
             self.settings.begin_page(if t == Preferences { Page::Look } else { Page::System });
+            return;
+        }
+        if t == CaptureMode {
+            self.scan_panel.open_gallery(s, self.settings.saved.capture);
             return;
         }
         if t.interaction() == Interaction::Live {
@@ -146,7 +156,7 @@ impl RaptorStudioApp {
         // mask while transferring it to a selection command or delete confirmation.
         if matches!(
             t,
-            DeletePoints | Selection | Invert | Clear | BoxPick | Lasso | Brush
+            DeletePoints | Selection | Invert | Clear | BoxPick | Lasso | Brush | ConnectedBody
         ) {
             self.edit_panel.keep_selection();
         }
@@ -177,9 +187,10 @@ impl RaptorStudioApp {
                     _ => ShadingMode::Solid,
                 })))
             }
-            BoxPick | Lasso | Brush => {
+            BoxPick | Lasso | Brush | ConnectedBody => {
                 let tool = match t {
                     BoxPick => SelectionTool::Box,
+                    ConnectedBody => SelectionTool::ConnectedBody,
                     Lasso => SelectionTool::Lasso,
                     _ => SelectionTool::Brush {
                         radius_px: self.viewport.brush_radius_px,

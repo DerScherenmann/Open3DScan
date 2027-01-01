@@ -93,6 +93,46 @@ impl DepthPipeline {
             .extract_single(gray, width, height, &self.profile.stripes)
     }
 
+    /// Refine IR1 in sensor order before camera mapping, using the same gray8
+    /// image and profile as extraction. `low2` holds four pixels per byte,
+    /// MSB first. Horizontal passes have no fractional column to refine.
+    pub fn refine_ir1_10bit(
+        &self,
+        rows: &mut [Vec<VerticalStripePeak>],
+        gray: &[u8],
+        low2: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        super::stripes::refine_ir1_10bit::<false>(
+            rows,
+            gray,
+            low2,
+            width,
+            height,
+            &self.profile.stripes,
+        )
+    }
+
+    /// Native IR1 contrast in 10-bit DN, preserving the original detector rows.
+    pub fn refine_ir1_profile(
+        &self,
+        rows: &mut [Vec<VerticalStripePeak>],
+        gray: &[u8],
+        low2: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        super::stripes::refine_ir1_10bit::<true>(
+            rows,
+            gray,
+            low2,
+            width,
+            height,
+            &self.profile.stripes,
+        )
+    }
+
     pub fn extract_stripes_stereo(
         &self,
         left: &[u8],
@@ -253,6 +293,117 @@ impl DepthPipeline {
         ))
     }
 
+    /// Refine wire IR1 before calibration mapping. Reuse guard-corrected rows if supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_joint(
+        &self,
+        ir1: &[u8],
+        ir2: &[u8],
+        low: &[u8],
+        width: u32,
+        height: u32,
+        checked: Option<[Vec<Vec<VerticalStripePeak>>; 2]>,
+        masks1: &[DetectedBlob],
+        masks2: &[DetectedBlob],
+        cal: &ScannerCalibration,
+        near: f64,
+        far: f64,
+    ) -> Result<Vec<TriangulatedLaserPoint>, String> {
+        let [mut left, right] = match checked {
+            Some(rows) => rows,
+            None => self.extract_stripes_stereo(ir1, ir2, width, height)?,
+        };
+        self.refine_ir1_10bit(&mut left, ir1, low, width, height)?;
+        Ok(
+            scan_cal::triangulate::triangulate_stereo_laser_masked_labeled_joint(
+                &left, &right, masks1, masks2, cal, near, far,
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_lines_v2(
+        &self,
+        ir1: &[u8],
+        ir2: &[u8],
+        low: &[u8],
+        width: u32,
+        height: u32,
+        checked: Option<[Vec<Vec<VerticalStripePeak>>; 2]>,
+        masks1: &[DetectedBlob],
+        masks2: &[DetectedBlob],
+        cal: &ScannerCalibration,
+        near: f64,
+        far: f64,
+    ) -> Result<Vec<TriangulatedLaserPoint>, String> {
+        self.reconstruct_lines::<false>(
+            ir1, ir2, low, width, height, checked, masks1, masks2, cal, near, far,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_profile_v3(
+        &self,
+        ir1: &[u8],
+        ir2: &[u8],
+        low: &[u8],
+        width: u32,
+        height: u32,
+        checked: Option<[Vec<Vec<VerticalStripePeak>>; 2]>,
+        masks1: &[DetectedBlob],
+        masks2: &[DetectedBlob],
+        cal: &ScannerCalibration,
+        near: f64,
+        far: f64,
+    ) -> Result<Vec<TriangulatedLaserPoint>, String> {
+        self.reconstruct_lines::<true>(
+            ir1, ir2, low, width, height, checked, masks1, masks2, cal, near, far,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_lines<const PROFILE: bool>(
+        &self,
+        ir1: &[u8],
+        ir2: &[u8],
+        low: &[u8],
+        width: u32,
+        height: u32,
+        checked: Option<[Vec<Vec<VerticalStripePeak>>; 2]>,
+        masks1: &[DetectedBlob],
+        masks2: &[DetectedBlob],
+        cal: &ScannerCalibration,
+        near: f64,
+        far: f64,
+    ) -> Result<Vec<TriangulatedLaserPoint>, String> {
+        let pixels = width
+            .checked_mul(height)
+            .filter(|&n| n > 0)
+            .ok_or("Lines V2: invalid image dimensions")? as usize;
+        if ir1.len() != pixels
+            || ir2.len() != pixels
+            || [cal.ir1_intrinsics, cal.ir2_intrinsics]
+                .iter()
+                .any(|k| (k.width, k.height) != (width, height))
+        {
+            return Err("Lines V2: incomplete stereo pair or mismatched calibration".into());
+        }
+        let [mut left, right] = match checked {
+            Some(rows) => rows,
+            None => self.extract_stripes_stereo(ir1, ir2, width, height)?,
+        };
+        if PROFILE {
+            self.refine_ir1_profile(&mut left, ir1, low, width, height)?;
+        } else {
+            self.refine_ir1_10bit(&mut left, ir1, low, width, height)?;
+        }
+        Ok(
+            scan_cal::triangulate::triangulate_stereo_laser_masked_labeled_lines_v2(
+                &left, &right, masks1, masks2, cal, near, far,
+            ),
+        )
+    }
+
     pub fn tsdf_samples(
         &self,
         points: &[[f64; 3]],
@@ -268,6 +419,96 @@ mod tests {
     use super::*;
     use crate::compute::markers::VulkanMarkerDetector;
     use crate::compute::profile::{NirStereoConfig, StripeConfig, StripeOrientation};
+
+    #[test]
+    fn lines_v2_checked_peaks_still_require_complete_raw_images() {
+        let pipe = DepthPipeline::cpu_reference(Default::default());
+        let k = scan_cal::model::CameraIntrinsics {
+            width: 64,
+            height: 5,
+            fx: 100.,
+            fy: 100.,
+            cx: 32.,
+            cy: 2.,
+        };
+        let cal = ScannerCalibration {
+            ir1_intrinsics: k,
+            ir2_intrinsics: k,
+            rgb_intrinsics: k,
+            ir1_distortion: Default::default(),
+            ir2_distortion: Default::default(),
+            rgb_distortion: Default::default(),
+            ir1_to_ir2: Default::default(),
+            ir1_to_rgb: Default::default(),
+            laser_planes: vec![],
+            imu: Default::default(),
+            frame_mapping: Default::default(),
+        };
+        let run = |right: &[u8]| {
+            pipe.reconstruct_lines_v2(
+                &[0; 320],
+                right,
+                &[0; 80],
+                64,
+                5,
+                Some([vec![], vec![]]),
+                &[],
+                &[],
+                &cal,
+                80.,
+                550.,
+            )
+        };
+        assert!(run(&[0; 320]).is_ok());
+        assert!(run(&[0; 319]).is_err());
+    }
+
+    #[test]
+    fn profile_10bit_uses_fractional_shoulders_and_background() {
+        let pipe = DepthPipeline::cpu_reference(Default::default());
+        let mut gray = [5; 64];
+        gray[20] = 45;
+        let mut low = [0; 16];
+        low[5] = 0b00_11_00_00;
+        let mut peaks = pipe.extract_stripes_single(&gray, 64, 1).unwrap();
+        let original = peaks.clone();
+        pipe.refine_ir1_profile(&mut peaks, &gray, &low, 64, 1)
+            .unwrap();
+        assert_eq!(peaks[0][0].subpixel_col, 20. + 3. / 163.);
+        for x in [25, 29, 33] {
+            low[x / 4] |= 3 << (6 - 2 * (x % 4));
+        }
+        pipe.refine_ir1_profile(&mut peaks, &gray, &low, 64, 1)
+            .unwrap();
+        assert_eq!(peaks[0][0].subpixel_col, original[0][0].subpixel_col);
+    }
+
+    #[test]
+    fn ir1_10bit_refines_only_centers_with_original_spans_and_shoulders() {
+        let pipe = DepthPipeline::cpu_reference(Default::default());
+        let mut gray = [0; 64 * 5];
+        gray[256 + 16..256 + 18].fill(40);
+        gray[256 + 39..256 + 42].copy_from_slice(&[7, 40, 7]);
+        let mut low = [0; 16 * 5];
+        low[64 + 4] = 0b00_11_00_00;
+        low[64 + 10] = 0b01_11_00_00;
+        let mut rows = pipe.extract_stripes_single(&gray, 64, 5).unwrap();
+        assert_eq!(rows[1][0].subpixel_col, 16.5);
+        assert_eq!(rows[1][1].subpixel_col, 40.0);
+        assert!(
+            pipe.refine_ir1_10bit(&mut rows, &gray, &low[..79], 64, 5)
+                .is_err()
+        );
+        pipe.refine_ir1_10bit(&mut rows, &gray, &low, 64, 5)
+            .unwrap();
+        assert!(rows[0].is_empty());
+        assert_eq!(rows[1].len(), 2);
+        assert_eq!(rows[1][0].subpixel_col, 16.5 + 0.375 / 50.0);
+        assert_eq!(rows[1][1].subpixel_col, 40.0 + 0.75 / 53.875);
+        for peak in &rows[1] {
+            assert_eq!((peak.row, peak.peak_intensity), (4, 40));
+        }
+    }
 
     struct FixedStripeExtractor;
     impl StripeExtractor for FixedStripeExtractor {

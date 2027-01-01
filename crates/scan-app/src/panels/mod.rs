@@ -20,6 +20,18 @@ use scan_api::{AppStateSnapshot, SceneNodeId, UiCommand};
 use crate::icons::Icon;
 use crate::interaction::ViewportInteraction;
 
+fn support_weighting(ui: &mut egui::Ui, de: bool, supported: &mut bool) {
+    ui.checkbox(supported, if de {
+        "Nach Messstützung gewichten"
+    } else {
+        "Weight by measurement support"
+    }).on_hover_text(if de {
+        "Mischt radiale und gleichmäßige Gewichtung je nach lokaler Ebenenstützung. Schließt keine Messungen aus."
+    } else {
+        "Blends radial and uniform weights based on local plane support. Does not exclude measurements."
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkflowStage {
     Scan,

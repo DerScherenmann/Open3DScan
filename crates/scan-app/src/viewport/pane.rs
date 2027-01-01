@@ -73,6 +73,7 @@ impl ViewportPane {
         selection_active: bool,
     ) -> bool {
         let navigation = crate::controls::Navigation::current(ui.ctx(), selection_active);
+        self.camera.orthographic = navigation.orthographic;
         if selection_active && response.dragged_by(egui::PointerButton::Primary) {
             return false;
         }
@@ -133,6 +134,7 @@ impl ViewportPane {
         show_laser_lines: bool,
         shading: ShadingMode,
         render_grid: bool,
+        overlay: Option<(SceneNodeId, &scan_api::MeshBuffer)>,
     ) {
         let (Some(rs), Some(renderer), Some(tid)) =
             (render_state, self.renderer.as_mut(), self.texture_id)
@@ -165,12 +167,18 @@ impl ViewportPane {
         let valid_ids: Vec<SceneNodeId> = snap.scene.iter().map(|n| n.id).collect();
         renderer.retain_nodes(&valid_ids);
 
+        let map = if shading == ShadingMode::ScanQuality && overlay.is_none() {
+            super::toolbar::visible_overlap(snap, |id| backend.mesh_buffer(id))
+        } else {
+            None
+        };
         let mut items = Vec::with_capacity(nodes.len());
         for &(node, model) in nodes {
             match node.kind {
                 SceneNodeKind::Mesh | SceneNodeKind::CadReference => {
-                    if let Some(mb) = backend.mesh_buffer(node.id) {
-                        renderer.sync_mesh(&rs.device, node.id, mb);
+                    if let Some(mb) = overlay.filter(|(id, _)| *id == node.id)
+                        .map(|(_, mesh)| mesh).or_else(|| backend.mesh_buffer(node.id)) {
+                        renderer.sync_mesh_overlay(&rs.device, node.id, mb, map);
                         items.push(RenderItem {
                             id: node.id,
                             transform: model,
@@ -186,7 +194,13 @@ impl ViewportPane {
                     if let Some(pc) = preview.map(|(_,pc)|pc.as_ref())
                         .or_else(|| fusion.map(|p| p.cloud.as_ref()))
                         .or_else(|| backend.point_cloud_buffer(node.id)) {
-                        renderer.sync_point_cloud(&rs.device, &rs.queue, node.id, pc);
+                        if snap.device.session_state == ScanSessionState::Scanning
+                            && preview.is_none() && fusion.is_none()
+                        {
+                            renderer.sync_live_point_cloud(&rs.device, &rs.queue, node.id, pc);
+                        } else {
+                            renderer.sync_point_cloud(&rs.device, &rs.queue, node.id, pc);
+                        }
                         items.push(RenderItem {
                             id: node.id,
                             transform: model,

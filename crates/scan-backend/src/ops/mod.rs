@@ -8,6 +8,8 @@ mod fusion;
 #[cfg(test)] mod solid_tests;
 #[cfg(test)] mod connectivity_tests;
 mod edit;
+mod cuts;
+mod merge_history;
 mod features;
 #[cfg(test)]
 mod goal_stress_tests;
@@ -15,6 +17,9 @@ pub(crate) mod mesh;
 mod metrology;
 mod marker_roles;
 mod originals;
+mod parametric;
+mod parametric_storage;
+mod overlap_storage;
 #[cfg(test)]
 pub(crate) mod metrology_fit_tests;
 mod precision;
@@ -48,11 +53,12 @@ const MAX_UNDO_STEPS: usize = 32;
 fn edit_undo_label(cmd: &EditCmd) -> Option<&'static str> {
     match cmd {
         EditCmd::OnSelection { command, .. } => edit_undo_label(command),
-        EditCmd::SelectPoints { .. }
+        EditCmd::SelectBody { .. } | EditCmd::SelectPoints { .. }
         | EditCmd::InvertSelection { .. }
         | EditCmd::ClearSelection { .. }
         | EditCmd::PreviewCleanup { .. } => None,
         EditCmd::DeleteSelectedPoints => Some("Delete Selected Points"),
+        EditCmd::ReviseCut { .. } => Some("Revise floor cut"),
         EditCmd::AutoRemoveFloor { .. } => Some("Auto Remove Floor"),
         EditCmd::RemoveFloorPlane { .. } => Some("Remove Floor Plane"),
         EditCmd::DeleteMarkers { .. } => Some("Delete Markers"),
@@ -62,7 +68,7 @@ fn edit_undo_label(cmd: &EditCmd) -> Option<&'static str> {
         EditCmd::AlignToCoordSystem { .. } => Some("Align to Coordinate System"),
         EditCmd::AlignScans { .. } => Some("Align Scans"),
         EditCmd::AlignPairByPoints { .. } => Some("Align Pair by Points"),
-        EditCmd::MergeCloudInputs { .. } | EditCmd::MergeScans { .. } => Some("Merge Scans"),
+        EditCmd::RebuildMerge { .. } | EditCmd::MergeCloudInputs { .. } | EditCmd::MergeScans { .. } => Some("Merge Scans"),
     }
 }
 
@@ -101,6 +107,7 @@ pub fn handle_edit_cmd(
             Some(*target)
         }
         EditCmd::DeleteSelectedPoints => state.active_node,
+        EditCmd::ReviseCut { history, .. } => Some(history.target),
         EditCmd::AutoRemoveFloor { target, .. } | EditCmd::RemoveFloorPlane { target, .. }
         | EditCmd::RemoveOutliers { target, .. } | EditCmd::RemoveIsolatedComponents { target, .. }
         | EditCmd::RemoveLowQualityPoints { target, .. } => Some(*target),
@@ -119,15 +126,39 @@ pub fn handle_edit_cmd(
     let before = edit_undo_label(&cmd).map(|label| store.capture_snapshot(state, label));
     let events_before = events.len();
     let scene_len_before = state.scene.len();
+    let cut = cuts::prepare(store, state, &cmd);
+    let selection_only = before.is_none();
 
     let res = match cmd {
         EditCmd::AlignToCoordSystem { .. }
         | EditCmd::AlignScans { .. }
         | EditCmd::AlignPairByPoints { .. }
+        | EditCmd::RebuildMerge { .. }
         | EditCmd::MergeScans { .. } => align::handle_align_cmd(store, state, events, cmd),
         _ => edit::handle_point_edit_cmd(store, state, events, cmd),
     };
 
+    if res.is_ok() && selection_only {
+        for r in &mut state.merges {
+            if let Some(c) = store.clouds.get(&r.target) && r.revision != c.revision {
+                r.revision = c.revision;
+                for mesh in &mut state.parametric {
+                    if mesh.source == r.target && mesh.pending_merge.is_some() {
+                        mesh.pending_merge = Some(r.revision);
+                        state.rebuild_preview = None;
+                    }
+                }
+            }
+        }
+        for event in &events[events_before..] {
+            if let BackendEvent::NodeUpdated(id) = event
+                && let Some(h) = state.cuts.iter_mut().find(|h| h.target == *id)
+                && let Some(cloud) = store.clouds.get(id)
+            {
+                h.revision = cloud.revision;
+            }
+        }
+    }
     if res.is_ok()
         && let Some(snap) = before
     {
@@ -136,6 +167,9 @@ pub fn handle_edit_cmd(
                 .iter()
                 .any(|e| matches!(e, BackendEvent::NodeUpdated(_)));
         if mutated {
+            if let Some(history) = cut {
+                cuts::bind(store, state, history);
+            }
             store.push_undo(snap, state);
         }
     }
@@ -161,6 +195,10 @@ pub(crate) struct SceneSnapshot {
     branch_recipes: Vec<Arc<[u8]>>,
     mesh_report: Option<scan_api::MeshQualityReport>,
     mesh_report_node: Option<SceneNodeId>,
+    parametric: Vec<scan_api::ParametricMesh>,
+    overlap_maps: Vec<scan_api::OverlapMap>,
+    merges: Vec<scan_api::MergeRecipe>,
+    cuts: Vec<scan_api::CutHistory>,
     precision_history: Vec<scan_api::PrecisionRevision>,
     feature_maps: Vec<Arc<scan_api::FeatureMap>>,
     feature_meshes: Vec<scan_api::FeatureMesh>,
@@ -322,6 +360,18 @@ impl SceneStore {
         }
         let before = self.capture_snapshot(state, "Delete Node");
         state.scene.retain(|n| n.id != id);
+        state.parametric.retain(|r| r.target != id);
+        state.overlap_maps.retain(|m| m.node != id);
+        state.cuts.retain(|h| h.target != id);
+        for map in state.overlap_maps.iter_mut().filter(|m| m.source == id) {
+            map.replayable = false;
+        }
+        for r in &mut state.parametric {
+            if r.source == id || r.fusion.is_some_and(|f| f.source == id) {
+                r.enabled = false;
+            }
+        }
+        state.rebuild_preview = None;
         self.clouds.remove(&id);
         self.originals.remove(&id);
         state.cloud_originals.retain(|entry| entry.node != id);
@@ -393,6 +443,12 @@ impl SceneStore {
             branch_recipes: self.branch_recipes.clone(),
             mesh_report: state.mesh_report.clone(),
             mesh_report_node: state.mesh_report_node,
+            parametric: state.parametric.clone(),
+            merges: state.merges.clone(),
+            cuts: state.cuts.clone(),
+            overlap_maps: state.overlap_maps.iter().filter(|m| {
+                m.epoch == state.project_epoch && self.meshes.get(&m.node).is_some_and(|mesh| m.matches(m.node, mesh))
+            }).cloned().collect(),
             precision_history: state.precision_history.clone(),
             feature_maps: state.feature_maps.clone(),
             feature_meshes: state.feature_meshes.clone(),
@@ -406,6 +462,18 @@ impl SceneStore {
     pub(crate) fn push_undo(&mut self, snap: SceneSnapshot, state: &mut AppStateSnapshot) {
         self.clear_smoothing_preview(state);
         metrology::refresh(self, state);
+        parametric_storage::invalidate(self, state, &snap);
+        state.cuts.retain_mut(|h| {
+            let Some(cloud) = self.clouds.get(&h.target) else { return false };
+            if h.revision != cloud.revision {
+                if !snap.clouds.get(&h.target).is_some_and(|old| old.positions == cloud.positions) { return false; }
+                h.revision = cloud.revision;
+            }
+            true
+        });
+        cuts::registration::invalidate(self, state, &snap);
+        merge_history::invalidate(self,state,&snap);
+        state.overlap_maps.retain(|m| self.meshes.get(&m.node).is_some_and(|mesh| m.matches(m.node, mesh)));
         self.undo_stack.push(snap);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
@@ -422,6 +490,7 @@ impl SceneStore {
 
     pub fn clear_history(&mut self, state: &mut AppStateSnapshot) {
         self.clear_smoothing_preview(state);
+        state.rebuild_preview = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.sync_history_flags(state);
@@ -457,6 +526,11 @@ impl SceneStore {
         self.sync_marker_roles(state);
         state.mesh_report = snap.mesh_report;
         state.mesh_report_node = snap.mesh_report_node;
+        state.parametric = snap.parametric;
+        state.merges = snap.merges;
+        state.cuts = snap.cuts;
+        overlap_storage::restore(self, state, snap.overlap_maps, false);
+        state.rebuild_preview = None;
         state.precision_history = snap.precision_history;
         state.feature_maps = snap.feature_maps;
         state.feature_meshes = snap.feature_meshes;
@@ -665,6 +739,20 @@ pub(crate) fn compute_planar_uvs(positions: &[[f32; 3]]) -> Vec<[f32; 2]> {
         .collect()
 }
 
+fn transform_markers(markers: &mut [DetectedMarker], pose: &Pose3) {
+    for m in markers {
+        let mp = pose.transform_point([
+            m.position_mm[0] as f64,
+            m.position_mm[1] as f64,
+            m.position_mm[2] as f64,
+        ]);
+        let mn =
+            pose.transform_normal([m.normal[0] as f64, m.normal[1] as f64, m.normal[2] as f64]);
+        m.position_mm = [mp[0] as f32, mp[1] as f32, mp[2] as f32];
+        m.normal = [mn[0] as f32, mn[1] as f32, mn[2] as f32];
+    }
+}
+
 pub(crate) fn apply_pose_to_node(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
@@ -695,17 +783,7 @@ pub(crate) fn apply_pose_to_node(
             let q = pose.transform_normal([n[0] as f64, n[1] as f64, n[2] as f64]);
             *n = [q[0] as f32, q[1] as f32, q[2] as f32];
         }
-        for m in &mut buf.markers {
-            let mp = pose.transform_point([
-                m.position_mm[0] as f64,
-                m.position_mm[1] as f64,
-                m.position_mm[2] as f64,
-            ]);
-            let mn =
-                pose.transform_normal([m.normal[0] as f64, m.normal[1] as f64, m.normal[2] as f64]);
-            m.position_mm = [mp[0] as f32, mp[1] as f32, mp[2] as f32];
-            m.normal = [mn[0] as f32, mn[1] as f32, mn[2] as f32];
-        }
+        transform_markers(&mut buf.markers, pose);
         buf.unchanged_prefix_len = 0;
         buf.revision += 1;
         if let Some(node) = state.scene.iter_mut().find(|n| n.id == target) {
@@ -930,6 +1008,292 @@ mod tests {
         .expect("center y succeeds");
         let p = store.clouds[&id].positions[0];
         assert!(p[0].abs() < 1e-4 && p[1].abs() < 1e-4 && p[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn revise_floor_cut_replays_later_steps() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let pts = vec![[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.]];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        store.retain_original(&mut state, id, true);
+        state.active_node = Some(id);
+        for plane_normal in [[1.,0.,0.],[0.,1.,0.]] {
+            handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::RemoveFloorPlane {
+                target:id, plane_normal, plane_d:0., distance_mm:0.1, remove_below:true,
+            }).unwrap();
+        }
+        assert_eq!(store.clouds[&id].positions, vec![pts[2]]);
+        let history = state.cuts[0].clone();
+        assert_eq!(history.steps.len(), 2);
+        let path = std::env::temp_dir().join(format!("cuts-{}.raptor-proj", std::process::id()));
+        for cmd in [scan_api::ProjectCmd::SaveProject(path.clone()), scan_api::ProjectCmd::OpenProject(path.clone())] {
+            if matches!(cmd, scan_api::ProjectCmd::OpenProject(_)) { state.cuts.clear(); }
+            handle_project_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        }
+        let _ = std::fs::remove_file(path);
+        assert_eq!(state.cuts[0].steps, history.steps);
+        handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::InvertSelection { target:id }).unwrap();
+        let history = state.cuts[0].clone();
+        assert_eq!(history.revision, store.clouds[&id].revision);
+        let mut step = history.steps[0].clone();
+        step.enabled = false;
+        let cmd = EditCmd::ReviseCut { epoch:state.project_epoch, history, index:0, step };
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd.clone()).unwrap();
+        assert_eq!(store.clouds[&id].positions, vec![pts[2], pts[3]]);
+        assert!(handle_edit_cmd(&mut store, &mut state, &mut events, cmd).is_err());
+        assert!(store.undo(&mut state, &mut events));
+        assert!(state.cuts[0].steps[0].enabled);
+        assert_eq!(store.clouds[&id].positions, vec![pts[2]]);
+    }
+
+    #[test]
+    fn auto_floor_uses_world_z_not_the_largest_wall_and_replays_locally() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let mut pts: Vec<_> = (0..100).map(|i| [(i%10) as f32, -3., (i/10) as f32]).collect();
+        let wall: Vec<_> = (0..140).map(|i| [20., -10. - (i%10) as f32, (i/10) as f32]).collect();
+        pts.extend_from_slice(&wall);
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts, Vec::new());
+        // World Z = 50 - local Y.
+        state.scene[0].transform = [[1.,0.,0.,0.],[0.,0.,-1.,0.],[0.,1.,0.,0.],[4.,5.,50.,1.]];
+        store.retain_original(&mut state, id, true);
+        handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::AutoRemoveFloor {
+            target: id, distance_mm: 0.2,
+        }).unwrap();
+        assert_eq!(store.clouds[&id].positions.len(), wall.len());
+        let history = state.cuts[0].clone();
+        let mut step = history.steps[0].clone();
+        assert_eq!(step.plane_normal, [0., -1., 0.]);
+        assert_eq!(step.plane_d, -3.);
+        step.remove_below = true;
+        handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::ReviseCut {
+            epoch: 0, history, index: 0, step,
+        }).unwrap();
+        assert_eq!(store.clouds[&id].positions, wall);
+    }
+
+    #[test]
+    fn scoped_floor_preserves_prior_cut_and_masks_only_removed_indices() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let pts = vec![[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [1.,0.,4.]];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        store.retain_original(&mut state, id, true);
+        state.active_node = Some(id);
+        for cmd in [EditCmd::RemoveFloorPlane { target:id, plane_normal:[1.,0.,0.], plane_d:0., distance_mm:0.1, remove_below:true },
+            EditCmd::SelectPoints {target:id, indices:vec![0,2], additive:false, deselect:false}] {
+            handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        }
+        let revision = store.clouds[&id].revision;
+        handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::OnSelection {
+            target:id, epoch:0, revision, command:Box::new(EditCmd::RemoveFloorPlane {
+                target:id, plane_normal:[0.,0.,1.], plane_d:0., distance_mm:0.1, remove_below:true,
+            }),
+        }).unwrap();
+        assert_eq!(store.clouds[&id].positions, pts[2..]);
+        let history = state.cuts[0].clone();
+        assert_eq!(history.steps.len(), 2);
+        assert_eq!(history.steps[1].original_ids.as_deref(), Some(&[1][..]));
+        let mut step = history.steps[0].clone();
+        step.enabled = false;
+        handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::ReviseCut {
+            epoch:0, history, index:0, step,
+        }).unwrap();
+        assert_eq!(store.clouds[&id].positions, vec![pts[0], pts[2], pts[3]]);
+    }
+
+    #[test]
+    fn revise_floor_cut_keeps_detected_plane_fixed() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let mut pts: Vec<_> = (0..100).map(|i| [(i%10) as f32, (i/10) as f32, 0.]).collect();
+        pts.push([1., 1., 4.]);
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        store.retain_original(&mut state, id, true);
+        handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::AutoRemoveFloor {
+            target: id, distance_mm: 0.2,
+        }).unwrap();
+        assert_eq!(store.clouds[&id].positions.len(), 1);
+        let history = state.cuts[0].clone();
+        let mut step = history.steps[0].clone();
+        assert!(!step.remove_below);
+        step.distance_mm = 5.;
+        let revise = |step| EditCmd::ReviseCut { epoch: 0, history: history.clone(), index: 0, step };
+        assert!(handle_edit_cmd(&mut store, &mut state, &mut events, revise(step.clone())).is_err());
+        assert_eq!(store.clouds[&id].positions.len(), 1);
+        step.enabled = false;
+        handle_edit_cmd(&mut store, &mut state, &mut events, revise(step)).unwrap();
+        assert_eq!(store.clouds[&id].positions, pts);
+    }
+
+    #[test]
+    fn revise_floor_cut_keeps_mask_bound_to_original_indices() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let pts = vec![[0.,0.,0.], [1.,0.,0.], [1.,0.,0.], [2.,0.,0.]];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        Arc::make_mut(store.clouds.get_mut(&id).unwrap()).quality = Some(vec![0.1,0.2,0.3,0.4]);
+        store.retain_original(&mut state, id, true);
+        state.active_node = Some(id);
+        for cmd in [EditCmd::RemoveFloorPlane { target:id, plane_normal:[1.,0.,0.], plane_d:0., distance_mm:0.1, remove_below:true },
+            EditCmd::SelectPoints {target:id, indices:vec![1], additive:false, deselect:false}, EditCmd::DeleteSelectedPoints] {
+            handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        }
+        assert_eq!(state.cuts.len(), 1);
+        assert_eq!(state.cuts[0].steps.len(), 2);
+        let path = std::env::temp_dir().join(format!("mask-cuts-{}.raptor-proj", std::process::id()));
+        handle_project_cmd(&mut store, &mut state, &mut events, scan_api::ProjectCmd::SaveProject(path.clone())).unwrap();
+        state.cuts.clear();
+        handle_project_cmd(&mut store, &mut state, &mut events, scan_api::ProjectCmd::OpenProject(path.clone())).unwrap();
+        let _ = std::fs::remove_file(path);
+        for index in 0..2 {
+            let history = state.cuts[0].clone();
+            let mut step = history.steps[index].clone();
+            step.enabled = false;
+            let cmd = EditCmd::ReviseCut { epoch:state.project_epoch, history, index, step };
+            handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+            if index == 0 {
+                assert_eq!(store.clouds[&id].quality.as_deref(), Some(&[0.1,0.2,0.4][..]));
+            }
+        }
+        assert_eq!(store.clouds[&id].positions, pts);
+    }
+
+    #[test]
+    fn revise_floor_cut_recomputes_quality_on_restored_points() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let pts = vec![[0.,0.,0.], [0.,1.,0.], [1.,0.,0.], [2.,0.,0.]];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        Arc::make_mut(store.clouds.get_mut(&id).unwrap()).quality = Some(vec![0.1,0.9,0.3,0.8]);
+        store.retain_original(&mut state, id, true);
+        for cmd in [EditCmd::RemoveFloorPlane { target:id, plane_normal:[1.,0.,0.], plane_d:0., distance_mm:0.1, remove_below:true },
+            EditCmd::RemoveLowQualityPoints {target:id,min_quality:0.5}] {
+            handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        }
+        assert_eq!(store.clouds[&id].positions, vec![pts[3]]);
+        assert_eq!(state.cuts.len(), 1);
+        let path = std::env::temp_dir().join(format!("quality-cuts-{}.raptor-proj", std::process::id()));
+        handle_project_cmd(&mut store, &mut state, &mut events, scan_api::ProjectCmd::SaveProject(path.clone())).unwrap();
+        state.cuts.clear();
+        handle_project_cmd(&mut store, &mut state, &mut events, scan_api::ProjectCmd::OpenProject(path.clone())).unwrap();
+        let _ = std::fs::remove_file(path);
+        let history = state.cuts[0].clone();
+        assert_eq!(history.steps.len(), 2);
+        let mut step = history.steps[0].clone();
+        step.enabled = false;
+        let cmd = EditCmd::ReviseCut { epoch:state.project_epoch, history, index:0, step };
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        assert_eq!(store.clouds[&id].positions, vec![pts[1],pts[3]]);
+    }
+
+    #[test]
+    fn revise_floor_cut_filters_roundtrip_with_mask_and_support() {
+        use scan_api::CloudFilterKind;
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let mut pts: Vec<_> = (0..100).map(|i| [(i%10) as f32, (i/10) as f32, 0.]).collect();
+        pts.extend([[50.,50.,0.], [80.,80.,0.]]);
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        let mut q = vec![0.1; pts.len()];
+        q[101] = 0.9;
+        Arc::make_mut(store.clouds.get_mut(&id).unwrap()).quality = Some(q);
+        store.retain_original(&mut state, id, true);
+        state.active_node = Some(id);
+        for cmd in [EditCmd::SelectPoints {target:id, indices:vec![0], additive:false, deselect:false},
+            EditCmd::DeleteSelectedPoints, EditCmd::RemoveOutliers {target:id,std_ratio:1.0},
+            EditCmd::RemoveIsolatedComponents {target:id,min_ratio:0.1}] {
+            handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        }
+        assert_eq!(store.clouds[&id].positions, pts[1..100]);
+        let mut records = vec![];
+        cuts::append(&mut records, &state, &store).unwrap();
+        let decoded = cuts::take(&mut records).unwrap();
+        cuts::restore(&store, &mut state, decoded);
+        let history = state.cuts[0].clone();
+        assert_eq!(history.steps.len(), 3);
+        assert_eq!(history.steps[1].filter, Some((CloudFilterKind::Outliers, 1.)));
+        let mut step = history.steps[2].clone();
+        step.filter = Some((CloudFilterKind::Islands, 0.01));
+        let cmd = EditCmd::ReviseCut { epoch:state.project_epoch, history, index:2, step };
+        handle_edit_cmd(&mut store, &mut state, &mut events, cmd).unwrap();
+        let result = &store.clouds[&id].positions;
+        assert_eq!(result.len(), 100);
+        assert_eq!(result.last(), Some(&pts[101]));
+        assert!(!result.contains(&pts[100]));
+    }
+
+    #[test]
+    fn revise_floor_cut_selection_filter_stays_on_original_domain() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let pts = vec![[0.,0.,0.], [1.,0.,0.], [1.,0.,0.], [2.,0.,0.]];
+        let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+        Arc::make_mut(store.clouds.get_mut(&id).unwrap()).quality = Some(vec![0.1,0.2,0.3,0.8]);
+        store.retain_original(&mut state, id, true);
+        state.active_node = Some(id);
+        for cmd in [EditCmd::RemoveFloorPlane {target:id,plane_normal:[1.,0.,0.],plane_d:0.,distance_mm:0.1,remove_below:true},
+            EditCmd::SelectPoints {target:id,indices:vec![1,2],additive:false,deselect:false}] {
+            handle_edit_cmd(&mut store,&mut state,&mut events,cmd).unwrap();
+        }
+        let cmd=EditCmd::OnSelection { target:id,epoch:state.project_epoch,revision:store.clouds[&id].revision,
+            command:Box::new(EditCmd::RemoveLowQualityPoints {target:id,min_quality:0.5}) };
+        handle_edit_cmd(&mut store,&mut state,&mut events,cmd).unwrap();
+        assert_eq!(store.clouds[&id].quality.as_deref(),Some(&[0.2,0.8][..]));
+        assert_eq!(state.cuts.len(),1);
+        let mut records=vec![];
+        cuts::append(&mut records,&state,&store).unwrap();
+        let decoded=cuts::take(&mut records).unwrap();
+        cuts::restore(&store,&mut state,decoded);
+        for index in 0..2 {
+            let history=state.cuts[0].clone();
+            let mut step=history.steps[index].clone();
+            if index==0 {step.enabled=false;} else {step.filter=Some((scan_api::CloudFilterKind::Quality,0.9));}
+            let cmd=EditCmd::ReviseCut {epoch:state.project_epoch,history,index,step};
+            handle_edit_cmd(&mut store,&mut state,&mut events,cmd).unwrap();
+            let expected:&[f32]=if index==0 {&[0.1,0.2,0.8]} else {&[0.1,0.2]};
+            assert_eq!(store.clouds[&id].quality.as_deref(),Some(expected));
+        }
+    }
+
+    #[test]
+    fn revise_floor_cut_local_neighbours_ignore_unselected_cluster() {
+        use scan_api::CloudFilterKind;
+        for kind in [CloudFilterKind::Islands, CloudFilterKind::Outliers] {
+            let mut store = SceneStore::new();
+            let mut state = AppStateSnapshot::default();
+            let mut events = Vec::new();
+            let mut pts: Vec<_> = (0..100).map(|i| [(i%10) as f32, (i/10) as f32, 0.]).collect();
+            pts.extend([[50.,50.,0.]; 101]);
+            let id = make_cloud_node(&mut store, &mut state, "Scan", pts.clone(), Vec::new());
+            store.retain_original(&mut state, id, true);
+            state.active_node = Some(id);
+            let select = EditCmd::SelectPoints {target:id,indices:(0..101).collect(),additive:false,deselect:false};
+            handle_edit_cmd(&mut store,&mut state,&mut events,select).unwrap();
+            let command = if kind == CloudFilterKind::Islands {
+                EditCmd::RemoveIsolatedComponents { target:id,min_ratio:0.1 }
+            } else { EditCmd::RemoveOutliers {target:id,std_ratio:1.} };
+            let cmd=EditCmd::OnSelection { target:id,epoch:state.project_epoch,revision:store.clouds[&id].revision,command:Box::new(command) };
+            handle_edit_cmd(&mut store,&mut state,&mut events,cmd).unwrap();
+            assert_eq!(store.clouds[&id].positions.len(),200);
+            for enabled in [false,true] {
+                let history=state.cuts[0].clone();
+                let mut step=history.steps[0].clone();
+                step.enabled=enabled;
+                let cmd=EditCmd::ReviseCut {epoch:state.project_epoch,history,index:0,step};
+                handle_edit_cmd(&mut store,&mut state,&mut events,cmd).unwrap();
+                assert_eq!(store.clouds[&id].positions.len(),if enabled {200} else {201});
+            }
+        }
     }
 
     #[test]

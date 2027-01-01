@@ -4,9 +4,9 @@ use crate::panels::mesh::variants::tests::{click, configured_panel, fixture, fra
 use scan_api::*;
 use scan_compute::OrbitCamera;
 
-struct ScriptedBackend {
-    state: AppStateSnapshot,
-    mesh: MeshBuffer,
+pub(super) struct ScriptedBackend {
+    pub(super) state: AppStateSnapshot,
+    pub(super) mesh: MeshBuffer,
 }
 impl ScannerBackend for ScriptedBackend {
     fn tick(&mut self, _: f32) {}
@@ -83,6 +83,34 @@ fn viewport_frame(
 }
 
 #[test]
+fn overlap_legend_requires_visible_active_original_mesh_and_current_project() {
+    let mut snap = fixture();
+    let i = snap.scene.iter().position(|n| n.kind == SceneNodeKind::Mesh).unwrap();
+    let node = snap.scene[i].id;
+    snap.scene[i].visible = true;
+    snap.active_node = Some(node);
+    let mesh = std::sync::Arc::new(MeshBuffer::default());
+    snap.overlap_maps.push(OverlapMap {
+        seam: None,
+        replayable: true,
+        source_revision: 0,
+        node, source: SceneNodeId(7), epoch: snap.project_epoch,
+        mesh: std::sync::Arc::downgrade(&mesh), revision: 0,
+        tolerance_mm: 0.25, counts: [5, 6, 7], classes: Default::default(),
+    });
+    let visible = |s: &AppStateSnapshot| toolbar::visible_overlap(s, |_| Some(mesh.as_ref())).is_some();
+    assert!(visible(&snap));
+    snap.active_node = None;
+    assert!(!visible(&snap));
+    snap.active_node = Some(node);
+    snap.scene[i].visible = false;
+    assert!(!visible(&snap));
+    snap.scene[i].visible = true;
+    snap.project_epoch += 1;
+    assert!(!visible(&snap));
+}
+
+#[test]
 fn quality_view_fallback_preserves_preview_and_deviation_modes() {
     let prefs = crate::preferences::Preferences::default();
     let split = crate::interaction::SplitAlignState::default();
@@ -122,6 +150,7 @@ fn native_variant_frames_preserve_every_nontrivial_camera_field_and_manual_contr
         orientation: [0.5, -0.5, 0.5, 0.5],
         distance: 731.125,
         fov_y_rad: 0.63,
+        orthographic: false,
         near: 0.17,
         far: 23456.0,
     };

@@ -38,12 +38,16 @@ pub(super) fn checked_fill(
     limit: f32,
     curved: bool,
 ) -> Result<usize, &'static str> {
+    let checkpoint = || crate::worker::job_checkpoint().map_err(|_| "cancelled");
+    checkpoint()?;
     let rims = boundary_rims(positions, tris, quads);
+    checkpoint()?;
     if !rims.iter().any(|r| r.perimeter_mm <= f64::from(limit)) {
         return Ok(0);
     }
     let normals = scan_geom::recompute_normals_mixed(positions, tris, quads);
     // Only faces incident to a rim can conflict with its new diagonals.
+    checkpoint()?;
     let mut owner = vec![usize::MAX; positions.len()];
     for (i, rim) in rims.iter().enumerate() {
         for &v in &rim.vertices { owner[v as usize] = i; }
@@ -56,8 +60,16 @@ pub(super) fn checked_fill(
         for v in q { if let Some(a) = adjacent.get_mut(owner[v as usize]) { a.1.push(q); } }
     }
     let (vertices, faces) = (positions.len(), tris.len());
+    // Discard any appended fan vertices and triangles on cancellation.
+    let rollback_if_cancelled = |positions: &mut Vec<[f32; 3]>, tris: &mut Vec<[u32; 3]>| {
+        checkpoint().inspect_err(|_| {
+            positions.truncate(vertices);
+            tris.truncate(faces);
+        })
+    };
     let mut patches = Vec::new();
     for (rim, (local_tris, local_quads)) in rims.iter().zip(adjacent) {
+        rollback_if_cancelled(positions, tris)?;
         if rim.perimeter_mm > f64::from(limit) { continue; }
         let Ok(patch) = preview(positions, &normals, rim, if curved { 1. } else { 0. })
             .or_else(|e| if curved { preview(positions, &normals, rim, 0.) } else { Err(e) })
@@ -86,8 +98,10 @@ pub(super) fn checked_fill(
         tris.extend(patch.triangles);
         patches.push((start..tris.len() - faces, center_id));
     }
+    rollback_if_cancelled(positions, tris)?;
     if patches.is_empty() { return Err("exterior, incompatible or ambiguous rims"); }
     let bad = conflicts(positions, &tris[..faces], quads, &tris[faces..]);
+    rollback_if_cancelled(positions, tris)?;
     if !bad.contains(&true) { return Ok(patches.len()); }
     // Drop whole colliding patches, then reindex any surviving fan centers.
     let pending = tris.split_off(faces);

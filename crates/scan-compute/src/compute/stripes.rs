@@ -1,5 +1,7 @@
 //! Modular laser stripe sub-pixel peak extraction stage (Vulkan + CPU reference).
 
+pub mod precision;
+
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -207,6 +209,130 @@ impl StripeExtractor for VulkanStripeExtractor {
     }
 }
 
+#[inline]
+fn local_background(px: impl Fn(usize) -> u32, i: usize, last: usize) -> u32 {
+    let left = px(i.saturating_sub(5))
+        .min(px(i.saturating_sub(9)))
+        .min(px(i.saturating_sub(13)));
+    let right = px((i + 5).min(last))
+        .min(px((i + 9).min(last)))
+        .min(px((i + 13).min(last)));
+    left.max(right)
+}
+
+pub(super) fn refine_ir1_10bit<const PROFILE: bool>(
+    rows: &mut [Vec<VerticalStripePeak>],
+    gray: &[u8],
+    low2: &[u8],
+    width: u32,
+    height: u32,
+    cfg: &StripeConfig,
+) -> Result<(), String> {
+    let w = width as usize;
+    if w == 0
+        || !w.is_multiple_of(4)
+        || height == 0
+        || cfg.row_stride == 0
+        || w.checked_mul(height as usize) != Some(gray.len())
+        || low2.len() != gray.len() / 4
+    {
+        return Err("invalid IR1 gray or packed low-bit dimensions".into());
+    }
+    if cfg.orientation == StripeOrientation::Horizontal {
+        return Ok(());
+    }
+    // CrossGrid appends the horizontal pass after the vertical rows.
+    for peaks in rows
+        .iter_mut()
+        .take(height.div_ceil(cfg.row_stride) as usize)
+    {
+        for peak in peaks {
+            let col = peak.subpixel_col;
+            if peak.row >= height || !(0.0..width as f64).contains(&col) {
+                continue;
+            }
+            let base = peak.row as usize * w;
+            let px = |x: usize| u32::from(gray[base + x]);
+            let bg = |x| local_background(px, x, w - 1);
+            let threshold = |x| {
+                bg(x)
+                    .saturating_add(cfg.threshold_offset)
+                    .max(cfg.threshold_min)
+            };
+            let inside = |x| px(x) >= threshold(x);
+            // A centroid is inside its run. A singleton may be pulled onto
+            // either sub-threshold shoulder, so try both bracketing pixels.
+            let mut start = col.floor() as usize;
+            if !inside(start) {
+                start = col.ceil() as usize;
+                if start >= w || !inside(start) {
+                    continue;
+                }
+            }
+            while start > 0 && inside(start - 1) {
+                start -= 1;
+            }
+            let mut end = start + 1;
+            while end < w && inside(end) {
+                end += 1;
+            }
+            if PROFILE {
+                // Keep detector identity and support. Compute contrast in native DN,
+                // including the fractional pedestal and unsaturated shoulders.
+                let raw = |x: usize| {
+                    let bits = (low2[(base + x) / 4] >> (6 - 2 * (x % 4))) & 3;
+                    (px(x) << 2) | u32::from(bits)
+                };
+                let mut mass = 0u64;
+                let mut moment = 0u64;
+                for x in start.saturating_sub(1)..=end.min(w - 1) {
+                    let center = x.clamp(start, end - 1);
+                    let pedestal = local_background(raw, center, w - 1);
+                    let floor = if end == start + 1 {
+                        pedestal
+                    } else {
+                        pedestal
+                            .saturating_add(cfg.threshold_offset.saturating_mul(4))
+                            .max(cfg.threshold_min.saturating_mul(4))
+                            .saturating_sub(4)
+                    };
+                    let weight = u64::from(raw(x).saturating_sub(floor));
+                    mass += weight;
+                    moment += weight * x as u64;
+                }
+                if mass != 0 {
+                    peak.subpixel_col = moment as f64 / mass as f64;
+                }
+                continue;
+            }
+            let mut sum = 0.0;
+            let mut moment = 0.0;
+            let mut add = |x: usize, weight: u32| {
+                let bits = (low2[(base + x) / 4] >> (6 - 2 * (x % 4))) & 3;
+                let weight = f64::from(weight) + (f64::from(bits) - 1.5) / 4.0;
+                sum += weight;
+                moment += weight * x as f64;
+            };
+            if end == start + 1 {
+                let background = bg(start);
+                for x in start.saturating_sub(1)..=(start + 1).min(w - 1) {
+                    if x == start || px(x) > background {
+                        add(x, px(x) - background);
+                    }
+                }
+            } else {
+                for x in start..end {
+                    add(x, px(x) - threshold(x) + 1);
+                }
+            }
+            if sum > 0.0 {
+                peak.subpixel_col = moment / sum;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deterministic CPU reference stripe extractor.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuStripeExtractor;
@@ -235,15 +361,7 @@ impl CpuStripeExtractor {
                     gray[outer * w + i] as u32
                 }
             };
-            let local_bg = |i: usize| -> u32 {
-                let left_v = px(i.saturating_sub(5))
-                    .min(px(i.saturating_sub(9)))
-                    .min(px(i.saturating_sub(13)));
-                let right_v = px((i + 5).min(max_i))
-                    .min(px((i + 9).min(max_i)))
-                    .min(px((i + 13).min(max_i)));
-                left_v.max(right_v)
-            };
+            let local_bg = |i| local_background(px, i, max_i);
             let mut peaks = Vec::new();
             let mut inner = 0usize;
             while inner < inner_limit {

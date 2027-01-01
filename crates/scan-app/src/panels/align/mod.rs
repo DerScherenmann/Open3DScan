@@ -1,5 +1,5 @@
 //! Alignment workflow panel hosting two dedicated tools:
-//! - [`coord_system`]: Align scan/mesh into world CAD coordinate system (X-Z plane, Y axis centered)
+//! - [`coord_system`]: Align scan/mesh into world CAD coordinate system (X-Y plane, Z axis centered)
 //! - [`multi_scan`]: Split-screen marker/point-pair alignment, auto ICP/marker registration, and merge
 
 mod coord_system;

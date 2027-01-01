@@ -1,5 +1,7 @@
 //! Minimal zero-dependency Linux V4L2 mmap camera capture for CR-Scan Raptor streams.
 
+mod metadata;
+
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -143,6 +145,8 @@ pub struct StreamFormat {
 pub struct CapturedFrame {
     pub format: StreamFormat,
     pub sequence: u32,
+    /// Unscaled device PTS, only from UVCH metadata with this kernel sequence.
+    pub uvc_pts: Option<u32>,
     /// Kernel V4L2 timestamp, NOT a known device exposure clock.
     pub timestamp_us: i64,
     /// CLOCK_MONOTONIC sampled immediately after DQBUF, before copy/decode.
@@ -153,12 +157,32 @@ pub struct CapturedFrame {
 
 pub struct V4l2Camera {
     file: File,
+    raptor_metadata: bool,
 }
 
+fn repoll_dequeue(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock)
+}
+
+const O_NONBLOCK: i32 = 0o4000; // Linux x86_64/aarch64
+
 impl V4l2Camera {
+    /// Opt in for continuous capture only. No device access until streaming.
+    pub(crate) fn enable_raptor_metadata(&mut self) {
+        self.raptor_metadata = true;
+    }
+
+    // poll readiness can go stale. Live Stop must never join a blocking DQBUF.
+    // Leave synchronous capture_frames and control descriptors blocking.
+    pub(crate) fn open_streaming(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new().read(true).write(true).custom_flags(O_NONBLOCK).open(path)?;
+        Ok(Self { file, raptor_metadata: false })
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        Ok(Self { file })
+        Ok(Self { file, raptor_metadata: false })
     }
 
     pub fn set_ctrl(&self, id: u32, value: i32) -> io::Result<()> {
@@ -298,6 +322,7 @@ impl V4l2Camera {
             frames.push(CapturedFrame {
                 format,
                 sequence: buf.sequence,
+                uvc_pts: None,
                 timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
                 host_receipt_us: crate::traits::monotonic_us(),
                 transport_flags: buf.flags,
@@ -338,6 +363,21 @@ impl V4l2Camera {
         &self,
         stop: &std::sync::atomic::AtomicBool,
         mut on_frame: impl FnMut(CapturedFrame),
+    ) -> io::Result<()> {
+        self.stream_recycling(stop, |frame| {
+            on_frame(CapturedFrame {
+                data: std::mem::take(&mut frame.data),
+                ..*frame
+            });
+        })
+    }
+
+    /// The callback may take the payload. Otherwise reuse its allocation for
+    /// the next DQBUF. No mmap reference survives QBUF or crosses threads.
+    pub(crate) fn stream_recycling(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        mut on_frame: impl FnMut(&mut CapturedFrame),
     ) -> io::Result<()> {
         use std::sync::atomic::Ordering;
 
@@ -384,6 +424,11 @@ impl V4l2Camera {
             }
         }
 
+        let mut companion = if self.raptor_metadata && !stop.load(Ordering::Relaxed) {
+            metadata::Companion::start(&self.file)
+        } else {
+            None
+        };
         let mut stream_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         if unsafe { ioctl(fd, VIDIOC_STREAMON, &mut stream_type) } < 0 {
             cleanup_mmap(&mappings);
@@ -391,6 +436,7 @@ impl V4l2Camera {
         }
 
         let mut result = Ok(());
+        let mut scratch = Vec::new();
         let mut last_frame = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if last_frame.elapsed() > std::time::Duration::from_secs(3) {
@@ -425,7 +471,11 @@ impl V4l2Camera {
             }
             let mut buf = zero_v4l2_buffer(0);
             if unsafe { ioctl(fd, VIDIOC_DQBUF, &mut buf) } < 0 {
-                result = Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if repoll_dequeue(&error) && pfd.revents & POLLIN != 0 {
+                    continue;
+                }
+                result = Err(error);
                 break;
             }
             let host_receipt_us = crate::traits::monotonic_us();
@@ -447,23 +497,36 @@ impl V4l2Camera {
                 CapturedFrame {
                     format,
                     sequence: buf.sequence,
+                    uvc_pts: match companion.as_mut().map(|queue| queue.pts(&buf)) {
+                        Some(Ok(pts)) => pts,
+                        Some(Err(_)) => {
+                            companion = None;
+                            None
+                        }
+                        None => None,
+                    },
                     timestamp_us: buf.tv_sec * 1_000_000 + buf.tv_usec,
                     host_receipt_us,
                     transport_flags: buf.flags,
-                    data: slice.to_vec(),
+                    data: copy_wire(&mut scratch, slice),
                 }
             });
             // Return the kernel mmap buffer to uvcvideo immediately before invoking `on_frame`.
             if unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
                 result = Err(io::Error::last_os_error());
                 // QBUF failure must not discard a payload already received.
-                if let Some(frame) = captured {
-                    on_frame(frame);
+                if let Some(mut frame) = captured {
+                    on_frame(&mut frame);
                 }
                 break;
             }
-            if let Some(frame) = captured {
-                on_frame(frame);
+            if let Some(mut frame) = captured {
+                on_frame(&mut frame);
+                if frame.data.capacity() > scratch.capacity()
+                    && frame.data.capacity() <= 4 * 1024 * 1024
+                {
+                    scratch = frame.data;
+                }
             }
         }
 
@@ -471,6 +534,19 @@ impl V4l2Camera {
         cleanup_mmap(&mappings);
         result
     }
+}
+
+// Do not transfer a large allocation to a tiny error record. Reserve exactly
+// on growth so a variable-size MJPG stream cannot double the retained bytes.
+fn copy_wire(scratch: &mut Vec<u8>, wire: &[u8]) -> Vec<u8> {
+    if scratch.capacity() > wire.len().saturating_mul(2) {
+        return wire.to_vec();
+    }
+    let mut data = std::mem::take(scratch);
+    data.clear();
+    data.reserve_exact(wire.len());
+    data.extend_from_slice(wire);
+    data
 }
 
 // A driver error marks this frame unusable, not the stream. Never access a
@@ -511,6 +587,37 @@ fn zero_v4l2_buffer(index: u32) -> V4l2Buffer {
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn live_dequeue_repolls_transient_errors_but_not_disconnects() {
+        let camera = V4l2Camera::open_streaming(Path::new("/dev/null")).unwrap();
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", camera.file.as_raw_fd())).unwrap();
+        let flags = info.lines().find_map(|s| s.strip_prefix("flags:")).unwrap();
+        assert_ne!(u32::from_str_radix(flags.trim(), 8).unwrap() & 0o4000, 0);
+        for code in [4, 11] {
+            assert!(repoll_dequeue(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [5, 19] {
+            assert!(!repoll_dequeue(&io::Error::from_raw_os_error(code)));
+        }
+    }
+
+    #[test]
+    fn camera_scratch_reuses_one_buffer_without_stale_bytes() {
+        let mut scratch = Vec::new();
+        let first = copy_wire(&mut scratch, &[9; 1024]);
+        let ptr = first.as_ptr();
+        scratch = first;
+        let next = copy_wire(&mut scratch, &[3; 900]);
+        assert_eq!(next.as_ptr(), ptr);
+        assert_eq!(next, [3; 900]);
+        // A retained archive original cannot be modified by the next dequeue.
+        let third = copy_wire(&mut scratch, &[7; 900]);
+        assert_ne!(third.as_ptr(), next.as_ptr());
+        assert_eq!(next, [3; 900]);
+        scratch = third;
+        assert_eq!(copy_wire(&mut scratch, &[]).capacity(), 0);
+    }
 
     #[test]
     fn original_flagged_and_empty_frames_reach_recorder_but_oversized_remain_fatal() {

@@ -273,9 +273,6 @@ impl RaptorStudioApp {
             });
         self.edit_favorites(ui.ctx());
         if let Some(stage) = next {
-            if self.wizard.open || self.benchmark_panel.open {
-                self.close_focused_workspace();
-            }
             self.set_stage(stage, s, commands);
         }
         if let Some(t) = action {
@@ -303,7 +300,15 @@ impl RaptorStudioApp {
         let workflow = groups(self.stage)
             .iter()
             .filter(|group| section.is_none_or(|id| group.1.contains(&id)))
-            .map(|group| (self.text(group.0), group.contents(&visible)))
+            .map(|group| {
+                let (mut tiles, mut items) = group.contents(&visible);
+                if self.stage == WorkflowStage::Scan && capture_active(s) {
+                    let live = |t: &Tool| matches!(t, Tool::Exposure | Tool::ScanDiagnostics);
+                    tiles.retain(live);
+                    items.retain(live);
+                }
+                (self.text(group.0), (tiles, items))
+            })
             .collect::<Vec<_>>();
         let workflow_width = workflow
             .iter()
@@ -507,7 +512,8 @@ impl RaptorStudioApp {
                         self.interaction.single_pick_mode == SinglePickMode::CoordThreePoint
                     }
                     Tool::BoxPick => matches!(s.selection_tool, SelectionTool::Box),
-                    Tool::Lasso => matches!(s.selection_tool, SelectionTool::Lasso),
+                    Tool::ConnectedBody => s.selection_tool == SelectionTool::ConnectedBody,
+            Tool::Lasso => matches!(s.selection_tool, SelectionTool::Lasso),
                     Tool::Brush => matches!(s.selection_tool, SelectionTool::Brush { .. }),
                     Tool::UV => s.shading_mode == ShadingMode::Textured,
                     Tool::Matcap => s.shading_mode == ShadingMode::Matcap,

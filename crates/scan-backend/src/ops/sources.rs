@@ -171,12 +171,41 @@ pub(crate) fn sample_sources(sources: &[TsdfSource], p: [f32; 3]) -> Option<f32>
         .min_by(|a, b| a.abs().total_cmp(&b.abs()))
 }
 
+/// Nested merges may carry an original twice. Never count that as extra evidence.
+pub(super) fn independent_fields(fields: &[TsdfSource]) -> usize {
+    if ArchiveInput::classify(fields).is_none() {
+        return 0;
+    }
+    let mut origins = HashSet::new();
+    let mut volumes = HashSet::new();
+    for field in fields.iter().filter(|s| !s.support.is_empty()) {
+        let origin = field.smoothing.map_or(field.origin, |s| s.parent_origin);
+        if !origins.insert(origin) || !volumes.insert(Arc::as_ptr(&field.volume)) {
+            return 0;
+        }
+    }
+    origins.len()
+}
+
 pub(crate) fn extract_sources(
     sources: &[TsdfSource],
     goals: &scan_api::MeshGoals,
     topology: scan_slam::MeshTopology,
     method: Option<scan_api::ReconstructionMethod>,
 ) -> (TsdfMesh, f32) {
+    let (mesh, pitch, _) = extract_with_policy(sources, goals, topology, method, None, None);
+    (mesh, pitch)
+}
+
+pub(super) fn extract_with_policy(
+    sources: &[TsdfSource],
+    goals: &scan_api::MeshGoals,
+    topology: scan_slam::MeshTopology,
+    method: Option<scan_api::ReconstructionMethod>,
+    tolerance: Option<f32>,
+    local: Option<&dyn Fn([f32; 3]) -> Option<([f32; 3], f32)>>,
+) -> (TsdfMesh, f32, scan_slam::tsdf::OverlapStats) {
+    let mut report = scan_slam::tsdf::OverlapStats::default();
     // Lock each original once: nested merges can reference the same Arc twice.
     let mut volumes = Vec::new();
     let mut lookup = HashMap::new();
@@ -197,7 +226,7 @@ pub(crate) fn extract_sources(
         .fold(f32::INFINITY, f32::min);
     let active: Vec<_> = sources.iter().filter(|s| !s.support.is_empty()).collect();
     if active.is_empty() {
-        return (TsdfMesh::default(), voxel);
+        return (TsdfMesh::default(), voxel, report);
     }
     let masks: Vec<_> = active
         .iter()
@@ -225,7 +254,7 @@ pub(crate) fn extract_sources(
     let options = scan_slam::ExtractOptions {
         min_weight: recipe.min_weight,
         min_obs_frames: recipe.min_obs_frames,
-        min_component_faces: 24,
+        min_component_faces: 0,
         topology,
         method,
         edit_mask: None,
@@ -247,10 +276,55 @@ pub(crate) fn extract_sources(
     } else {
         // One derived extraction grid from original signed fields, NOT extracted
         // cloud points or concatenated overlapping sheets. Originals stay intact.
-        TsdfVolume::resample_sources(&refs, voxel).extract_mesh_opts(&options)
+        if let Some(mm) = tolerance {
+            let (field, stats) = if let Some(lookup) = local {
+                TsdfVolume::quality_sources_local(&refs, voxel, mm, lookup)
+            } else {
+                TsdfVolume::quality_sources(&refs, voxel, mm)
+            };
+            report = stats;
+            field.extract_mesh_opts(&options)
+        } else {
+            TsdfVolume::resample_sources(&refs, voxel).extract_mesh_opts(&options)
+        }
     };
     weld_coincident(&mut out);
-    (out, voxel)
+    (out, voxel, report)
+}
+
+/// The voxel mask retains a halo for reconstruction. Apply the same deleted-owner
+/// veto as journal replay before any repair can bridge a narrow cut.
+pub(super) fn clip_scan(
+    mesh: &mut TsdfMesh,
+    base: &TsdfSource,
+    timeline: &crate::timeline::Timeline,
+) -> Result<(), String> {
+    let original = super::fusion::scan_surface(timeline, base)?;
+    let inverse = base.pose.inverse();
+    let mut local = PointCloudBuffer {
+        positions: mesh
+            .vertices
+            .iter()
+            .map(|p| inverse.transform_point(p.map(f64::from)).map(|x| x as f32))
+            .collect(),
+        point_spacing_mm: timeline.voxel,
+        ..Default::default()
+    };
+    if let Some(indices) = crate::live::history::transfer_edits(
+        &mut local,
+        original,
+        &base.support,
+        timeline.voxel,
+    )? {
+        let mut keep = vec![false; mesh.vertices.len()];
+        for i in indices {
+            keep[i] = true;
+        }
+        mesh.indices.retain(|f| f.iter().all(|&i| keep[i as usize]));
+        mesh.quads.retain(|f| f.iter().all(|&i| keep[i as usize]));
+        compact_vertices(mesh, &mut vec![0; keep.len()]);
+    }
+    Ok(())
 }
 
 pub(super) fn weld_coincident(mesh: &mut TsdfMesh) {

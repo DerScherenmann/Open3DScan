@@ -17,7 +17,7 @@ fn read_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn read_f32(b: &[u8], off: usize) -> f64 {
+pub(crate) fn read_f32(b: &[u8], off: usize) -> f64 {
     f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as f64
 }
 

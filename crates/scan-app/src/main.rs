@@ -4,6 +4,7 @@ pub mod interaction;
 mod launch;
 mod single_instance;
 mod hole_tool;
+mod paint;
 pub mod panels;
 mod preferences;
 mod controls;

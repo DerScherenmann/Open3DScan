@@ -3,12 +3,14 @@
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::worker::job_checkpoint;
 use crate::mesh_job::{MeshJobError, MeshJobOutcome, MeshJobRunner};
 #[path = "variant_codec.rs"]
 pub(super) mod archive_codec;
 #[path = "mesh_safety.rs"]
 mod safety;
 mod components;
+mod quality_merge;
 mod holes;
 pub(super) mod fusion;
 #[cfg(test)]
@@ -385,6 +387,7 @@ pub(crate) fn dispatch_mesh_job(
         MeshCmd::FeatureMesh { recipe, project_epoch } => {
             offline(project_epoch)?;
             let cloud = store.clouds.get(&recipe.source).ok_or("Quellwolke fehlt")?;
+            job_checkpoint()?;
             features = Some(super::features::Plan::new(state,cloud,recipe)?);
             MeshCmd::GoalMesh { source: recipe.source, goals: scan_api::MeshGoals::METROLOGY,
                 topology: Some(scan_api::MeshOutputTopology::Triangles), method: Some(scan_api::ReconstructionMethod::SurfaceNets) }
@@ -404,6 +407,7 @@ pub(crate) fn dispatch_mesh_job(
             return Err("Präzision: Projekt gewechselt oder Scan aktiv".into());
         }
         if action == PrecisionAction::Preview { state.precision_preview = None; }
+        job_checkpoint()?;
         let wall = super::precision::fit(store, state, recipe)?;
         if action == PrecisionAction::Preview {
             state.precision_preview = Some(wall.preview);
@@ -423,6 +427,14 @@ pub(crate) fn dispatch_mesh_job(
         MeshCmd::GoalMesh { source, goals: recipe.goals, topology: Some(recipe.topology), method: Some(recipe.method) }
     } else { cmd };
     match cmd {
+        MeshCmd::Rebuild { project_epoch, expected, draft, action } => {
+            offline(project_epoch)?;
+            return super::parametric::rebuild(store, state, events, *expected, *draft, action);
+        }
+        MeshCmd::QualityMerge { source, tolerance_mm, seam } => {
+            offline(state.project_epoch)?;
+            return quality_merge::run(store, state, events, source, tolerance_mm, seam);
+        }
         MeshCmd::CancelJob => return Err("No mesh job running".into()),
         MeshCmd::FusionCancel => super::fusion::cancel(store, state),
         MeshCmd::FusionPreview(r, stop) => return super::fusion::preview(store, state, r, stop),
@@ -578,6 +590,7 @@ pub(crate) fn dispatch_mesh_job(
             topology,
             method,
         } => {
+            job_checkpoint()?;
             let cloud_positions: Option<Vec<[f32; 3]>> =
                 // This copy belongs to the synchronous offline command.
                 store.clouds.get(&source).map(|c| c.positions.clone());
@@ -612,6 +625,7 @@ pub(crate) fn dispatch_mesh_job(
             };
             let topology_api = topology.unwrap_or(scan_api::MeshOutputTopology::Triangles);
 
+            job_checkpoint()?;
             let sources = store.shared_sources(source);
             // Freeze the exact retained source bytes before extraction.  This is
             // intentionally not a later save-time view of mutable scene state.
@@ -625,11 +639,13 @@ pub(crate) fn dispatch_mesh_job(
             };
             // Extraction and deviation must consume the decoded frozen snapshot,
             // never the mutable Arc<Mutex<TsdfVolume>> handles captured above.
+            job_checkpoint()?;
             let frozen_decoded = frozen_sources
                 .as_deref()
                 .map(super::sources::decode_sources)
                 .transpose()
                 .map_err(|e| format!("Decode frozen retained sources failed: {e}"))?;
+            job_checkpoint()?;
             let retained_sources = frozen_decoded.as_deref().unwrap_or(&[]);
             use super::sources::ArchiveInput;
             let archive_input = ArchiveInput::classify(retained_sources);
@@ -638,12 +654,21 @@ pub(crate) fn dispatch_mesh_job(
                 let (mesh, voxel) = super::fusion::extract(retained_sources, record, slam_topology(topology_api))?;
                 Source::Retained(mesh, voxel)
             } else if !retained_sources.is_empty() {
-                let (mesh, voxel) = super::sources::extract_sources(
+                let (mut mesh, voxel) = super::sources::extract_sources(
                     retained_sources,
                     &goals,
                     slam_topology(topology_api),
                     method,
                 );
+                if let ([base], Some(log), Some(cloud)) =
+                    (retained_sources, store.timelines.get(&source), store.clouds.get(&source))
+                    && base.original && base.origin == source
+                {
+                    let timeline = log.lock().map_err(|_| "Zeitleiste gesperrt")?.clone();
+                    if crate::live::history::geometry(cloud) != timeline.geometry {
+                        super::sources::clip_scan(&mut mesh, base, &timeline)?;
+                    }
+                }
                 Source::Retained(mesh, voxel)
             } else if let Some(pts) = cloud_positions.as_ref() {
                 if pts.is_empty() {
@@ -665,12 +690,14 @@ pub(crate) fn dispatch_mesh_job(
                     .iter()
                     .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                     .collect();
+                job_checkpoint()?;
                 let nrms64 = match store.clouds.get(&source) {
                     Some(c) if c.normals.len() == pts.len() && c.normals.iter().all(|n| {
                         (0.99..=1.01).contains(&n.iter().map(|x| x*x).sum::<f32>())
                     }) => c.normals.iter().map(|n| n.map(f64::from)).collect(),
                     _ => multiscan::estimate_normals(&pts64, (voxel * 3.0).max(2.0) as f64),
                 };
+                job_checkpoint()?;
                 let mut vol = scan_slam::TsdfVolume::new(voxel);
                 vol.integrate_oriented_cloud(&pts64, &nrms64, None, 2.5)
                     .map_err(|error| format!("imported-cloud TSDF fusion rejected: {error}"))?;
@@ -678,11 +705,12 @@ pub(crate) fn dispatch_mesh_job(
                     min_weight: 1.,
                     // A cloud import has exactly one integration, not multiple scan frames.
                     min_obs_frames: 1,
-                    min_component_faces: 24,
+                    min_component_faces: 0,
                     topology: slam_topology(topology_api),
                     method: slam_method(method_api),
                     edit_mask: None,
                 };
+                job_checkpoint()?;
                 let mesh = vol.extract_mesh_opts(&opts);
                 Source::Fallback(mesh, voxel)
             } else {
@@ -690,6 +718,7 @@ pub(crate) fn dispatch_mesh_job(
                     "Source node has neither a retained TSDF volume nor a point cloud".into(),
                 );
             };
+            job_checkpoint()?;
             let (mut extracted, voxel_mm, used_retained) = match src {
                 Source::Retained(m, v) => (m, v, true),
                 Source::Fallback(m, v) => (m, v, false),
@@ -711,9 +740,14 @@ pub(crate) fn dispatch_mesh_job(
             };
             if let Some(limit) = hole_limit {
                 recipe.hole_fill_max_perimeter_mm = limit;
-            } else if features.is_some() {
+            } else if features.is_some() || store.timelines.contains_key(&source) {
+                // A scan cut is not an inferred hole. Filling needs an explicit limit.
                 recipe.hole_fill_max_perimeter_mm = 0.;
             }
+            if goals.burr_suppression == 0. {
+                recipe.spike_max_pull_mm = 0.;
+            }
+            job_checkpoint()?;
             let extracted_at = started.elapsed();
             let method_api = if let Some(record) = fusion {
                 recipe.hole_fill_max_perimeter_mm = hole_limit.unwrap_or(0.);
@@ -758,6 +792,11 @@ pub(crate) fn dispatch_mesh_job(
                 artifact_residual: recipe.artifact_residual,
                 ..Default::default()
             };
+            // The repair default adds two smoothing passes even when both
+            // smoothing controls are off. Keep zero an actual opt-out.
+            if recipe.smooth_iterations_flat == 0 && recipe.smooth_iterations_round == 0 {
+                repair_params.artifact_extra_iterations = 0;
+            }
             let budget_mm =
                 voxel_mm * (0.25 + 1.75 * (1.0 - goals.dimensional_accuracy.clamp(0.0, 1.0)));
             let mut effective = recipe;
@@ -779,7 +818,9 @@ pub(crate) fn dispatch_mesh_job(
                 effective.decimate_keep_ratio = 1.;
             }
             if !used_retained { effective.min_obs_frames = 1; effective.min_weight = 1.; }
+            job_checkpoint()?;
             let mut safe = safety::run(&mut rmesh, effective, repair_params, budget_mm, hole_limit.is_some(), rounding, |reference, mesh| {
+                job_checkpoint()?;
                 if let Some(plan) = &features {
                     mesh.positions.clone_from(&reference.positions);
                     plan.apply(reference,mesh,&store.clouds[&source],voxel_mm,budget_mm)?;
@@ -789,6 +830,7 @@ pub(crate) fn dispatch_mesh_job(
                 }
                 Ok(())
             })?;
+            job_checkpoint()?;
             let solid_volume = if require_solid {
                 let limit = recipe.hole_fill_max_perimeter_mm;
                 let report = scan_geom::solid::close(&rmesh.positions, &mut rmesh.tri_faces, limit)?;
@@ -800,6 +842,7 @@ pub(crate) fn dispatch_mesh_job(
                 }
                 Some(report.volume_mm3)
             } else { None };
+            job_checkpoint()?;
             if part_mesh && !require_solid {
                 let parts = components::Components::measure(&rmesh.tri_faces, &rmesh.quad_faces);
                 if main_only && parts.count != 1 {
@@ -815,24 +858,28 @@ pub(crate) fn dispatch_mesh_job(
             let decimated_to = safe.ratio;
 
             // 5. Normals + deviation against the original scan surface.
+            job_checkpoint()?;
             let normals = scan_geom::recompute_normals_mixed(
                 &rmesh.positions,
                 &rmesh.tri_faces,
                 &rmesh.quad_faces,
             );
+            job_checkpoint()?;
             let deviation: Vec<f32> = if used_retained {
-                rmesh
-                    .positions
-                    .iter()
-                    .map(|p| {
+                let mut samples = Vec::with_capacity(rmesh.positions.len());
+                for batch in rmesh.positions.chunks(4096) {
+                    job_checkpoint()?;
+                    samples.extend(batch.iter().map(|p| {
                         super::sources::sample_sources(retained_sources, *p).unwrap_or(f32::NAN)
-                    })
-                    .collect()
+                    }));
+                }
+                samples
             } else if let Some(pts) = cloud_positions.as_ref() {
                 scan_geom::deviation_to_cloud(&rmesh.positions, &normals, pts)
             } else {
                 vec![0.0; rmesh.positions.len()]
             };
+            job_checkpoint()?;
             let mut dev_sorted: Vec<f32> = deviation
                 .iter()
                 .filter(|d| d.is_finite())
@@ -952,6 +999,7 @@ pub(crate) fn dispatch_mesh_job(
             // Rich retained-source variants are owned by their result mesh so
             // deleting the source cannot discard a surviving archive. Point
             // fallback remains honestly legacy/unarchived.
+            job_checkpoint()?;
             let detail = if let Some(input) = archive_input {
                 let frozen_sources: Arc<[u8]> =
                     Arc::from(frozen_sources.ok_or("Archive candidate has no retained snapshot")?);
@@ -985,6 +1033,7 @@ pub(crate) fn dispatch_mesh_job(
                     parameters,
                     report: report_bytes,
                 };
+                job_checkpoint()?;
                 detail.validate().map_err(|e| format!("Archive candidate is not representable: {e}"))?;
                 u32::try_from(vcount)
                     .map_err(|_| "Archive candidate vertex count exceeds project format")?;
@@ -1007,8 +1056,21 @@ pub(crate) fn dispatch_mesh_job(
                 vertex_count: vcount as u32, face_count: (tcount + qcount) as u32,
                 deviation_rms_mm: dev_rms, edge_dihedral_deg: repair.edge_dihedral_deg, detail,
             };
+            job_checkpoint()?;
             let selected_detail = archive_codec::selected_detail(&iteration)?;
             let before = store.capture_snapshot(state, "Goal Mesh");
+            job_checkpoint()?;
+            if part_mesh {
+                state.parametric.push(scan_api::ParametricMesh {
+                    pending_merge: None,
+                    paint: Default::default(),
+                    direct: false, import_mm: retained_sources.is_empty().then_some(voxel_mm),
+                    target: mesh_id, version: next_iteration, source, goals,
+                    method: method_api, topology: topology_api,
+                    max_perimeter_mm: hole_limit.unwrap_or(0.), solid: require_solid, main_only,
+                    fusion: super::parametric::upstream(store, state, source), enabled: true,
+                });
+            }
             if let Some(plan) = features {
                 state.feature_meshes.push(scan_api::FeatureMesh { recipe: plan.1, result: mesh_id });
             }

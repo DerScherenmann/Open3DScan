@@ -11,6 +11,7 @@ pub mod extrinsics;
 pub mod geometry;
 pub mod model;
 pub mod orbbec_flash;
+pub mod raptor_temperature;
 pub mod texture;
 pub mod triangulate;
 

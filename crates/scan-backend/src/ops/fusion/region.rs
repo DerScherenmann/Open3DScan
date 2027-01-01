@@ -16,6 +16,8 @@ impl ReplayRegion {
         let halo = if request.filter { 17.0 } else { 5.0 };
         let width = 1.03 * f64::from(pitch.max(request.voxel))
             + f64::from(request.band)
+            // V2 needs tangent reach plus context for normal fitting and rejection.
+            + request.v2.map_or(0., |v| f64::from(v.radius_mm) + 1.6)
             + halo * f64::from(request.voxel);
         let mut region = Self {
             cells: HashSet::new(),

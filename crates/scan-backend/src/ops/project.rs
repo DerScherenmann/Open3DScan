@@ -639,6 +639,10 @@ fn project_command(
             store.capture_dependencies.clear();
             store.color_keyframes.clear();
             store.branch_recipes.clear();
+            state.parametric.clear();
+            state.overlap_maps.clear();
+            state.merges.clear();
+            state.cuts.clear();
             store.timelines.clear();
             store.originals.clear();
             state.cloud_originals.clear();
@@ -749,7 +753,7 @@ fn project_command(
                             })
                             .collect(),
                         deviation_mm: cloud.deviation_mm.clone(),
-                        cross_section: Vec::new(),
+                        cross_section: store.cross_sections.get(&node.id).cloned().unwrap_or_default(),
                         reconstruction,
                         quality: cloud.quality.clone(),
                         quads: Vec::new(),
@@ -822,6 +826,15 @@ fn project_command(
             // Eligibility is current cloud data, not disposable reconstruction history.
             let compact_roles = || store.branch_recipes.iter()
                 .filter(|r| super::marker_roles::is_recipe(r)).cloned().collect::<Vec<_>>();
+            // Compact copies intentionally omit reconstruction recipes.
+            let full_history = |history, nodes: &[ProjectNode]| {
+                let mut records = store.branch_recipes.clone();
+                super::parametric_storage::append(&mut records, state, nodes)?;
+                super::overlap_storage::append(&mut records, state, store)?;
+                super::merge_history::append(&mut records, state)?;
+                super::cuts::append(&mut records, state, store)?;
+                with_branches(&records, history)
+            };
             if let ProjectCmd::EstimateProject { request, .. } = cmd {
                 // Compact files are standalone, even for an untouched branch.
                 let archives: Vec<_> = proj.nodes.iter_mut().map(|n| std::mem::take(&mut n.iterations)).collect();
@@ -830,7 +843,7 @@ fn project_command(
                 };
                 let compact_bytes = serialized_size(&proj, &compact_metadata)?
                     .checked_add(compact_points).ok_or("Project size overflow")?;
-                capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
+                capture_metadata.cylinders = full_history(capture_metadata.cylinders, &proj.nodes)?;
                 for (n, iterations) in proj.nodes.iter_mut().zip(archives) {
                     n.iterations = iterations;
                 }
@@ -844,7 +857,7 @@ fn project_command(
                 capture_metadata.cylinders = with_branches(&compact_roles(), capture_metadata.cylinders)?;
                 for node in &mut proj.nodes { node.iterations.clear(); }
             } else {
-                capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
+                capture_metadata.cylinders = full_history(capture_metadata.cylinders, &proj.nodes)?;
             }
             let mut path = match cmd {
                 ProjectCmd::SaveProject(path) | ProjectCmd::SaveCompactCopy { path, .. } => path,
@@ -947,18 +960,25 @@ fn project_command(
                 .project_epoch
                 .checked_add(1)
                 .ok_or("Project generation exhausted")?;
-            // Reserve a usable next ID before any scene/counter/event publication.
+            let (mut branches, history) = split_branches(&metadata.cylinders)?;
+            let parametric = super::parametric_storage::take(&mut branches, &proj.nodes)?;
+            let maps = super::overlap_storage::take(&mut branches, &proj.nodes)?;
+            let mut merges = super::merge_history::take(&mut branches, &proj.nodes)?;
+            let cuts = super::cuts::take(&mut branches)?;
+            // Reserve missing input IDs too: frozen recipes must never point to a later import.
             let next_node = proj
                 .nodes
                 .iter()
                 .map(|n| n.id)
+                .chain(parametric.iter().map(|r| r.source.0))
+                .chain(maps.iter().map(|m| m.source.0))
+                .chain(parametric.iter().filter_map(|r| r.fusion.map(|f| f.source.0)))
                 .max()
                 .unwrap_or(0)
                 .checked_add(1)
                 .filter(|id| *id < u64::MAX)
                 .ok_or("Load failed: no remaining node ID capacity")?;
             // Validate every reconstruction payload before replacing the scene.
-            let (branches, history) = split_branches(&metadata.cylinders)?;
             let imports = branches.iter().filter_map(|record| {
                 let owner = super::fusion::owner(record)?;
                 let origin = SceneNodeId(u64::from_le_bytes(record.get(19..27)?.try_into().ok()?));
@@ -1082,7 +1102,11 @@ fn project_command(
                         store.clouds.insert(id, pool.aliases[&id].clone());
                         SceneNodeKind::PointCloud
                     }
-                    ProjectNodeKind::PointCloud => {
+                    ProjectNodeKind::CrossSection if pn.positions.is_empty() => {
+                        store.cross_sections.insert(id, pn.cross_section);
+                        SceneNodeKind::CrossSection
+                    }
+                    ProjectNodeKind::PointCloud | ProjectNodeKind::CrossSection => {
                         let cols = pn
                             .colors
                             .into_iter()
@@ -1116,7 +1140,12 @@ fn project_command(
                                 revision: loaded_rev,
                             }),
                         );
-                        SceneNodeKind::PointCloud
+                        if matches!(pn.kind, ProjectNodeKind::CrossSection) {
+                            store.cross_sections.insert(id, pn.cross_section);
+                            SceneNodeKind::CrossSection
+                        } else {
+                            SceneNodeKind::PointCloud
+                        }
                     }
                     ProjectNodeKind::Mesh
                     | ProjectNodeKind::CadReference
@@ -1149,10 +1178,6 @@ fn project_command(
                             ProjectNodeKind::CadReference => SceneNodeKind::CadReference,
                             _ => SceneNodeKind::FittedPrimitive,
                         }
-                    }
-                    ProjectNodeKind::CrossSection => {
-                        store.cross_sections.insert(id, pn.cross_section);
-                        SceneNodeKind::CrossSection
                     }
                 };
                 state.scene.push(SceneNode {
@@ -1195,6 +1220,12 @@ fn project_command(
                 .sum();
             store.color_keyframes = metadata.color_keyframes;
             store.branch_recipes = branches;
+            state.parametric = parametric;
+            super::overlap_storage::restore(store, state, maps, true);
+            for r in &mut merges { r.revision = store.clouds[&r.target].revision; }
+            state.merges = merges;
+            super::cuts::restore(store, state, cuts);
+            super::parametric_storage::rebind(store, state);
             store.sync_marker_roles(state);
             super::fusion::cancel(store,state);
             store.capture_dependencies = metadata

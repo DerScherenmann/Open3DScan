@@ -155,6 +155,8 @@ fn render_split_pane(
 ) -> Option<PickedPoint> {
     let aspect = rect.width() / rect.height().max(1.0);
     let response = ui.interact(rect, egui::Id::unique(id_salt), Sense::click_and_drag());
+    let cube = super::view_cube::Cube::new(ui, &response, rect, 40.);
+    cube.input(&mut pane.camera);
     pane.handle_camera_input(ui, &response, false);
 
     let node = node_id.and_then(|id| snap.scene.iter().find(|n| n.id == id));
@@ -183,6 +185,7 @@ fn render_split_pane(
         false,
         shading,
         true,
+        None,
     );
 
     let painter = ui.painter_at(rect);
@@ -335,6 +338,7 @@ fn render_split_pane(
         );
     }
 
+    cube.paint(ui, &pane.camera);
     if response.clicked_by(egui::PointerButton::Primary)
         && let Some(click_pos) = response.interact_pointer_pos()
         && !fit_rect.contains(click_pos)

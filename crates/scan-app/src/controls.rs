@@ -9,6 +9,7 @@ pub(crate) struct Navigation {
     pub(crate) orbit: Button,
     pub(crate) pan: Button,
     pub(crate) zoom: f32,
+    pub(crate) orthographic: bool,
 }
 
 impl Default for Navigation {
@@ -17,6 +18,7 @@ impl Default for Navigation {
             orbit: Button::Middle,
             pan: Button::Secondary,
             zoom: 1.0,
+            orthographic: false,
         }
     }
 }
@@ -37,7 +39,7 @@ impl Navigation {
         let pan = button(parts.next()?)?;
         let zoom: f32 = parts.next()?.parse().ok()?;
         (parts.next().is_none() && orbit != pan && (0.1..=4.0).contains(&zoom.abs()))
-            .then_some(Self { orbit, pan, zoom })
+            .then_some(Self { orbit, pan, zoom, orthographic: false })
     }
 }
 
@@ -219,10 +221,13 @@ impl Default for Controls {
 impl Controls {
     pub(crate) fn parse(text: &str) -> Self {
         let mut c = Self::default();
+        let mut orthographic = false;
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let value = value.trim();
             if key.trim() == "navigation" {
                 c.navigation = Navigation::parse(value).unwrap_or_default();
+            } else if key.trim() == "projection" {
+                orthographic = value == "orthographic";
             } else if let Some(id) = key.trim().strip_prefix("hotkey.")
                 && let Some(i) = ACTIONS.iter().position(|a| a.1 == id)
             {
@@ -233,6 +238,7 @@ impl Controls {
                 }
             }
         }
+        c.navigation.orthographic = orthographic;
         // Validate the completed map, not intermediate states during a swap.
         if c.bindings
             .iter()
@@ -266,6 +272,7 @@ impl Controls {
             button(n.pan),
             n.zoom
         );
+        text.push_str(if n.orthographic { "projection=orthographic\n" } else { "projection=perspective\n" });
         for (a, binding) in ACTIONS.iter().zip(self.bindings) {
             let name = binding.map_or_else(|| "none".to_owned(), Chord::label);
             writeln!(text, "hotkey.{}={name}", a.1).unwrap();
@@ -410,6 +417,30 @@ mod tests {
         frame(vec![press(Key::J)]);
         assert_eq!(c.action(&press(Key::J)), Some(Fit));
         assert_eq!(c.action(&press(Key::R)), Some(Reset));
+    }
+
+    #[test]
+    fn projection_click_changes_draft_and_survives_apply() {
+        let ctx = egui::Context::default();
+        let mut c = Controls::default();
+        let mut frame = |events| {
+            ctx.run_ui(egui::RawInput {events, ..Default::default()}, |ui| navigation(ui, &mut c, true))
+        };
+        let mut out = frame(vec![]);
+        out.textures_delta.clear();
+        let pos = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Orthogonal" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        for pressed in [true,false] {
+            frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {
+                pos, button: Button::Primary, pressed, modifiers: Default::default(),
+            }]).textures_delta.clear();
+        }
+        assert!(!Navigation::current(&ctx,false).orthographic);
+        assert!(c.navigation.orthographic);
+        apply(&ctx,&Controls::parse(&c.serialize()));
+        assert!(Navigation::current(&ctx,true).orthographic);
     }
 
     #[test]

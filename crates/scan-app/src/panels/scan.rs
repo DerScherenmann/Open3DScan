@@ -1,5 +1,5 @@
-//! Fixed transport above one continuous parameter list or separate diagnostics.
-use crate::app::ribbon::catalog::{SCAN_PARAMETERS, Tool};
+//! Fixed scan settings and transport; only live controls during capture.
+use crate::app::ribbon::catalog::Tool;
 
 use std::path::PathBuf;
 
@@ -8,7 +8,7 @@ use scan_api::{CaptureCmd, MeshCmd, ScanMode, ScanSessionState, TrackingMode, Ui
 
 use super::PanelCtx;
 
-use super::presets::{PresetRam, PresetStore, ScanPreset};
+use super::presets::{FinishMode, FinishSettings, PresetRam, PresetStore, ScanPreset};
 use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
@@ -23,7 +23,11 @@ enum PrimaryScanMode {
     Nir,
 }
 
+mod finish;
+mod gallery;
+mod recording;
 mod timeline;
+mod raptor;
 mod markers;
 mod transport;
 use transport::Action;
@@ -31,6 +35,8 @@ use transport::Action;
 mod marker_tests;
 #[cfg(test)]
 mod preset_tests;
+#[cfg(test)]
+mod recording_tests;
 
 enum PresetError {
     Save(std::io::Error),
@@ -38,6 +44,9 @@ enum PresetError {
 }
 
 pub(crate) struct ScanPanel {
+    finish: FinishSettings,
+    replay: Option<finish::Replay>,
+    last_auto: Option<(u64, scan_api::SceneNodeId, u64, usize)>,
     pub(crate) jump_to: Option<Tool>,
     timeline_preview: timeline::Preview,
     primary_mode: PrimaryScanMode,
@@ -50,7 +59,11 @@ pub(crate) struct ScanPanel {
     last_exposure_sent: Option<(u32, std::time::Instant)>,
     last_gain_sent: Option<(u32, std::time::Instant)>,
     presets: PresetStore,
+    gallery: Option<gallery::Gallery>,
+    applied_preview: Vec<u8>,
+    confirm_delete: Option<String>,
     selected_preset: usize,
+    applied_preset: Option<String>,
     new_preset_name: String,
     preset_error: Option<PresetError>,
     pub(crate) request_settings: bool,
@@ -313,6 +326,8 @@ fn preset_name(p: &ScanPreset, de: bool) -> &str {
         return &p.name;
     }
     match p.name.as_str() {
+        "Großes Autoteil" if !de => "Large car part",
+        "Präzisionsteil · Drehteller" if !de => "Precision part · Turntable",
         "Standard (Default)" if de => "Standard",
         "3D-Scanspray (Matt / Weiß)" if !de => "3D spray (matte / white)",
         "Dunkles / Schwarzes Bauteil" if !de => "Dark / black part",
@@ -335,7 +350,14 @@ impl Default for ScanPanel {
             last_exposure_sent: None,
             last_gain_sent: None,
             presets: PresetStore::default(),
+            gallery: None,
+            finish: Default::default(),
+            replay: None,
+            last_auto: None,
+            applied_preview: vec![],
+            confirm_delete: None,
             selected_preset: 0,
+            applied_preset: None,
             new_preset_name: String::new(),
             preset_error: None,
             request_settings: false,
@@ -468,60 +490,68 @@ impl ScanPanel {
         if timeline.is_none() {
             self.timeline_draft = None;
         }
+        let active = crate::app::capture_active(ctx.snap);
         ui.push_id(("scan_transport", &dev.active_scanner_id, ctx.snap.project_epoch), |ui| {
+            if !active {
+                self.gallery_button(ui, ctx.snap, *profile, de);
+                if ctx.snap.recording.mode != scan_api::RecordingMode::Standard {
+                    ui.small(tr(de, "RAW-Archiv aktiviert", "RAW archive enabled"));
+                }
+                ui.add_space(5.);
+            }
             self.transport(ui, ctx, de, timeline.as_ref());
+            recording::stereo_status(ui, dev, de);
+            if ctx.snap.recording_stats.incomplete {
+                ui.colored_label(STATUS_RED, tr(de, "RAW-Archiv unvollständig", "RAW archive incomplete"));
+            }
         });
-        ui.add_space(6.);
-        egui::CollapsingHeader::new(tr(de, "Szenenobjekte", "Scene objects"))
-            .id_salt(("scan_scene", ctx.snap.project_epoch))
-            .default_open(false)
-            .show(ui, |ui| {
-                // Allow inspection during capture without enabling scene commands.
-                ui.add_enabled_ui(!crate::app::capture_active(ctx.snap), |ui| {
-                    tree.ui_with_scan(ui, ctx, de, Some(self));
-                });
-            });
+        if !active {
+            ui.add_space(6.);
+            egui::CollapsingHeader::new(tr(de, "Szenenobjekte", "Scene objects"))
+                .id_salt(("scan_scene", ctx.snap.project_epoch))
+                .default_open(false)
+                .show(ui, |ui| tree.ui_with_scan(ui, ctx, de, Some(self)));
+        }
         let diagnostics = tool == Tool::ScanDiagnostics;
         let jump = self.jump_to.take();
+        let section = if active && !diagnostics { Tool::Exposure } else { tool };
         egui::ScrollArea::vertical()
-            .id_salt(("scan_list", diagnostics))
+            .id_salt(("scan_list", section, active))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if let Some(t) = &timeline {
+                    self.manual_finish(ui, ctx, de, t);
                     card(ui, |ui| self.measurements(ui, ctx, de, t));
                 }
+                if active {
+                    recording::performance(ui, ctx.snap, de);
+                }
                 if diagnostics {
-                    card(ui, |ui| { self.marker_list(ui, ctx, de); });
                     ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
+                    card(ui, |ui| { self.marker_list(ui, ctx, de); });
                     return;
                 }
-                for &section in SCAN_PARAMETERS {
-                    if jump == Some(section) {
-                        ui.scroll_to_cursor(Some(egui::Align::Min));
-                    }
-                    ui.push_id(section, |ui| match section {
-                        Tool::CaptureMode => {
-                            card(ui, |ui| {
-                                section_title(ui, tr(de, "Aufnahmeprofil", "Capture profile"));
-                                let active = locked(&ctx.snap.device) || ctx.snap.recording_raw;
-                                ui.add_enabled_ui(!active, |ui| {
-                                    crate::settings::capture_options(ui, profile, de);
-                                });
-                                if active {
-                                    ui.small(tr(de, "Profilwechsel nach Stopp", "Stop to change profile"));
-                                }
-                            });
-                        }
-                        Tool::Device => self.device(ui, ctx, de),
-                        Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
-                        Tool::Exposure => self.exposure(ui, ctx, de),
-                        Tool::Fusion => self.fusion(ui, ctx, de),
-                        Tool::MarkerMap => self.marker_map(ui, ctx, de),
-                        Tool::ScanProfiles => self.profiles(ui, ctx, de),
-                        _ => unreachable!("not a scan parameter"),
-                    });
+                if active {
+                    self.exposure(ui, ctx, de);
+                    return;
+                }
+                if jump == Some(section) {
+                    ui.scroll_to_cursor(Some(egui::Align::Min));
+                }
+                ui.push_id(section, |ui| match section {
+                    Tool::Device => self.device(ui, ctx, de),
+                    Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
+                    Tool::Exposure => self.exposure(ui, ctx, de),
+                    Tool::Fusion => self.fusion(ui, ctx, de),
+                    Tool::MarkerMap => self.marker_map(ui, ctx, de),
+                    Tool::ScanProfiles => self.profiles(ui, ctx, de, *profile),
+                    _ => (),
+                });
+                if section != Tool::MarkerMap && !ctx.snap.markers.is_empty() {
+                    card(ui, |ui| { self.marker_list(ui, ctx, de); });
                 }
             });
+        self.show_gallery(ui.ctx(), ctx, profile, de);
     }
 
     fn transport(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool, timeline: Option<&scan_api::ScanTimeline>) {
@@ -691,18 +721,15 @@ impl ScanPanel {
                 if ctx.snap.laser_plus {
                     if dev.scan_mode == ScanMode::BlueLaser7Line && dev.tracking_mode == TrackingMode::Marker
                         && matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { .. }) {
-                        ui.small(tr(de, "Laser+ · Nach dem Scan Projekt speichern", "Laser+ · Save the project after scanning"));
+                        ui.small(tr(de, "Linien und Posen · Nach dem Scan Projekt speichern", "Lines and poses · Save the project after scanning"));
                     } else {
-                        ui.colored_label(STATUS_YELLOW, tr(de, "Laser+ inaktiv · 7 Linien, Marker und festes Raster nötig", "Laser+ inactive · Requires 7 lines, markers and a fixed grid"));
+                        ui.colored_label(STATUS_YELLOW, tr(de, "Linienhistorie benötigt 7 Linien, Marker und festes Raster", "Line history requires 7 lines, markers and a fixed grid"));
                     }
                 }
                 if ctx.snap.recording_raw {
                     ui.small(tr(de, "RAW · Aufnahme läuft", "RAW · Recording"));
                 } else {
-                    ui.colored_label(
-                        STATUS_YELLOW,
-                        tr(de, "Live · Keine RAW-Aufnahme", "Live · No RAW recording"),
-                    );
+                    ui.small(tr(de, "Live · Keine RAW-Aufnahme", "Live · No RAW recording"));
                 }
             }
             if pending {
@@ -1168,7 +1195,7 @@ impl ScanPanel {
         });
     }
 
-    fn profiles(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+    fn profiles(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool, profile: scan_backend::CaptureProfile) {
         let dev = &ctx.snap.device;
         card(ui, |ui| {
             section_title(ui, tr(de, "Scanvorlagen", "Scan Presets"));
@@ -1176,63 +1203,8 @@ impl ScanPanel {
             if self.selected_preset >= self.presets.presets.len() {
                 self.selected_preset = 0;
             }
-            let current_name = self
-                .presets
-                .presets
-                .get(self.selected_preset)
-                .map_or("Standard", |p| preset_name(p, de))
-                .to_string();
-            ui.add_enabled_ui(!locked(dev), |ui| {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("scan_preset_combo")
-                        .width(ui.available_width() - 96.0)
-                        .selected_text(&current_name)
-                        .show_ui(ui, |ui| {
-                            for (idx, p) in self.presets.presets.iter().enumerate() {
-                                let label = if p.builtin {
-                                    preset_name(p, de).to_owned()
-                                } else {
-                                    match p.ram {
-                                        PresetRam::Keep => format!("★ {}", p.name),
-                                        PresetRam::Auto => format!("★ {} · RAM: Auto", p.name),
-                                        PresetRam::Manual(mb) => format!("★ {} · {mb} MiB", p.name),
-                                    }
-                                };
-                                if ui
-                                    .selectable_value(&mut self.selected_preset, idx, label)
-                                    .clicked()
-                                    && !p.needs_confirmation(dev)
-                                {
-                                    Self::apply_preset(p, dev, ctx.commands);
-                                }
-                            }
-                        });
-                    if ui.button(tr(de, "Übernehmen", "Apply")).clicked()
-                        && let Some(p) = self.presets.presets.get(self.selected_preset)
-                    {
-                        Self::apply_preset(p, dev, ctx.commands);
-                    }
-                });
-            });
-            if locked(dev) {
-                ui.small(tr(
-                    de,
-                    "Aufnahme beenden, um Vorlagen anzuwenden.",
-                    "Stop capture to apply presets.",
-                ));
-            } else if self
-                .presets
-                .presets
-                .get(self.selected_preset)
-                .is_some_and(|p| p.needs_confirmation(dev))
-            {
-                ui.small(tr(
-                    de,
-                    "Diese Vorlage aktiviert RAM-Auto. Mit Übernehmen bestätigen.",
-                    "This preset switches to automatic RAM. Confirm with Apply.",
-                ));
-            }
-
+            let p = &self.presets.presets[self.selected_preset];
+            ui.small(format!("{}: {}", tr(de, "Zuletzt gewählt", "Last selected"), preset_name(p, de)));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let is_custom = self
@@ -1253,22 +1225,9 @@ impl ScanPanel {
                     )
                     .clicked()
                 {
-                    let preset = ScanPreset {
-                        name: self.new_preset_name.trim().to_string(),
-                        builtin: false,
-                        auto_exposure: dev.auto_exposure,
-                        exposure_us: dev.exposure_us,
-                        gain: dev.gain,
-                        noise_filter: dev.noise_filter,
-                        ram: if dev.fusion_ram_auto {
-                            PresetRam::Auto
-                        } else {
-                            PresetRam::Manual(dev.fusion_ram_mb)
-                        },
-                        reserve_pct: dev.reserve_pct,
-                        tuning: dev.tuning,
-                        mesh_resolution: ctx.snap.mesh_resolution,
-                    };
+                    let mut preset = gallery::current(ctx.snap, profile, self.finish);
+                    preset.name = self.new_preset_name.trim().to_owned();
+                    preset.preview = self.applied_preview.clone();
                     match self.presets.save_custom(preset) {
                         Ok(index) => {
                             self.selected_preset = index;
@@ -1288,16 +1247,26 @@ impl ScanPanel {
                         ))
                         .clicked()
                 {
-                    let name = self.presets.presets[self.selected_preset].name.clone();
+                    self.confirm_delete = Some(self.presets.presets[self.selected_preset].name.clone());
+                }
+            });
+            if let Some(name) = self.confirm_delete.clone() {
+                ui.label(format!("{}: {name}?", tr(de, "Wirklich löschen", "Really delete")));
+                if ui.button(tr(de,"Abbrechen","Cancel")).clicked() { self.confirm_delete = None; }
+                if ui.button(tr(de,"Löschen bestätigen","Confirm deletion")).clicked() {
+                    self.confirm_delete = None;
                     match self.presets.delete_custom(&name) {
                         Ok(()) => {
                             self.selected_preset = 0;
+                            if self.applied_preset.as_ref() == Some(&name) {
+                                self.applied_preset = None;
+                            }
                             self.preset_error = None;
                         }
                         Err(error) => self.preset_error = Some(PresetError::Delete(error)),
                     }
                 }
-            });
+            }
             if let Some(error) = &self.preset_error {
                 let (message, cause) = match error {
                     PresetError::Save(e) => (
@@ -1315,11 +1284,18 @@ impl ScanPanel {
             if secondary_button(
                 ui,
                 tr(de, "Auf Standard zurücksetzen", "Reset to Defaults"),
-                !locked(dev),
+                !crate::app::capture_active(ctx.snap),
             )
             .clicked()
             {
                 let def = ScanPreset::builtins().into_iter().next().unwrap();
+                self.applied_preview.clear();
+                self.finish = def.finish;
+                self.live_resolution_draft = None;
+                ctx.commands.push(UiCommand::Capture(CaptureCmd::SetLiveResolution(
+                    scan_api::ResolutionMode::Fixed { voxel_mm: def.tuning.live_voxel_mm },
+                )));
+                self.applied_preset = Some(def.name.clone());
                 Self::apply_preset(&def, dev, ctx.commands);
                 self.selected_preset = 0;
             }
@@ -1880,8 +1856,10 @@ impl ScanPanel {
 
     fn diagnostics(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
         let dev = &ctx.snap.device;
-        card(ui, |ui| {
-            section_title(ui, tr(de, "Diagnose", "Diagnostics"));
+        collapsible_card(ui, "scan_diagnostics", tr(de, "Diagnose", "Diagnostics"), true, |ui| {
+            if dev.connected && dev.driver_id == "creality-raptor" {
+                raptor::show(ui, dev, de);
+            }
             ui.small(if de { format!("IR1 verpasst ≈ {} · Verworfene Puffer {}",
                     dev.ir1_missing_estimate, dev.rejected_frames)} else { format!("IR1 missed ≈ {} · Rejected buffers {}",
                     dev.ir1_missing_estimate, dev.rejected_frames)})
@@ -2021,7 +1999,7 @@ mod profile_sync_tests {
             let mut snap = scan_api::AppStateSnapshot::default();
             snap.device.scan_mode = ScanMode::BlueLaser7Line;
             snap.device.tracking_mode = TrackingMode::Marker;
-            snap.device.session_state = ScanSessionState::Paused;
+            snap.device.session_state = ScanSessionState::Ready;
             snap.markers.push(scan_api::DetectedMarker {
                 image_uv: [0.; 2], position_mm: [0.; 3], normal: [0., 0., 1.],
                 curvature: [0.; 3], distance_mm: 200., diameter_mm: 6., visible: true,
@@ -2083,7 +2061,7 @@ mod profile_sync_tests {
                     if menu {
                         tree.ui_with_scan(ui, &mut ctx, true, (!studio).then_some(&panel));
                     } else {
-                        panel.ui(ui, &mut ctx, Tool::CaptureMode, true, &mut scan_backend::CaptureProfile::HighEnd, &mut tree);
+                        panel.ui(ui, &mut ctx, Tool::CaptureMode, true, &mut scan_backend::CaptureProfile::Standard, &mut tree);
                     }
                 });
                 out.textures_delta.clear();
@@ -2103,6 +2081,8 @@ mod profile_sync_tests {
                 assert!(labels.contains_key("Zeitleiste · Messdaten"));
                 assert!(labels.contains_key("Messstand laden"));
                 let fixed = labels["Weiter scannen"];
+                assert!(labels["Scan-Einstellungen"].y < fixed.y);
+                assert!(!labels.contains_key("AUFNAHMEPROFIL"));
                 let header = labels["Szenenobjekte"];
                 assert!(!labels.contains_key("LiveScan_7"));
                 let new_scan = labels["Neuen Scan anlegen"];
@@ -2151,20 +2131,14 @@ mod profile_sync_tests {
     }
 
     #[test]
-    fn transport_precedes_all_parameters_or_separate_diagnostics() {
+    fn transport_precedes_only_live_controls_or_separate_diagnostics() {
         let mut panel = ScanPanel::default();
-        for (tool, title) in [
-            (Tool::CaptureMode, "CAPTURE PROFILE"),
-            (Tool::MarkerMap, "GLOBAL MARKER MAP"),
-            (Tool::Device, "SCANNER"),
-            (Tool::CaptureSetup, "SCAN MODE"),
-            (Tool::Exposure, "SENSOR & OPTICS"),
-            (Tool::Fusion, "LIVE FUSION"),
-            (Tool::ScanProfiles, "SCAN PRESETS"),
-            (Tool::ScanDiagnostics, "DIAGNOSTICS"),
-        ] {
+        for tool in crate::app::ribbon::catalog::SCAN_PARAMETERS.iter().copied()
+            .chain([Tool::ScanDiagnostics]) {
             let mut snap = scan_api::AppStateSnapshot::default();
             snap.device.session_state = ScanSessionState::Scanning;
+            snap.device.connected = true;
+            snap.device.driver_id = "creality-raptor".into();
             // Legacy values outside current UI ranges must not trigger writes on display.
             snap.device.reserve_pct = 0;
             let mut commands = vec![];
@@ -2196,27 +2170,13 @@ mod profile_sync_tests {
             assert!(commands.is_empty());
             assert_eq!(labels.first(), Some(&"Pause"));
             assert_eq!(labels.get(1), Some(&"Stop"));
-            assert!(labels.contains(&"Scene objects"));
-            assert!(labels.contains(&title), "{tool:?}: {labels:?}");
-            // The noise filter also has a Classic option. Check the profile row as a unit.
-            assert_eq!(
-                labels.windows(3).any(|w| w == ["Classic", "Laser+", "High-End"]),
-                tool != Tool::ScanDiagnostics
-            );
-            for heading in [
-                "SCANNER",
-                "SCAN MODE",
-                "SENSOR & OPTICS",
-                "LIVE FUSION",
-                "SCAN PRESETS",
-                "GLOBAL MARKER MAP",
-                "CAPTURE PROFILE",
-            ] {
-                assert_eq!(
-                    labels.iter().filter(|&&s| s == heading).count(),
-                    usize::from(tool != Tool::ScanDiagnostics),
-                    "{tool:?}: {heading}"
-                );
+            assert_eq!(labels.contains(&"RAPTOR"), tool == Tool::ScanDiagnostics);
+            assert!(!labels.contains(&"Scene objects"));
+            assert!(!labels.contains(&"Scan settings"));
+            assert_eq!(labels.contains(&"SENSOR & OPTICS"), tool != Tool::ScanDiagnostics);
+            for heading in ["SCANNER", "SCAN MODE", "LIVE FUSION", "SCAN PRESETS",
+                "GLOBAL MARKER MAP", "CAPTURE PROFILE"] {
+                assert!(!labels.contains(&heading), "{tool:?}: {heading}");
             }
             assert_eq!(
                 labels.contains(&"DIAGNOSTICS"),

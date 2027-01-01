@@ -7,6 +7,11 @@
 //! - [`split`]: Side-by-side dual viewport for 2-scan marker / point-pair alignment
 
 mod brush;
+mod cylinder;
+mod lasso;
+mod surface;
+mod region;
+mod seam;
 #[cfg(test)]
 mod brush_tests;
 pub(crate) mod guidance;
@@ -17,6 +22,7 @@ mod single;
 pub(crate) mod measurements;
 mod split;
 mod toolbar;
+mod view_cube;
 #[cfg(feature = "experimental-t14")]
 mod voxels;
 #[cfg(test)]
@@ -31,6 +37,8 @@ use pane::ViewportPane;
 pub struct ViewportWidget {
     selected_count_cache: Option<((u64, SceneNodeId, u64), usize)>,
     main_pane: ViewportPane,
+    region: Option<region::Session>,
+    seam: Option<seam::Editor>,
     split_left_pane: ViewportPane,
     split_right_pane: ViewportPane,
     pub(crate) request_delete: bool,
@@ -45,6 +53,8 @@ pub struct ViewportWidget {
     pub follow_scan: bool,
     pub scanner_cam_roll_quarters: u8,
     pub selection_additive: bool,
+    body_gap_mm: f32,
+    body_press: Option<(SceneNodeId, u64, u64, Rect)>,
     pub(crate) brush_radius_px: f32,
     auto_fitted_node: Option<SceneNodeId>,
     drag_start: Option<Pos2>,
@@ -61,6 +71,8 @@ impl ViewportWidget {
         Self {
             selected_count_cache: None,
             main_pane: ViewportPane::new(render_state, 800, 600),
+            region: None,
+            seam: None,
             split_left_pane: ViewportPane::new_lazy(),
             split_right_pane: ViewportPane::new_lazy(),
             request_delete: false,
@@ -74,6 +86,8 @@ impl ViewportWidget {
             follow_scan: true,
             scanner_cam_roll_quarters: 0,
             selection_additive: true,
+            body_gap_mm: 0.5,
+            body_press: None,
             brush_radius_px: 26.0,
             auto_fitted_node: None,
             drag_start: None,
@@ -129,9 +143,19 @@ impl ViewportWidget {
         interaction: &mut ViewportInteraction,
         prefs: &crate::preferences::Preferences,
     ) -> Rect {
+        // The paint editor owns the entire canvas, including primary presses.
+        if show_selection_tools && !self.export_preview
+            && let Some(editor) = crate::paint::get(ui.ctx())
+        {
+            self.clear_active_stroke();
+            self.seam = None;
+            return self.paint_regions(ui, render_state, backend, snap, editor);
+        }
+        self.region = None;
         let shading = toolbar::ShadingControls::new(snap, prefs, backend, &interaction.split_align);
         if interaction.split_align.active && !self.export_preview {
             self.clear_active_stroke();
+            self.seam = None;
             let rect = self.ui_split_align(ui, render_state, backend, snap, interaction, shading.mode);
             shading.split_toolbar(ui, rect, commands);
             rect
@@ -154,6 +178,7 @@ impl ViewportWidget {
         self.drag_start = None;
         self.drag_end = None;
         self.lasso_points.clear();
+        self.body_press = None;
         self.brush = None;
     }
 }

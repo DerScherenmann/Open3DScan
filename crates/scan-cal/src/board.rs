@@ -16,6 +16,15 @@ pub struct CalibrationBoard {
     pub serial: String,
 }
 
+#[test]
+fn qr_rejects_nonfinite_coordinates_and_references() {
+    for (i, invalid) in [(0, "NaN"), (75, "-inf"), (79, "1e999")] {
+        let mut values = ["0"; 81];
+        values[i] = invalid;
+        assert!(CalibrationBoard::from_qr_payload(&values.join(" ")).is_err());
+    }
+}
+
 impl CalibrationBoard {
     /// Parse a raw CBR1 QR code string (76 coordinate floats + 4 reference floats + 1 serial).
     pub fn from_qr_payload(payload: &str) -> Result<Self, String> {
@@ -35,6 +44,9 @@ impl CalibrationBoard {
             let y = tokens[i * 2 + 1]
                 .parse::<f64>()
                 .map_err(|e| format!("invalid y at dot {i}: {e}"))?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("non-finite coordinate at dot {i}"));
+            }
             points_mm.push([x, y]);
         }
 
@@ -43,6 +55,9 @@ impl CalibrationBoard {
             *slot = tokens[76 + i]
                 .parse::<f64>()
                 .map_err(|e| format!("invalid reference float {i}: {e}"))?;
+            if !slot.is_finite() {
+                return Err(format!("non-finite reference float {i}"));
+            }
         }
 
         let serial = tokens[80].to_string();

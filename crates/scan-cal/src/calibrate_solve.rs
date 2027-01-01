@@ -7,9 +7,18 @@
 //! - Jointly refines stereo extrinsics (`ir1_to_ir2`: 6-DoF `R, t`) and per-pose 3D board poses
 //!   (`T_ir1_board[p]`) via Schur-complement Levenberg-Marquardt with Huber robust weighting.
 //! - Refits all 7 blue laser sheets (`x = c0*y^2 + py*y + pz*z + pd`) against the solved CMM
-//!   glass board planes via Huber-IRLS with gentle curvature regularization toward factory `c0`.
+//!   glass board planes via Huber-IRLS with strong curvature regularization toward factory `c0`.
 //! - Runs leave-one-pose-out / hold-out cross-validation and enforces hard physical sanity gates
 //!   so a degenerate or poor capture can never be accepted.
+
+pub mod coverage;
+mod holdout;
+mod validation;
+pub use validation::{LaserView, LengthFold, PairError, validate_cbr1_dual_lengths, validate_cbr1_lengths};
+pub use validation::validate_cbr1_overlap_lengths;
+pub use validation::validate_cbr1_claim_lengths;
+pub use validation::validate_cbr1_curvature_lengths;
+pub use validation::validate_cbr1_grouped_lengths;
 
 use crate::board::CalibrationBoard;
 use crate::cbr1::{
@@ -186,10 +195,24 @@ fn perturb_rigid_left(tf: &RigidTransform, delta: &[f64; 6]) -> RigidTransform {
 
 /// Angle (degrees) between two `SO(3)` rotation matrices.
 fn rotation_angle_deg(r1: &[[f64; 3]; 3], r2: &[[f64; 3]; 3]) -> f64 {
-    let d = mat3_mul(&mat3_transpose(r1), r2);
-    let tr = d[0][0] + d[1][1] + d[2][2];
-    let cos_th = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0);
-    cos_th.acos().to_degrees()
+    // Reject singular/reflected input rather than reporting a plausible angle.
+    for r in [r1, r2] {
+        let [a, b, c] = *r;
+        let det = a[0] * (b[1] * c[2] - b[2] * c[1])
+            - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        if !det.is_finite() || det <= 0. {
+            return f64::NAN;
+        }
+    }
+    // Preserve small angles despite common scale roundoff in imported rotations.
+    let d = mat3_mul(r1, &mat3_transpose(r2));
+    let scale = (d.iter().flatten().map(|x| x * x).sum::<f64>() / 3.).sqrt();
+    let skew = (d[2][1] - d[1][2])
+        .hypot(d[0][2] - d[2][0])
+        .hypot(d[1][0] - d[0][1]);
+    let trace = d[0][0] + d[1][1] + d[2][2];
+    skew.atan2(trace - scale).to_degrees()
 }
 
 /// Solve `N × N` (`N <= 6`) linear system `A * x = b` via Gaussian elimination with partial pivoting.
@@ -396,21 +419,27 @@ fn stereo_ba_cost(
     cal: &ScannerCalibration,
 ) -> f64 {
     const HUBER_PX: f64 = 1.5;
+    // Compare candidates on identical observations. A point behind either
+    // camera is an invalid step, not a zero-cost residual.
+    if poses.len() != board_poses.len() {
+        return f64::INFINITY;
+    }
     let mut cost = 0.0f64;
-    for (pose, bp) in poses.iter().zip(board_poses.iter()) {
+    for (pose, bp) in poses.iter().zip(board_poses) {
         for d in &pose.dots {
             let p1 = bp.transform_point([d.board_mm[0], d.board_mm[1], 0.0]);
-            if let Some((u1, v1)) = project_point(p1, &cal.ir1_intrinsics, &cal.ir1_distortion) {
-                let e = (u1 - d.ir1_cal_uv[0]).hypot(v1 - d.ir1_cal_uv[1]);
-                cost += if e <= HUBER_PX {
-                    0.5 * e * e
-                } else {
-                    HUBER_PX * (e - 0.5 * HUBER_PX)
-                };
-            }
             let p2 = stereo_tf.transform_point(p1);
-            if let Some((u2, v2)) = project_point(p2, &cal.ir2_intrinsics, &cal.ir2_distortion) {
-                let e = (u2 - d.ir2_cal_uv[0]).hypot(v2 - d.ir2_cal_uv[1]);
+            for (p, k, distortion, uv) in [
+                (p1, &cal.ir1_intrinsics, &cal.ir1_distortion, d.ir1_cal_uv),
+                (p2, &cal.ir2_intrinsics, &cal.ir2_distortion, d.ir2_cal_uv),
+            ] {
+                let Some((u, v)) = project_point(p, k, distortion) else {
+                    return f64::INFINITY;
+                };
+                let e = (u - uv[0]).hypot(v - uv[1]);
+                if !e.is_finite() || !p[2].is_finite() {
+                    return f64::INFINITY;
+                }
                 cost += if e <= HUBER_PX {
                     0.5 * e * e
                 } else {
@@ -441,6 +470,9 @@ fn optimize_stereo_bundle(
     const HUBER_PX: f64 = 1.5;
     let mut lambda = 1e-3f64;
     let mut cur_cost = stereo_ba_cost(poses, &board_poses, &stereo_tf, cal);
+    if !cur_cost.is_finite() {
+        return None;
+    }
 
     for _iter in 0..25 {
         let mut h_ss = [[0.0f64; 6]; 6];
@@ -488,6 +520,8 @@ fn optimize_stereo_bundle(
                             }
                         }
                     }
+                } else {
+                    return None;
                 }
 
                 // IR2 residual (`p2 = R_s * p1 + t_s`)
@@ -555,6 +589,8 @@ fn optimize_stereo_bundle(
                             }
                         }
                     }
+                } else {
+                    return None;
                 }
             }
         }
@@ -682,14 +718,41 @@ fn optimize_stereo_bundle(
 // Stage B: Huber-IRLS 7 Blue-Laser Sheet Fitting (`x = c0*y^2 + py*y + pz*z + pd`)
 // ---------------------------------------------------------------------------
 
-/// Intersect an undistorted IR1 laser ray with a solved 3D board plane, verify board clearance
-/// and stereo IR2 consistency under `cal`, returning `[x, y, z]` in `IR1` camera frame (mm).
-fn project_laser_obs_to_board_plane(
+/// First failing check, in evaluation order. Dot index refers to the small
+/// CMM dots followed by the four large fiducials. No substitute measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoardMiss {
+    Parallel,
+    Depth,
+    Window { xy_mm: [f64; 2] },
+    Dot { index: usize, distance_mm: f64 },
+    Projection,
+    Stereo { distance_px: f64 },
+    OtherPrimary,
+}
+
+fn board_gate(xy_mm: [f64; 2], dots: &[[f64; 2]]) -> Result<(), BoardMiss> {
+    let [x, y] = xy_mm;
+    if !(-8.0..=188.0).contains(&x) || !(-8.0..=158.0).contains(&y) {
+        return Err(BoardMiss::Window { xy_mm });
+    }
+    for (index, d) in dots.iter().enumerate() {
+        let d2 = (x - d[0]).powi(2) + (y - d[1]).powi(2);
+        if d2 < 7.5_f64 * 7.5_f64 {
+            return Err(BoardMiss::Dot {
+                index,
+                distance_mm: d2.sqrt(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn primary_glass_hit(
     obs: &PoseLaserObservation,
     board_to_ir1: &RigidTransform,
     cal: &ScannerCalibration,
-    all_dot_xy: &[[f64; 2]],
-) -> Option<[f64; 3]> {
+) -> Result<[f64; 3], BoardMiss> {
     let ray1 = undistort_pixel(
         obs.ir1_cal_uv[0],
         obs.ir1_cal_uv[1],
@@ -705,41 +768,70 @@ fn project_laser_obs_to_board_plane(
     let n_dot_o = n_b[0] * o_b[0] + n_b[1] * o_b[1] + n_b[2] * o_b[2];
     let denom = n_b[0] * ray1[0] + n_b[1] * ray1[1] + n_b[2] * ray1[2];
     if denom.abs() < 1e-6 {
-        return None;
+        return Err(BoardMiss::Parallel);
     }
     let t = n_dot_o / denom;
     if !(70.0..=850.0).contains(&t) {
-        return None;
+        return Err(BoardMiss::Depth);
     }
-    let p_glass = [t * ray1[0], t * ray1[1], t * ray1[2]];
+    Ok([t * ray1[0], t * ray1[1], t * ray1[2]])
+}
+
+/// Intersect an undistorted IR1 laser ray with a solved 3D board plane, verify board clearance
+/// and stereo IR2 consistency under `cal`, returning `[x, y, z]` in `IR1` camera frame (mm).
+fn project_laser_obs_to_board_plane(
+    obs: &PoseLaserObservation,
+    board_to_ir1: &RigidTransform,
+    cal: &ScannerCalibration,
+    all_dot_xy: &[[f64; 2]],
+) -> Result<[f64; 3], BoardMiss> {
+    let p_glass = primary_glass_hit(obs, board_to_ir1, cal)?;
     let p_board = board_to_ir1.inverse().transform_point(p_glass);
-    if !(-8.0..=188.0).contains(&p_board[0]) || !(-8.0..=158.0).contains(&p_board[1]) {
-        return None;
-    }
-    let min_clear2 = 7.5_f64 * 7.5_f64;
-    if all_dot_xy.iter().any(|d| {
-        (p_board[0] - d[0]).powi(2) + (p_board[1] - d[1]).powi(2) < min_clear2
-    }) {
-        return None;
-    }
+    board_gate([p_board[0], p_board[1]], all_dot_xy)?;
     let (u2_p, v2_p) = project_point(
         cal.ir1_to_ir2.transform_point(p_glass),
         &cal.ir2_intrinsics,
         &cal.ir2_distortion,
-    )?;
-    if (u2_p - obs.ir2_cal_uv[0]).hypot(v2_p - obs.ir2_cal_uv[1]) > 3.2 {
-        return None;
+    )
+    .ok_or(BoardMiss::Projection)?;
+    let distance_px = (u2_p - obs.ir2_cal_uv[0]).hypot(v2_p - obs.ir2_cal_uv[1]);
+    if !distance_px.is_finite() || distance_px > 3.2 {
+        return Err(BoardMiss::Stereo { distance_px });
     }
-    Some(p_glass)
+    Ok(p_glass)
+}
+
+#[cfg(test)]
+#[test]
+fn curvature_control_recovers_known_bow_without_changing_default() {
+    let plane = LaserPlane::with_curvature(0, 1., 0., 0., -50., 0.);
+    let mut pts = vec![];
+    for z in [200., 300., 400.] {
+        for i in -30..=30 {
+            let y = f64::from(i);
+            pts.push([50. + 0.0002 * y * y, y, z]);
+        }
+    }
+    let fit = |mode| fit_laser_plane_irls(0, &plane, &pts, mode).unwrap().0.cy2;
+    assert!(fit(SheetFit::Primary).abs() < 1e-9);
+    assert!((fit(SheetFit::Curvature) + 0.0002).abs() < 1e-6);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SheetFit {
+    Primary,
+    Dual,
+    Curvature,
 }
 
 /// Fit one Raptor curved laser sheet `x = c0*y^2 + py*y + pz*z + pd` from 3D glass points via
-/// Huber-IRLS with gentle ridge regularization on `c0` toward the factory value.
+/// Huber-IRLS with ridge regularization on `c0` toward the factory value.
 fn fit_laser_plane_irls(
     plane_index: u8,
     factory_plane: &LaserPlane,
     pts_ir1: &[[f64; 3]],
-) -> Option<LaserPlane> {
+    mode: SheetFit,
+) -> Option<(LaserPlane, [f64; 2])> {
     if pts_ir1.len() < 40 {
         return None;
     }
@@ -764,7 +856,7 @@ fn fit_laser_plane_irls(
         1.0
     };
     let c0_fac = -factory_plane.cy2 / a_f;
-    let fit_curvature = false;
+    let fit_curvature = mode == SheetFit::Curvature;
 
     // Solve `x = c0*(y^2) + py*y + pz*z + pd` in centered coordinates for numerical conditioning.
     let y_mid = 0.5 * (y_min + y_max);
@@ -792,7 +884,7 @@ fn fit_laser_plane_irls(
                 }
             }
         }
-        // Gentle ridge on normalized quadratic term toward factory curvature (or strong lock if span is small).
+        // Gentle ridge on normalized quadratic term toward factory curvature (strong lock outside the offline curvature control).
         let c0_norm_fac = c0_fac * y_scale * y_scale;
         let ridge = if fit_curvature { 1e-2 } else { 1e8 };
         ata[0][0] += ridge;
@@ -819,13 +911,9 @@ fn fit_laser_plane_irls(
     if !c0.is_finite() || !py.is_finite() || !pz.is_finite() || !pd.is_finite() {
         return None;
     }
-    Some(LaserPlane::with_curvature(
-        plane_index,
-        1.0,
-        -py,
-        -pz,
-        -pd,
-        -c0,
+    Some((
+        LaserPlane::with_curvature(plane_index, 1.0, -py, -pz, -pd, -c0),
+        [z_min, z_max],
     ))
 }
 
@@ -839,6 +927,25 @@ pub fn evaluate_calibration_on_poses(
     cal: &ScannerCalibration,
     board: &CalibrationBoard,
     poses: &[CalibrationPoseCapture],
+) -> CalibrationMetrics {
+    evaluate_with_depth(cal, board, poses, |_, _, _, _, _, _| {})
+}
+
+fn evaluate_with_depth(
+    cal: &ScannerCalibration,
+    board: &CalibrationBoard,
+    poses: &[CalibrationPoseCapture],
+    depth: impl FnMut(usize, f64, &RigidTransform, &LaserPlane, [f64; 3], [f64; 3]),
+) -> CalibrationMetrics {
+    evaluate_with_misses(cal, board, poses, depth, |_, _| {})
+}
+
+fn evaluate_with_misses(
+    cal: &ScannerCalibration,
+    board: &CalibrationBoard,
+    poses: &[CalibrationPoseCapture],
+    mut depth: impl FnMut(usize, f64, &RigidTransform, &LaserPlane, [f64; 3], [f64; 3]),
+    mut miss: impl FnMut(usize, BoardMiss),
 ) -> CalibrationMetrics {
     let mut all_dot_xy: Vec<[f64; 2]> = Vec::with_capacity(42);
     all_dot_xy.extend_from_slice(&board.points_mm);
@@ -860,7 +967,11 @@ pub fn evaluate_calibration_on_poses(
     let mut plane_dz_sum = [0.0f64; 7];
     let mut plane_dz2_sum = [0.0f64; 7];
 
+    let mut next_sample = 0;
     for pose in poses {
+        // Flatten original observation indices before any geometry checks.
+        let base = next_sample;
+        next_sample += pose.laser_obs.len();
         let mut b_xy = Vec::with_capacity(pose.dots.len());
         let mut p_3d = Vec::with_capacity(pose.dots.len());
         let mut valid_dots = Vec::with_capacity(pose.dots.len());
@@ -938,7 +1049,7 @@ pub fn evaluate_calibration_on_poses(
         }
 
         // Laser observations evaluated against the exact CMM glass plane `bp`.
-        for lo in &pose.laser_obs {
+        for (sample, lo) in pose.laser_obs.iter().enumerate() {
             let pidx = lo.plane_index as usize;
             let Some(plane) = cal.laser_planes.iter().find(|p| p.index == lo.plane_index) else {
                 continue;
@@ -946,8 +1057,12 @@ pub fn evaluate_calibration_on_poses(
             if pidx >= 7 {
                 continue;
             }
-            let Some(p_glass) = project_laser_obs_to_board_plane(lo, &bp, cal, &all_dot_xy) else {
-                continue;
+            let p_glass = match project_laser_obs_to_board_plane(lo, &bp, cal, &all_dot_xy) {
+                Ok(hit) => hit,
+                Err(reason) => {
+                    miss(base + sample, reason);
+                    continue;
+                }
             };
             let ray1 = undistort_pixel(
                 lo.ir1_cal_uv[0],
@@ -960,6 +1075,7 @@ pub fn evaluate_calibration_on_poses(
             };
             let off = laser_plane_signed_distance_mm(p_glass, plane);
             let dz = p_tri[2] - p_glass[2];
+            depth(base + sample, dz, &bp, plane, p_tri, p_glass);
             plane_cnt[pidx] += 1;
             plane_off_sum[pidx] += off;
             plane_off2_sum[pidx] += off * off;
@@ -1053,9 +1169,26 @@ fn solve_core(
     poses: &[CalibrationPoseCapture],
     cfg: &CalibrationSolveConfig,
 ) -> Result<(ScannerCalibration, [bool; 7]), String> {
+    solve_rays(factory, board, poses, cfg, SheetFit::Primary, &mut TrainingAudit::default())
+}
+
+#[derive(Default)]
+struct TrainingAudit {
+    counts: [[usize; 2]; 7],
+    fitted_z_mm: [Option<[f64; 2]>; 7],
+}
+
+fn solve_rays(
+    factory: &ScannerCalibration,
+    board: &CalibrationBoard,
+    poses: &[CalibrationPoseCapture],
+    cfg: &CalibrationSolveConfig,
+    mode: SheetFit,
+    audit: &mut TrainingAudit,
+) -> Result<(ScannerCalibration, [bool; 7]), String> {
     let (solved_stereo, solved_board_poses) =
         optimize_stereo_bundle(poses, factory, cfg.refine_stereo_extrinsics)
-            .ok_or_else(|| "Stereo bundle adjustment failed to initialize from poses".to_string())?;
+            .ok_or_else(|| "Stereo bundle adjustment failed: check initial poses and projections in both cameras".to_string())?;
 
     let mut calibrated = factory.clone();
     calibrated.ir1_to_ir2 = solved_stereo;
@@ -1067,15 +1200,32 @@ fn solve_core(
     // Collect exact 3D glass points per laser plane across all poses using the solved board poses.
     let mut pts_per_plane: [Vec<[f64; 3]>; 7] = Default::default();
     for (pose, bp) in poses.iter().zip(solved_board_poses.iter()) {
-        for lo in &pose.laser_obs {
+        for (sample, lo) in pose.laser_obs.iter().enumerate() {
             let pidx = lo.plane_index as usize;
-            if pidx >= 7 {
-                continue;
+            if pidx >= 7 || !factory.laser_planes.iter().any(|p| p.index == lo.plane_index)
+                || !lo.ir1_cal_uv.iter().chain(&lo.ir2_cal_uv).all(|x| x.is_finite())
+            {
+                return Err(format!("CBR1 {}: invalid stereo sample {sample} (sheet {pidx})", pose.label));
             }
-            if let Some(p_glass) =
+            if let Ok(p_glass) =
                 project_laser_obs_to_board_plane(lo, bp, &calibrated, &all_dot_xy)
             {
+                // Recheck the stored label against the solved pose before fitting any sheet.
+                // A conflict invalidates the solve, not the original measurement.
+                if let Some((expected, _)) = crate::cbr1::unique_glass_sheet(p_glass, &factory.laser_planes)
+                    && expected.index != lo.plane_index
+                {
+                    return Err(format!(
+                        "CBR1 {}: sample {sample} tagged sheet {pidx}, glass indicates sheet {}",
+                        pose.label, expected.index
+                    ));
+                }
                 pts_per_plane[pidx].push(p_glass);
+                audit.counts[pidx][0] += 1;
+                if mode == SheetFit::Dual && let Some(q) = validation::second_glass(lo, bp, &calibrated, &all_dot_xy) {
+                    pts_per_plane[pidx].push(q);
+                    audit.counts[pidx][1] += 1;
+                }
             }
         }
     }
@@ -1083,11 +1233,14 @@ fn solve_core(
     let mut planes_updated = [false; 7];
     for plane in &mut calibrated.laser_planes {
         let pidx = plane.index as usize;
-        if pidx < 7 && pts_per_plane[pidx].len() >= cfg.min_samples_per_plane {
-            if let Some(fitted) = fit_laser_plane_irls(plane.index, plane, &pts_per_plane[pidx]) {
-                *plane = fitted;
-                planes_updated[pidx] = true;
-            }
+        if pidx < 7
+            && audit.counts[pidx][0] >= cfg.min_samples_per_plane.max(40)
+            && let Some((fitted, span)) =
+                fit_laser_plane_irls(plane.index, plane, &pts_per_plane[pidx], mode)
+        {
+            *plane = fitted;
+            planes_updated[pidx] = true;
+            audit.fitted_z_mm[pidx] = Some(span);
         }
     }
 
@@ -1102,6 +1255,71 @@ pub fn solve_cbr1_calibration(
     poses: &[CalibrationPoseCapture],
     cfg: &CalibrationSolveConfig,
 ) -> Result<CalibrationSolveReport, String> {
+    solve_with_groups(factory, board, poses, cfg, CaptureSet::Individual)
+}
+
+/// Fit all views, but validate on the same two originals as the nine-view wizard.
+/// Repeats of either test position must not enter the validation fit.
+pub fn solve_cbr1_augmented(
+    factory: &ScannerCalibration,
+    board: &CalibrationBoard,
+    poses: &[CalibrationPoseCapture],
+    cfg: &CalibrationSolveConfig,
+    groups: &[usize],
+) -> Result<CalibrationSolveReport, String> {
+    solve_with_groups(factory, board, poses, cfg, CaptureSet::Augmented(groups))
+}
+
+/// Fit every frame with its own board pose. Unlike supplemental views, all frames
+/// of held positions 4 and 9 are scored, and none enter the validation fit.
+/// Supply one-based slots 1..=9 first, then one block of 15 repeats per
+/// multi-frame slot. Single-frame retakes have no appended block.
+pub fn solve_cbr1_bursts(
+    factory: &ScannerCalibration,
+    board: &CalibrationBoard,
+    poses: &[CalibrationPoseCapture],
+    cfg: &CalibrationSolveConfig,
+    groups: &[usize],
+) -> Result<CalibrationSolveReport, String> {
+    solve_with_groups(factory, board, poses, cfg, CaptureSet::Bursts(groups))
+}
+
+#[derive(Clone, Copy)]
+enum CaptureSet<'a> {
+    Individual,
+    Augmented(&'a [usize]),
+    Bursts(&'a [usize]),
+}
+
+fn solve_with_groups(
+    factory: &ScannerCalibration,
+    board: &CalibrationBoard,
+    poses: &[CalibrationPoseCapture],
+    cfg: &CalibrationSolveConfig,
+    captures: CaptureSet<'_>,
+) -> Result<CalibrationSolveReport, String> {
+    let groups = match captures {
+        CaptureSet::Individual => None,
+        CaptureSet::Augmented(ids) | CaptureSet::Bursts(ids) => {
+            if ids.len() != poses.len()
+                || !ids.starts_with(&[1, 2, 3, 4, 5, 6, 7, 8, 9])
+                || ids.iter().any(|g| !(1..=9).contains(g))
+            {
+                return Err("Expected nine ordered CBR1 positions followed by labeled repeats".into());
+            }
+            if matches!(captures, CaptureSet::Bursts(_)) {
+                let mut seen = [false; 9];
+                for block in ids[9..].chunks(15) {
+                    let slot = block[0] - 1;
+                    if seen[slot] || block.len() != 15 || block.iter().any(|&id| id != block[0]) {
+                        return Err("Expected one frame or a complete 16-frame burst per CBR1 position".into());
+                    }
+                    seen[slot] = true;
+                }
+            }
+            Some(ids)
+        }
+    };
     if poses.len() < 3 {
         return Err(format!(
             "At least 3 distinct poses are required for safe calibration (got {})",
@@ -1113,25 +1331,61 @@ pub fn solve_cbr1_calibration(
     let (calibrated, planes_updated) = solve_core(factory, board, poses, cfg)?;
     let calibrated_metrics = evaluate_calibration_on_poses(&calibrated, board, poses);
 
-    // Hold-out cross-validation when >= 5 poses exist: hold out one interior pose & one tilted pose
-    // (indices `poses.len() / 3` and `poses.len() - 1`), train on the rest, evaluate on held-out.
+    // Choose the hold-out indices from the original sequence, not appended views.
+    let mut paired = holdout::PairedDepth::default();
+    let mut ray_details = Vec::new();
     let (holdout_factory_metrics, holdout_calibrated_metrics) = if poses.len() >= 5 {
-        let h1 = poses.len() / 3;
-        let h2 = poses.len() - 1;
+        let originals = if groups.is_some() { 9 } else { poses.len() };
+        let h1 = originals / 3;
+        let h2 = originals - 1;
         let mut train = Vec::with_capacity(poses.len() - 2);
-        let mut test = Vec::with_capacity(2);
+        let mut test = Vec::new();
+        let mut test_indices = Vec::new();
         for (i, p) in poses.iter().enumerate() {
-            if i == h1 || i == h2 {
-                test.push(p.clone());
+            let original = i == h1 || i == h2;
+            if original || groups.is_some_and(|g| g[i] == g[h1] || g[i] == g[h2]) {
+                if original || matches!(captures, CaptureSet::Bursts(_)) {
+                    test_indices.push(i);
+                    test.push(p.clone());
+                }
             } else {
                 train.push(p.clone());
             }
         }
-        if let Ok((ho_cal, _)) = solve_core(factory, board, &train, cfg) {
-            (
-                Some(evaluate_calibration_on_poses(factory, board, &test)),
-                Some(evaluate_calibration_on_poses(&ho_cal, board, &test)),
-            )
+        if let Ok((ho_cal, fitted)) = solve_core(factory, board, &train, cfg) {
+            let mut rays = vec![[None; 2]; test.iter().map(|p| p.laser_obs.len()).sum()];
+            let mut misses = vec![[None; 2]; rays.len()];
+            let [reference, candidate] = [0, 1].map(|j| {
+                evaluate_with_misses(
+                    [factory, &ho_cal][j],
+                    board,
+                    &test,
+                    |i, dz, _, _, _, _| rays[i][j] = Some(dz),
+                    |i, reason| misses[i][j] = Some(reason),
+                )
+            });
+            let indexed = test.iter().zip(test_indices).flat_map(|(p, index)| {
+                p.laser_obs.iter().enumerate().map(move |(sample, obs)| (index + 1, sample, obs))
+            });
+            for (k, ((position, sample, obs), errors)) in indexed.zip(rays).enumerate() {
+                let i = obs.plane_index as usize;
+                if i < 7 && fitted[i] && planes_updated[i] {
+                    paired.observe(i, errors);
+                    if ray_details.len() < 16 {
+                        let j = match errors.map(|e| e.is_some_and(f64::is_finite)) {
+                            [true, false] => 1,
+                            [false, true] => 0,
+                            _ => continue,
+                        };
+                        let side = ["factory", "candidate"][j];
+                        let reason = misses[k][j].map_or_else(|| "unclassified".into(), |r| format!("{r:?}"));
+                        ray_details.push(format!(
+                            "Hold-out input={position} sample={sample} plane={i} missing={side}: {reason}"
+                        ));
+                    }
+                }
+            }
+            (Some(reference), Some(candidate))
         } else {
             (None, None)
         }
@@ -1162,7 +1416,9 @@ pub fn solve_cbr1_calibration(
             baseline_delta_mm, cfg.max_baseline_delta_mm
         ));
     }
-    if stereo_rotation_delta_deg > cfg.max_stereo_rotation_deg {
+    if !stereo_rotation_delta_deg.is_finite() || !cfg.max_stereo_rotation_deg.is_finite() {
+        gate_failures.push("Invalid stereo rotation or rotation limit".to_string());
+    } else if stereo_rotation_delta_deg > cfg.max_stereo_rotation_deg {
         gate_failures.push(format!(
             "Stereo rotation shifted by {:.3}° (limit {:.1}°)",
             stereo_rotation_delta_deg, cfg.max_stereo_rotation_deg
@@ -1203,6 +1459,36 @@ pub fn solve_cbr1_calibration(
             "Calibrated laser depth RMS ({:.4} mm) is worse than factory ({:.4} mm)",
             calibrated_metrics.laser_depth_rms_mm, factory_metrics.laser_depth_rms_mm
         ));
+    }
+    // Factory fallback in a training fold is not evidence for a fitted laser sheet.
+    if poses.len() >= 5 && planes_updated.iter().any(|&v| v) {
+        if let Some([a, b]) = paired.rms() {
+            if !a.is_finite() || !b.is_finite() || b > a + 0.025 {
+                gate_failures.push(format!(
+                    "Hold-out laser paired depth RMS: {b:.4} mm vs factory {a:.4} mm"
+                ));
+            }
+        }
+        if paired.unpaired != [0, 0] {
+            warnings.push(format!(
+                "Hold-out laser rays: {} paired, {} factory only, {} calibration only",
+                paired.counts.iter().sum::<usize>(), paired.unpaired[0], paired.unpaired[1]
+            ));
+            warnings.extend(ray_details);
+        }
+        let missing: Vec<_> = (0..7)
+            .filter(|&i| planes_updated[i] && paired.counts[i] == 0)
+            .collect();
+        if !missing.is_empty() {
+            let message = format!(
+                "Hold-out laser: no training fit or depth comparison for plane indices {missing:?}"
+            );
+            if missing.len() == planes_updated.iter().filter(|&&v| v).count() {
+                gate_failures.push(message);
+            } else {
+                warnings.push(message);
+            }
+        }
     }
     if let (Some(hf), Some(hc)) = (&holdout_factory_metrics, &holdout_calibrated_metrics) {
         if cfg.refine_stereo_extrinsics && hc.cmm_rms_3d_mm > hf.cmm_rms_3d_mm + 0.025 {
@@ -1321,6 +1607,18 @@ mod tests {
                 flip_x: true,
             },
         }
+    }
+
+    #[test]
+    fn rotation_gate_sees_small_and_borderline_changes() {
+        let base = centered_pose(9., 7., 4., 300.).rotation;
+        for angle in [0.001, 1.5001, 179.999] {
+            let delta = centered_pose(0., 0., angle, 300.).rotation;
+            let changed = mat3_mul(&delta, &base).map(|row| row.map(|x| x * 1.000001));
+            let measured = rotation_angle_deg(&base, &changed);
+            assert!((measured - angle).abs() < 1e-9, "{angle} -> {measured}");
+        }
+        assert!(!rotation_angle_deg(&base, &[[0.; 3]; 3]).is_finite());
     }
 
     fn centered_pose(rx_deg: f64, ry_deg: f64, rz_deg: f64, z_mm: f64) -> RigidTransform {
@@ -1455,6 +1753,379 @@ mod tests {
     }
 
     #[test]
+    fn depth_response_includes_changing_disparity_correction() {
+        let mut c = ground_truth_raptor_cal();
+        c.ir1_distortion = BrownDistortion::default();
+        c.ir2_distortion = BrownDistortion::default();
+        c.ir1_to_ir2 = RigidTransform::default();
+        c.ir1_to_ir2.translation = [-100., 0., 0.];
+        let z = 300.;
+        let obs = PoseLaserObservation {
+            plane_index: 0,
+            ir1_cal_uv: [c.ir1_intrinsics.cx, c.ir1_intrinsics.cy],
+            ir2_cal_uv: [c.ir2_intrinsics.cx - 100. * c.ir2_intrinsics.fx / z, c.ir2_intrinsics.cy],
+        };
+        // Rectified: corrected depth Z²/(Z+k), k = scale/(B*f2).
+        let k = 30.;
+        let scale = k * 100. * c.ir2_intrinsics.fx;
+        let factor = z * (z + 2. * k) / (z + k).powi(2);
+        for swap in [false, true] {
+            for flip in [false, true] {
+                c.frame_mapping.swap_cameras = swap;
+                c.frame_mapping.flip_x = flip;
+                let a = validation::column_response(&c, [0., 0., 1.], &obs).unwrap();
+                let b = validation::depth_response(&c, [0., 0., 1.], &obs, scale, 1e-4).unwrap();
+                for i in 0..2 {
+                    assert!((b[i][1] - factor * a[i][1]).abs() < 1e-6);
+                }
+            }
+        }
+        assert!(validation::depth_response(&c, [0., 0., 1.], &obs, scale, 0.).is_none());
+    }
+
+    #[test]
+    fn stereo_column_sensitivity_matches_rectified_depth_and_raw_mapping() {
+        let mut c = ground_truth_raptor_cal();
+        c.ir1_distortion = BrownDistortion::default();
+        c.ir2_distortion = BrownDistortion::default();
+        c.ir1_to_ir2 = RigidTransform::default();
+        c.ir1_to_ir2.translation = [-100., 0., 0.];
+        for depth in [200., 400.] {
+            let mut obs = PoseLaserObservation {
+                plane_index: 0,
+                ir1_cal_uv: [c.ir1_intrinsics.cx, c.ir1_intrinsics.cy],
+                ir2_cal_uv: [c.ir2_intrinsics.cx - 100. * c.ir2_intrinsics.fx / depth, c.ir2_intrinsics.cy],
+            };
+            for swap in [false, true] {
+                for flip in [false, true] {
+                    c.frame_mapping.swap_cameras = swap;
+                    c.frame_mapping.flip_x = flip;
+                    let mut expected = [-1. / c.ir1_intrinsics.fx, 1. / c.ir2_intrinsics.fx];
+                    if swap { expected.swap(0, 1); }
+                    let j = validation::column_response(&c, [0., 0., -1.], &obs).unwrap();
+                    for ([z, normal], slope) in j.into_iter().zip(expected) {
+                        let dz = slope * depth * depth / 100. * if flip { -1. } else { 1. };
+                        assert!((z - dz).abs() < 1e-6 && (normal + dz).abs() < 1e-6);
+                    }
+                }
+            }
+            obs.ir2_cal_uv[0] = c.ir2_intrinsics.cx;
+            assert!(validation::column_response(&c, [0., 0., 1.], &obs).is_none());
+        }
+    }
+
+    #[test]
+    fn offset_stereo_recovers_depth_without_using_the_laser_sheet() {
+        let mut c = ground_truth_raptor_cal();
+        c.laser_planes.clear();
+        let p = [10., 13., 300.];
+        let (x, y) = project_point(p, &c.ir1_intrinsics, &c.ir1_distortion).unwrap();
+        let (u, v) = project_point(
+            c.ir1_to_ir2.transform_point(p),
+            &c.ir2_intrinsics,
+            &c.ir2_distortion,
+        )
+        .unwrap();
+        let obs = PoseLaserObservation {
+            plane_index: 0,
+            ir1_cal_uv: [x, y],
+            ir2_cal_uv: [u + 0.4, v],
+        };
+        let (mid, gap) = validation::stereo_midpoint(&c, &obs, 0.4).unwrap();
+        assert!((mid[2] - 300.).abs() < 1e-5 && gap < 1e-6);
+        assert!((validation::stereo_midpoint(&c, &obs, 0.).unwrap().0[2] - 300.).abs() > 0.01);
+        assert!(validation::stereo_midpoint(&c, &obs, f64::NAN).is_none());
+    }
+
+    #[test]
+    fn epipolar_segment_recovers_fractional_row_without_extrapolation() {
+        let c = ground_truth_raptor_cal();
+        let p = [10., 13., 300.];
+        let (x, y) = project_point(p, &c.ir1_intrinsics, &c.ir1_distortion).unwrap();
+        let (u, v) = project_point(
+            c.ir1_to_ir2.transform_point(p), &c.ir2_intrinsics, &c.ir2_distortion,
+        ).unwrap();
+        let stripe = |dy: f64| [u + 0.3 * dy, v + dy];
+        let hit = |a, b| validation::epipolar_segment(&c, [x, y], stripe(a), stripe(b));
+        for (a, b) in [(-0.25, 0.75), (0.75, -0.25)] {
+            let (mid, skew) = hit(a, b).unwrap();
+            assert!((mid[2] - p[2]).abs() < 1e-5 && skew < 1e-6);
+        }
+        assert!(hit(0.25, 1.25).is_none());
+        assert!(hit(0., 0.).is_none());
+        assert!(hit(f64::NAN, 1.).is_none());
+    }
+
+    #[test]
+    fn spatial_support_uses_gated_glass_hits_from_other_poses_on_same_sheet() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let make = |z| synthesize_pose("view", &cal, &board, &centered_pose(0., 0., 0., z), 1);
+        let mut target = make(300.);
+        let mut skipped = target.clone();
+        skipped.dots.clear();
+        let mut near = make(270.);
+        let mut far = make(330.);
+        for p in [&mut near, &mut far] {
+            p.laser_obs.retain(|o| o.plane_index == 3);
+        }
+        let mut miss = near.laser_obs[0];
+        miss.ir2_cal_uv[0] += 12.;
+        target.laser_obs.insert(0, miss);
+        let poses = [near, skipped, target, far];
+        let rows = coverage::spatial_support(&cal, &poses, &board).unwrap();
+        assert_eq!(rows.len(), poses.len());
+        for (row, pose) in rows.iter().zip(&poses) {
+            assert_eq!(row.len(), pose.laser_obs.len());
+        }
+        assert!(rows[1].iter().all(Option::is_none));
+        assert_eq!(rows[2][0], None);
+        assert!(rows[2].contains(&Some(true)));
+        assert!(rows[0].contains(&Some(false)));
+        for (hit, obs) in rows[2].iter().zip(&poses[2].laser_obs) {
+            if obs.plane_index != 3 {
+                assert_eq!(*hit, None);
+            }
+        }
+    }
+
+    #[test]
+    fn laser_holdout_reports_stereo_miss_at_original_index() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let mut pose = synthesize_pose("test", &cal, &board, &centered_pose(0., -9., 0., 280.), 1);
+        let mut ids = Vec::new();
+        evaluate_with_depth(&cal, &board, std::slice::from_ref(&pose), |i, _, _, _, _, _| ids.push(i));
+        let id = ids[0];
+        let target = pose.laser_obs.len() + id;
+        let original = pose.clone();
+        pose.laser_obs[id].ir2_cal_uv[0] += 12.;
+        let mut misses = Vec::new();
+        evaluate_with_misses(
+            &cal, &board, &[original, pose],
+            |i, _, _, _, _, _| assert_ne!(i, target),
+            |i, reason| misses.push((i, reason)),
+        );
+        assert!(!misses.iter().any(|&(i, _)| i == id));
+        assert!(misses.iter().any(|&(i, reason)| i == target
+            && matches!(reason, BoardMiss::Stereo { distance_px } if distance_px > 8.)));
+    }
+
+    #[test]
+    fn laser_holdout_preserves_indices_across_skipped_views() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let pose = synthesize_pose("test", &cal, &board, &centered_pose(0., -9., 0., 280.), 1);
+        let n = pose.laser_obs.len();
+        let mut skipped = pose.clone();
+        skipped.dots.clear();
+        let mut ids = Vec::new();
+        let m = evaluate_with_depth(&cal, &board, &[pose.clone(), skipped, pose],
+            |i, _, _, _, _, _| ids.push(i));
+        assert_eq!(ids.len(), m.laser_sample_count);
+        assert!(!ids.is_empty());
+        let (first, last) = ids.split_at(ids.len() / 2);
+        assert!(first.iter().zip(last).all(|(&a, &b)| b == a + 2 * n));
+    }
+
+    #[test]
+    fn training_does_not_silently_fit_wrong_laser_ids_or_missing_stereo() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let mut poses: Vec<_> = [200., 230., 260., 290., 320., 350.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, z)| {
+                synthesize_pose(
+                    "test",
+                    &cal,
+                    &board,
+                    &centered_pose(0., -9., 0., z),
+                    i as u64,
+                )
+            })
+            .collect();
+        let solve = |p: &[CalibrationPoseCapture]| {
+            solve_core(&cal, &board, p, &CalibrationSolveConfig::default())
+        };
+        assert!(solve(&poses).is_ok());
+        let id = poses[0].laser_obs[0].plane_index;
+        poses[0].laser_obs[0].plane_index = (id + 1) % 7;
+        assert!(solve(&poses).is_err(), "mislabeled sheet entered fit");
+        poses[0].laser_obs[0].plane_index = id;
+        poses[0].laser_obs[0].ir2_cal_uv[0] = f64::NAN;
+        assert!(solve(&poses).is_err(), "missing stereo entered fit");
+    }
+
+    fn burst_poses(
+        groups: &[usize],
+        cal: &ScannerCalibration,
+        board: &CalibrationBoard,
+    ) -> Vec<CalibrationPoseCapture> {
+        groups.iter().enumerate().map(|(i, &slot)| {
+            let pose = centered_pose(0., -9., 0., 184. + 16. * slot as f64);
+            synthesize_pose("burst", cal, board, &pose, i as u64)
+        }).collect()
+    }
+
+    #[test]
+    fn bursts_fit_all_frames_but_validate_entire_unseen_positions() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let cfg = CalibrationSolveConfig::default();
+        let groups: Vec<_> = (1..=9)
+            .chain((1..=9).flat_map(|slot| std::iter::repeat_n(slot, 15)))
+            .collect();
+        let poses = burst_poses(&groups, &cal, &board);
+        let mut held = Vec::new();
+        let mut train = Vec::new();
+        for (pose, &slot) in poses.iter().zip(&groups) {
+            if matches!(slot, 4 | 9) {
+                held.push(pose.clone());
+            } else {
+                train.push(pose.clone());
+            }
+        }
+        let fit = solve_cbr1_bursts(&cal, &board, &poses, &cfg, &groups).unwrap();
+        assert_eq!(fit.calibrated_metrics.pose_count, 144);
+        assert_eq!(fit.holdout_calibrated_metrics.as_ref().unwrap().pose_count, 32);
+        assert_eq!(train.len(), 112);
+        let (independent, _) = solve_core(&cal, &board, &train, &cfg).unwrap();
+        assert_eq!(fit.holdout_factory_metrics.unwrap(), evaluate_calibration_on_poses(&cal, &board, &held));
+        assert_eq!(fit.holdout_calibrated_metrics.unwrap(), evaluate_calibration_on_poses(&independent, &board, &held));
+        assert_eq!(fit.calibrated, solve_core(&cal, &board, &poses, &cfg).unwrap().0);
+    }
+
+    #[test]
+    fn bursts_allow_single_frame_retakes_but_reject_partial_or_misgrouped_slots() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let cfg = CalibrationSolveConfig { min_depth_span_mm: 500., ..Default::default() };
+        let mut groups: Vec<_> = (1..=9).chain([4; 15]).chain([6; 15]).collect();
+        let poses = burst_poses(&groups, &cal, &board);
+        let fit = solve_cbr1_bursts(&cal, &board, &poses, &cfg, &groups).unwrap();
+        assert_eq!(fit.holdout_calibrated_metrics.unwrap().pose_count, 17);
+        assert!(!fit.safety_passed);
+        assert!(fit.gate_failures.iter().any(|g| g.contains("depth span")));
+        assert!(solve_cbr1_bursts(&cal, &board, &poses[..38], &cfg, &groups[..38]).is_err());
+        groups.swap(9, 24);
+        assert!(solve_cbr1_bursts(&cal, &board, &poses, &cfg, &groups).is_err());
+    }
+
+    #[test]
+    fn bursts_pair_laser_rays_even_if_only_last_held_frame_has_samples() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let cfg = CalibrationSolveConfig::default();
+        let groups: Vec<_> = (1..=9).chain([9; 15]).collect();
+        let mut poses = burst_poses(&groups, &cal, &board);
+        for i in [3].into_iter().chain(8..23) {
+            poses[i].laser_obs.clear();
+        }
+        let fit = solve_cbr1_bursts(&cal, &board, &poses, &cfg, &groups).unwrap();
+        assert!(fit.planes_updated.iter().any(|&v| v));
+        assert!(fit.safety_passed, "{:?}", fit.gate_failures);
+        poses.last_mut().unwrap().laser_obs.clear();
+        let empty = solve_cbr1_bursts(&cal, &board, &poses, &cfg, &groups).unwrap();
+        assert!(!empty.safety_passed);
+        assert!(empty.gate_failures.iter().any(|g| g.contains("Hold-out laser")));
+    }
+
+    #[test]
+    fn grouped_spatial_support_excludes_nonadjacent_repeats() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let mut poses = burst_poses(&[1, 4, 8], &cal, &board);
+        let baseline = coverage::spatial_support(&cal, &poses, &board).unwrap();
+        assert!(baseline[0].contains(&Some(false)));
+        poses.push(poses[0].clone());
+        let grouped = |ids: &[usize]| coverage::grouped_spatial_support(&cal, &poses, &board, ids);
+        let rows = grouped(&[1, 4, 8, 1]).unwrap();
+        assert_eq!(&rows[..3], baseline);
+        assert_eq!(rows[3], baseline[0]);
+        assert!(grouped(&[1, 4, 8]).is_err());
+    }
+
+    #[test]
+    fn augmented_validation_excludes_repeats_of_both_test_positions() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let cfg = CalibrationSolveConfig::default();
+        let poses: Vec<_> = (0..11)
+            .map(|i| {
+                let pose = centered_pose(0., -9., 0., 200. + 16. * i as f64);
+                synthesize_pose("test", &cal, &board, &pose, i)
+            })
+            .collect();
+        let base = solve_cbr1_calibration(&cal, &board, &poses[..9], &cfg).unwrap();
+        let groups = [1, 2, 3, 4, 5, 6, 7, 8, 9, 4, 9];
+        let fit = solve_cbr1_augmented(&cal, &board, &poses, &cfg, &groups).unwrap();
+        assert!(base.holdout_calibrated_metrics.is_some());
+        assert_eq!(fit.holdout_calibrated_metrics, base.holdout_calibrated_metrics);
+        assert_eq!(fit.calibrated_metrics.pose_count, 11);
+        assert_ne!(fit.calibrated, base.calibrated);
+        assert!(solve_cbr1_augmented(&cal, &board, &poses, &cfg, &groups[..9]).is_err());
+    }
+
+    #[test]
+    fn laser_holdout_needs_fitted_planes_and_test_measurements() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let poses: Vec<_> = [200., 230., 260., 290., 320., 350.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, z)| {
+                synthesize_pose("test", &cal, &board, &centered_pose(0., -9., 0., z), i as u64)
+            })
+            .collect();
+        let solve = |p: &[CalibrationPoseCapture]| {
+            solve_cbr1_calibration(&cal, &board, p, &CalibrationSolveConfig::default()).unwrap()
+        };
+        let control = solve(&poses);
+        assert!(control.safety_passed, "{:?}", control.gate_failures);
+        let mut partial = poses.clone();
+        for i in [2, 5] {
+            partial[i].laser_obs.retain(|d| d.plane_index != 3);
+        }
+        let partial = solve(&partial);
+        assert!(partial.safety_passed && partial.planes_updated[3]);
+        assert!(partial.warnings.iter().any(|w| w.contains("indices [3]")));
+        for remove_test in [true, false] {
+            let mut incomplete = poses.clone();
+            for (i, pose) in incomplete.iter_mut().enumerate() {
+                if matches!(i, 2 | 5) == remove_test {
+                    pose.laser_obs.clear();
+                }
+            }
+            let report = solve(&incomplete);
+            assert!(report.planes_updated.iter().any(|&v| v));
+            assert!(!report.safety_passed, "missing test data: {remove_test}");
+            assert!(report.gate_failures.iter().any(|s| s.contains("Hold-out laser")));
+        }
+    }
+
+    #[test]
+    fn bundle_requires_both_projections_for_every_observation() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = ground_truth_raptor_cal();
+        let bp = centered_pose(1., -9., 3., 280.);
+        let mut poses = [synthesize_pose("test", &cal, &board, &bp, 17)];
+        let tf = cal.ir1_to_ir2;
+        let valid = stereo_ba_cost(&poses, &[bp], &tf, &cal);
+        assert!(valid.is_finite() && valid > 0.);
+        let mut behind = bp;
+        behind.translation[2] = -280.;
+        let mut wrong = tf;
+        wrong.translation[2] = -600.;
+        let both = stereo_ba_cost(&poses, &[behind], &tf, &cal);
+        let second = stereo_ba_cost(&poses, &[bp], &wrong, &cal);
+        assert!(both.is_infinite() && second.is_infinite(), "{valid} {both} {second}");
+        assert!(stereo_ba_cost(&poses, &[], &tf, &cal).is_infinite());
+        poses[0].dots[0].ir2_cal_uv[1] = f64::NAN;
+        assert!(optimize_stereo_bundle(&poses, &cal, true).is_none());
+    }
+
+    #[test]
     fn recovers_perturbed_stereo_and_all_7_laser_planes_with_holdout_validation() {
         let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
         let true_cal = ground_truth_raptor_cal();
@@ -1505,6 +2176,148 @@ mod tests {
             plane.c += 0.0005 * ((p as f64) - 3.0);
         }
 
+        let folds = validate_cbr1_lengths(
+            &drifted_factory,
+            &board,
+            &poses,
+            &CalibrationSolveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(folds.len(), poses.len());
+        let mut repeated = poses.clone();
+        let mut retake = poses[0].clone();
+        for obs in &mut retake.laser_obs {
+            obs.ir1_cal_uv[0] += 0.125;
+        }
+        repeated.push(retake);
+        let mut ids: Vec<_> = (0..poses.len()).collect();
+        let grouped = |groups: &[usize]| {
+            validate_cbr1_grouped_lengths(
+                &drifted_factory,
+                &board,
+                &repeated,
+                &CalibrationSolveConfig::default(),
+                groups,
+            )
+        };
+        assert!(grouped(&ids).is_err());
+        assert!(grouped(&vec![0; repeated.len()]).is_err());
+        ids.push(0);
+        let audit = grouped(&ids).unwrap();
+        assert_eq!(audit.len(), repeated.len());
+        assert_eq!(audit[0].depth_errors, folds[0].depth_errors);
+        assert_eq!(audit[0].training_rays, audit.last().unwrap().training_rays);
+        assert_ne!(audit[0].depth_errors, audit.last().unwrap().depth_errors);
+        // An artificial shift on the held-out pose must not enter its estimate.
+        let mut shifted = poses.clone();
+        for (i, pose) in shifted.iter_mut().enumerate() {
+            for obs in &mut pose.laser_obs {
+                obs.ir2_cal_uv[0] += if i == 0 { -0.5 } else { 0.25 };
+            }
+        }
+        let shifted = validate_cbr1_lengths(
+            &drifted_factory, &board, &shifted, &CalibrationSolveConfig::default(),
+        ).unwrap();
+        let delta = shifted[0].secondary_bias_px.unwrap() - folds[0].secondary_bias_px.unwrap();
+        assert!((delta - 0.25).abs() < 1e-6, "training shift {delta}");
+        let mut poisoned = poses.clone();
+        for obs in &mut poisoned[0].laser_obs {
+            obs.ir2_cal_uv[0] += 0.6;
+        }
+        let check = validate_cbr1_lengths(
+            &drifted_factory, &board, &poisoned, &CalibrationSolveConfig::default(),
+        ).unwrap();
+        let scale = folds[0].secondary_scale_px_mm2.unwrap();
+        assert_eq!(check[0].secondary_scale_px_mm2, Some(scale));
+        assert_ne!(shifted[0].secondary_scale_px_mm2, Some(scale));
+        let obs = &poses[0].laser_obs[0];
+        let [_, _, z, offset] = folds[0].depth_stereo_control(obs).unwrap();
+        assert!((offset * z * z - scale).abs() < 1e-8);
+        let dual = validate_cbr1_dual_lengths(
+            &drifted_factory, &board, &poses, &CalibrationSolveConfig::default(),
+        ).unwrap();
+        for (one, two) in folds.iter().zip(&dual) {
+            assert_eq!(one.stereo_control, two.stereo_control);
+            assert_eq!(one.stereo_control.len(), poses[one.index].laser_obs.len());
+            assert!(one.stereo_control.iter().flatten().any(|[z, gap]| {
+                z.abs() < 0.05 && (0.0..0.05).contains(gap)
+            }));
+            assert_eq!(one.rms_mm, two.rms_mm);
+            assert!(two.training_rays.iter().all(|&[a,b]| b > 0 && b <= a));
+            assert!(two.laser_planes_updated.iter().all(|&v| v));
+            assert_ne!(one.depth_errors, two.depth_errors);
+            assert!(two.laser_depth_mm[1].unwrap() < 0.05);
+        }
+        for (i, f) in folds.iter().enumerate() {
+            assert_eq!(f.index, i);
+            for span in f.fitted_z_mm {
+                let [lo, hi] = span.unwrap();
+                assert!(lo < hi);
+                if i == 0 {
+                    assert!(lo > 210., "nearest pose leaked into training: {lo}");
+                } else if i == 4 {
+                    assert!(hi < 360., "farthest pose leaked into training: {hi}");
+                }
+            }
+            let n = poses[i].dots.len();
+            assert_eq!(f.pairs.len(), n * (n - 1) / 2);
+            assert!(f.rms_mm[1] < f.rms_mm[0]);
+            assert_eq!(f.depth_errors.len(), poses[i].laser_obs.len());
+            let frozen = f.frozen_depth_errors(&board, &poses[i]);
+            assert_eq!(frozen, f.depth_errors.iter().map(|d| d[1]).collect::<Vec<_>>());
+            let mut probe = poses[i].clone();
+            let k = frozen.iter().position(Option::is_some).unwrap();
+            probe.laser_obs[k].ir1_cal_uv[0] += 0.1;
+            let changed = f.frozen_depth_errors(&board, &probe);
+            assert_ne!(changed[k], frozen[k]);
+            assert_eq!(f.frozen_depth_errors(&board, &poses[i]), frozen);
+            assert_eq!(f.secondary_mm.len(), f.depth_errors.len());
+            assert_eq!(f.primary_mm.len(), f.depth_errors.len());
+            assert_eq!(f.joint_mm.len(), f.depth_errors.len());
+            for (k, obs) in poses[i].laser_obs.iter().enumerate() {
+                assert_eq!(f.primary_mm[k].is_some(), f.depth_errors[k][1].is_some());
+                assert_eq!(f.view[k].is_some(), f.primary_mm[k].is_some());
+                if let Some(view) = f.view[k] {
+                    let [du, dv] = view.secondary_delta_px;
+                    assert!(du.hypot(dv) <= 3.2);
+                    let shift = view.sheet_minus_board_px.unwrap();
+                    assert!(shift.iter().all(|v| v.is_finite()));
+                    assert!(shift[0].hypot(shift[1]) < 3.2);
+                    assert!((70.0..=850.0).contains(&view.z_mm));
+                    assert!((0.0..=90.0).contains(&view.tilt_deg));
+                }
+                if obs.ir1_cal_uv[1].fract() != 0.0 {
+                    assert!(f.joint_mm[k].is_none(), "never round an observed row");
+                }
+            }
+            for (dz, secondary) in f.depth_errors.iter().zip(&f.secondary_mm) {
+                if dz[1].is_none() {
+                    assert!(secondary.is_none());
+                }
+            }
+            assert!(f.secondary_mm.iter().flatten().any(|e| e.abs() < 0.1));
+            let [a, b] = f.pairs[0].dots;
+            let groups = f.endpoint_rms([a, b]);
+            assert_eq!(groups.map(|x| x.unwrap().0), [n - 2, n - 2, (n - 2) * (n - 3) / 2]);
+            assert_eq!(f.endpoint_rms([b, a]), [groups[1], groups[0], groups[2]]);
+            for j in 0..2 {
+                let values: Vec<_> = f.depth_errors.iter().filter_map(|v| v[j]).collect();
+                assert_eq!(values.len(), f.laser_counts[j]);
+                let rms = (values.iter().map(|x| x * x).sum::<f64>() / values.len() as f64).sqrt();
+                assert!((rms - f.laser_depth_mm[j].unwrap()).abs() < 1e-10);
+            }
+        }
+        let mut bad = poses.clone();
+        bad[0].dots[0].board_mm[0] += 1.;
+        assert!(
+            validate_cbr1_lengths(
+                &drifted_factory,
+                &board,
+                &bad,
+                &CalibrationSolveConfig::default()
+            )
+            .is_err()
+        );
         let report = solve_cbr1_calibration(
             &drifted_factory,
             &board,

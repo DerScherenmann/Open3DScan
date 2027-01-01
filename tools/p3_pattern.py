@@ -75,7 +75,7 @@ def cases(root):
     return json.loads(report.read_text())['captures']
 
 
-def sheets(path, expected):
+def sheets(path, expected, *, cameras=None):
     snapshots = []
     digest = hashlib.sha256()
     with path.open('rb') as src:
@@ -90,6 +90,9 @@ def sheets(path, expected):
             digest.update(head)
             digest.update(data)
             if head[0] == 5 and data.startswith(b'ACTCAL01'):
+                if cameras is not None:
+                    cameras.add((struct.unpack_from('<4d', data, 16),
+                                 struct.unpack_from('<8d', data, 8+3*40)))
                 offset = 8 + 3*40 + 3*64 + 2*96
                 count, = struct.unpack_from('<I', data, offset)
                 snapshots.append((ts, np.array([struct.unpack_from('<B5d', data, offset+4+41*i)
@@ -108,10 +111,11 @@ def labels(p, cal):
     return np.where((first < .005) & (second > .5), ids[order[:, 0]], -1).astype(int)
 
 
-def load(root, meta):
+def load(root, meta, *, world_markers=None, cameras=None):
     tag = meta['capture']
     folder = root / 'raw-stage-cache' / f'capture-{tag}'
-    snaps = sheets(root / 'reference' / f'capture-346570-{tag}.raptor-raw', meta['raw_sha256'])
+    snaps = sheets(root / 'reference' / f'capture-346570-{tag}.raptor-raw', meta['raw_sha256'],
+                   cameras=cameras)
     markers = {}
     for row in (folder / 'marker-observations.jsonl').read_text().splitlines():
         item = json.loads(row)
@@ -142,6 +146,8 @@ def load(root, meta):
             pose = np.frombuffer(data, '<f8', 12, 26)
             p = np.frombuffer(data, '<f4', n*3, 122).reshape(n, 3)
             m = markers.pop((seg, seq, ts))
+            if world_markers is not None:
+                world_markers.append(world(m, pose))
             near = (((p[:, None] - m)**2).sum(axis=2) < 81).any(axis=1)
             cal = next((s for t, s in reversed(snaps) if t <= ts), snaps[0][1])
             chunks.append((world(p, pose), near, np.full(n, len(chunks)), pose[None], labels(p, cal)))

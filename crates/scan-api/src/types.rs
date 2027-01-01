@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+mod paint;
+pub use paint::*;
+
 use crate::resolution::ResolutionMode;
 
 /// Stable identifier for a discovered physical or virtual 3D scanner.
@@ -392,6 +395,23 @@ pub struct MarkerAssessment {
     pub views: u32,
 }
 
+/// IR2 block-alignment check, not a general scanner accuracy rating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StereoIntegrity {
+    #[default]
+    Idle,
+    Stable,
+    Corrected,
+    Invalid,
+}
+
+/// A validated idle read. Keep firmware slot indices; optional zeros mean no reading.
+#[derive(Debug, Clone)]
+pub struct IdleTemperature {
+    pub at: std::time::Instant,
+    pub slots_c: [f32; 10],
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
     pub manual_mode: bool,
@@ -416,6 +436,8 @@ pub struct DeviceStatus {
     pub session_state: ScanSessionState,
     pub idle_start_enabled: bool,
     pub quiet_fan: bool,
+    /// Only present while the quiet-mode safety monitor is running.
+    pub idle_temperatures: Option<std::sync::Arc<Vec<IdleTemperature>>>,
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
@@ -464,6 +486,9 @@ pub struct DeviceStatus {
     pub ir1_missing_estimate: u64,
     pub skipped_fusion: u64,
     pub unpaired_frames: u64,
+    pub stereo_integrity: StereoIntegrity,
+    pub ir2_corrected: u64,
+    pub stereo_blocked: u64,
     /// Median target distance in mm (optimal Raptor range: 150..400 mm)
     pub working_distance_mm: Option<f32>,
     /// Why the latest frame failed to register (see [`TrackingIssue`]); cleared
@@ -506,6 +531,7 @@ impl Default for DeviceStatus {
             session_state: ScanSessionState::Disconnected,
             idle_start_enabled: false,
             quiet_fan: false,
+            idle_temperatures: None,
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,
@@ -545,6 +571,9 @@ impl Default for DeviceStatus {
             ir1_missing_estimate: 0,
             skipped_fusion: 0,
             unpaired_frames: 0,
+            stereo_integrity: StereoIntegrity::Idle,
+            ir2_corrected: 0,
+            stereo_blocked: 0,
             working_distance_mm: None,
             tracking_issue: None,
             marker_distance_advice: MarkerDistanceAdvice::default(),
@@ -587,6 +616,14 @@ pub struct SceneNode {
     pub bounds_mm: [[f32; 3]; 2],
     /// Column-major 4x4 model matrix.
     pub transform: [[f32; 4]; 4],
+}
+
+impl SceneNode {
+    /// World +Z expressed in the rigid node frame (column-major Rᵀ · Z).
+    /// Translation cancels: floor picks, distances and stored planes stay local.
+    pub fn floor_up_local(&self) -> [f32; 3] {
+        [self.transform[0][2], self.transform[1][2], self.transform[2][2]]
+    }
 }
 
 /// Flat GPU-ready point cloud buffers (zero-copy upload to `wgpu` storage/vertex buffers).
@@ -641,6 +678,7 @@ pub enum SelectionTool {
     None,
     Box,
     Lasso,
+    ConnectedBody,
     Brush {
         radius_px: f32,
     },
@@ -724,6 +762,20 @@ pub enum AlignMethod {
 /// Coordinate system alignment operation baked into a point cloud or mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CoordAlignAction {
+    /// CAD PCA: longest axis along X, thinnest along Z.
+    AutoPcaXy { place_on_xy: bool, center_xy: bool },
+    /// Picked plane to Z=0, P1→P2 along X. Orient toward world +Z before flipping.
+    PlaneToXy {
+        points: [[f32; 3]; 3],
+        flip_up: bool,
+        center_xy: bool,
+    },
+    /// Translate only Z to put the lowest point on the XY plane.
+    PlaceOnXyPlane,
+    /// Translate X and Y to center the bounding box on the Z axis.
+    CenterOnZAxis,
+
+    // Legacy Y-up project actions: retain their original semantics on replay.
     /// PCA auto-align: longest axis -> X, second -> Z, height -> Y.
     AutoPca { place_on_xz: bool, center_xz: bool },
     /// Place a 3-point plane flat onto the world X-Z plane (`Y = 0`), optionally centering Y-axis.
@@ -1108,6 +1160,7 @@ pub enum CloudSourceKind { Original, Smoothed, Imported, Mixed, Derived }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloudSourceInfo {
+    pub retained_fields: usize,
     pub node: SceneNodeId,
     pub revision: u64,
     pub kind: CloudSourceKind,
@@ -1144,12 +1197,153 @@ fn new_session_does_not_inherit_a_fixture_or_alignment_targets() {
     assert_eq!(snapshot.scan_marker_mode, MarkerMode::Local);
 }
 
+/// Per-copy quality decisions. Stored separately from RGB and CAD deviation.
+#[derive(Debug, Clone)]
+pub struct OverlapMap {
+    pub seam: Option<std::sync::Arc<SeamRule>>,
+    pub replayable: bool,
+    pub source_revision: u64,
+    pub node: SceneNodeId,
+    pub source: SceneNodeId,
+    pub epoch: u64,
+    pub mesh: std::sync::Weak<MeshBuffer>,
+    pub revision: u64,
+    pub tolerance_mm: f32,
+    pub counts: [usize; 3],
+    pub classes: std::sync::Arc<[u8]>,
+}
+
+impl OverlapMap {
+    pub fn matches(&self, id: SceneNodeId, mesh: &MeshBuffer) -> bool {
+        self.node == id && self.revision == mesh.revision
+            && std::ptr::eq(self.mesh.as_ptr(), mesh)
+            && self.classes.len() == mesh.positions.len()
+    }
+
+    pub fn color(class: u8) -> [u8; 3] {
+        match class {
+            1 => [44, 203, 148],
+            2 => [255, 179, 47],
+            3 => [255, 73, 89],
+            _ => [148, 162, 181],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudFilterKind {
+    Outliers,
+    Islands,
+    Quality,
+}
+
+impl CloudFilterKind {
+    pub fn range(self) -> std::ops::RangeInclusive<f32> {
+        match self {
+            Self::Outliers => 0.2..=10.0,
+            Self::Islands => 0.01..=0.9,
+            Self::Quality => 0.0..=1.0,
+        }
+    }
+}
+
+/// Historical rigid fit, independent of later movement of the reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistrationFit {
+    /// A prerequisite changed after the fit. Do not silently solve again.
+    pub needs_review: bool,
+    pub reference: SceneNodeId,
+    pub method: AlignMethod,
+    pub rotation: [[f64; 3]; 3],
+    pub translation_mm: [f64; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloorCut {
+    /// Immutable fit followed by the editable Transform in `orientation`.
+    pub registration: Option<std::sync::Arc<RegistrationFit>>,
+    pub orientation: Option<CoordAlignAction>,
+    pub filter: Option<(CloudFilterKind, f32)>,
+    /// Sorted original indices: filter domain if a filter is present, exclusion otherwise.
+    pub original_ids: Option<std::sync::Arc<[u32]>>,
+    pub plane_normal: [f32; 3],
+    pub plane_d: f32,
+    pub distance_mm: f32,
+    pub remove_below: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutHistory {
+    pub target: SceneNodeId,
+    pub revision: u64,
+    pub steps: Vec<FloorCut>,
+}
+
+impl Default for CutHistory {
+    fn default() -> Self {
+        Self { target: SceneNodeId(0), revision: 0, steps: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeRecipe {
+    pub target: SceneNodeId,
+    pub revision: u64,
+    pub sources: Vec<SceneNodeId>,
+    pub voxel_mm: f32,
+    pub stale: bool,
+    pub edited: bool,
+}
+
+/// Optional sensor archive. Diagnostics adds logging, never a different scan path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordingMode {
+    #[default]
+    Standard,
+    Full,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordingSettings {
+    pub mode: RecordingMode,
+    /// Requested maximum. Zero selects the automatic limit.
+    pub buffer_mib: u32,
+}
+
+impl RecordingSettings {
+    pub fn validate(self) -> Result<(), String> {
+        if matches!(self.buffer_mib, 0 | 256 | 512 | 1024 | 2048 | 4096) {
+            Ok(())
+        } else {
+            Err("Invalid RAW buffer limit".into())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordingStats {
+    pub queued_bytes: u64,
+    pub peak_bytes: u64,
+    pub budget_bytes: u64,
+    pub write_mbps: f32,
+    pub incomplete: bool,
+}
+
 /// Complete read-only UI state snapshot polled each frame by `egui`.
 #[derive(Debug, Clone, Default)]
 pub struct AppStateSnapshot {
+    pub merges: Vec<MergeRecipe>,
+    pub cuts: Vec<CutHistory>,
+    pub overlap_maps: Vec<OverlapMap>,
+    pub parametric: Vec<ParametricMesh>,
+    pub rebuild_preview: Option<RebuildPreview>,
     /// Next new acquisition only. Continue uses the selected scan's own mode.
     pub marker_mode: MarkerMode,
     pub reference_count: usize,
+    /// RMS of all template marker heights when using the turntable datum.
+    pub turntable_plane_rms_mm: Option<f64>,
     pub scan_marker_mode: MarkerMode,
     /// Same order as `markers`; not an index into the reusable setup.
     pub marker_roles: Vec<MarkerRole>,
@@ -1167,6 +1361,8 @@ pub struct AppStateSnapshot {
     pub device: DeviceStatus,
     pub available_scanners: Vec<DiscoveredScannerInfo>,
     pub recording_raw: bool,
+    pub recording: RecordingSettings,
+    pub recording_stats: RecordingStats,
     /// Session setting: record laser provenance in eligible timeline steps.
     pub laser_plus: bool,
     /// Automatic post-seal capture inspection; None until a capture finishes.
@@ -1185,6 +1381,8 @@ pub struct AppStateSnapshot {
     pub can_undo: bool,
     pub can_redo: bool,
     pub active_job: Option<JobProgress>,
+    /// Per-operation signal. Never reuse this handle for another job or capture.
+    pub job_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub logs: Vec<LogEntry>,
     pub markers: Vec<DetectedMarker>,
     pub scanner_pose: Option<ScannerCameraPose>,
@@ -1216,6 +1414,115 @@ pub struct AppStateSnapshot {
     pub archived_variants: Vec<ArchivedVariantSummary>,
 }
 
+/// A Studio result links to its immediate cloud. An optional integration
+/// request links that cloud to a replayable parent; never infer one by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParametricMesh {
+    /// Session revision of a rebuilt merge awaiting explicit mesh preview.
+    pub pending_merge: Option<u64>,
+    pub paint: PaintPlan,
+    /// Direct fusion surface without Studio postprocessing.
+    pub direct: bool,
+    /// Freeze the fallback grid for clouds without a retained field.
+    pub import_mm: Option<f32>,
+    pub target: SceneNodeId,
+    pub version: u64,
+    pub source: SceneNodeId,
+    pub goals: MeshGoals,
+    pub method: ReconstructionMethod,
+    pub topology: MeshOutputTopology,
+    pub max_perimeter_mm: f32,
+    pub solid: bool,
+    pub main_only: bool,
+    pub fusion: Option<FusionRequest>,
+    pub enabled: bool,
+}
+
+/// Compact vertex diagnostics for transient previews (not part of project files).
+pub mod detail_status {
+    pub const OUTSIDE: u8 = 0;
+    pub const SUPPORTED: u8 = 1;
+    pub const NO_HIT: u8 = 2;
+    pub const UNRELIABLE: u8 = 3;
+    pub const NORMAL: u8 = 4;
+    pub const MULTIPLE: u8 = 5;
+    pub const UNSTABLE: u8 = 6;
+    pub const FOLD: u8 = 7;
+    pub const INVALID: u8 = 8;
+    pub const FRAMES: u8 = 9;
+    pub const COUNT: usize = 10;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildAction {
+    /// Preview the draft and compare feature sizes for one winning layer.
+    ProbeDetail(usize),
+    /// Static triangle copy from a reviewed direct-fusion draft.
+    AdaptiveCopy,
+    Preview,
+    Apply,
+    Variant,
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RebuildPreview {
+    /// Region index and (feature mm, accepted vertices, selected vertices).
+    pub detail_probe: Option<usize>,
+    pub detail_scores: Vec<(f32, usize, usize)>,
+    /// Per vertex: see `detail_status`. All codes >= 2 mean unchanged.
+    pub detail_status: std::sync::Arc<[u8]>,
+    pub displacement: std::sync::Arc<[f32]>,
+    pub draft: ParametricMesh,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub open_edges: usize,
+    pub overfull_edges: usize,
+    pub old_open_edges: usize,
+    pub old_overfull_edges: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionV2 {
+    /// Opt-in, original measurement replay with extent and memory preflight.
+    pub ultra: bool,
+    /// Blend radial and uniform votes using local plane support.
+    pub supported: bool,
+    pub radius_mm: f32,
+    pub isolated: bool,
+    pub outliers: bool,
+}
+
+/// Conservative ODS T13 policy, not a sensor accuracy claim. Use the longest
+/// original side before clipping, and available (not installed) RAM in bytes.
+pub fn ultra_minimum_um(length_um: u64, available_bytes: u64) -> Option<u64> {
+    if available_bytes <= 8_000_000_000 || length_um == 0 {
+        return None;
+    }
+    // Interpolate directly in 10 µm steps to avoid double rounding.
+    let steps = match length_um {
+        ..=100_000 => 2,
+        100_001..=180_000 => 2 + (length_um - 100_000).div_ceil(20_000),
+        180_001..=300_000 => 6 + (length_um - 180_000).div_ceil(30_000),
+        300_001..=500_000 => 10,
+        500_001..=800_000 => 10 + (length_um - 500_000).div_ceil(30_000),
+        _ => 20,
+    };
+    Some((steps * 10).max(if available_bytes <= 16_000_000_000 { 100 } else { 20 }))
+}
+
+impl FusionV2 {
+    pub fn valid_for(self, voxel_mm: f32) -> bool {
+        (0.05..=1.).contains(&self.radius_mm) && self.radius_mm <= 8. * voxel_mm
+    }
+}
+
+impl Default for FusionV2 {
+    fn default() -> Self {
+        Self { ultra: false, supported: false, radius_mm: 0.35, isolated: true, outliers: true }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusionRequest {
     pub source: SceneNodeId,
@@ -1230,6 +1537,10 @@ pub struct FusionRequest {
     pub filter: bool,
     pub raster: f32,
     pub optimize: bool,
+    /// Offline multi-frame plane fitting; retain viewing rays for evidence.
+    pub local_normals: bool,
+    /// None is the original V1 path. V2 always estimates local normals.
+    pub v2: Option<FusionV2>,
     /// Huber residuals, not calibrated per-point uncertainty.
     pub robust: bool,
     /// At most one contribution per voxel per frame.
@@ -1238,6 +1549,9 @@ pub struct FusionRequest {
 #[derive(Debug, Clone)]
 pub struct FusionPreview {
     pub request: FusionRequest,
+    /// Per-observation V2 exclusions. Overlaps count only as isolated.
+    pub isolated_removed: usize,
+    pub outliers_removed: usize,
     pub cloud: std::sync::Arc<PointCloudBuffer>,
     pub full: usize,
     pub frames: usize,
@@ -1423,7 +1737,7 @@ pub struct MeshGoals {
     pub burr_suppression: f32,
     /// Detailerhalt — keep fine detail (limits smoothing & filtering).
     pub detail_preservation: f32,
-    /// Maß- und Formtreue — dimensional accuracy (strict voxel gating, low drift).
+    /// Maß- und Formtreue — dimensional accuracy (limits repair displacement).
     pub dimensional_accuracy: f32,
     /// Gleichmäßige Rundungen — uniform rounds (round-region smoothing).
     pub roundness: f32,
@@ -1580,9 +1894,10 @@ pub fn derive_mesh_recipe(goals: &MeshGoals, voxel_mm: f32) -> MeshRecipe {
         } else {
             ReconstructionMethod::SurfaceNets
         },
-        // Strict observation gating for accuracy/detail, lenient for fast previews.
-        min_weight: lerp(1.0, 2.5, g.dimensional_accuracy * (1.0 - 0.5 * g.detail_preservation)),
-        min_obs_frames: if g.dimensional_accuracy > 0.75 { 2 } else { 1 },
+        // A precision goal limits displacement, not which observations exist.
+        // Explicit support requirements belong to the saved fusion request.
+        min_weight: 1.0,
+        min_obs_frames: 1,
         smooth_iterations_flat: (lerp(0.0, 12.0, g.surface_smoothness) * (1.0 - 0.4 * g.detail_preservation)).round() as u32,
         smooth_iterations_round: (lerp(0.0, 9.0, g.roundness) * (1.0 - 0.3 * g.detail_preservation)).round() as u32,
         smooth_lambda: lerp(0.35, 0.62, g.surface_smoothness),

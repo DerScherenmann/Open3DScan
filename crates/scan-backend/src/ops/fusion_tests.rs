@@ -1,4 +1,116 @@
 use super::*;
+mod parametric;
+mod finish;
+
+#[test]
+#[ignore = "requires ODS_FUSION_DERIVED; read-only 0.1 mm memory regression"]
+fn replay_memory_from_derived() {
+    let file = std::fs::File::open(std::env::var_os("ODS_FUSION_DERIVED").unwrap()).unwrap();
+    let mut reader = scan_io::derived::DerivedReader::open(std::io::BufReader::new(file)).unwrap();
+    let (mut s, mut a, mut r) = fixture(1);
+    let mut t = Timeline::new(0.2, 2., [3; 32], NoiseFilter::Classic);
+    t.geometry = crate::live::history::geometry(&s.clouds[&r.source]);
+    while let Some(record) = reader.next_record().unwrap() {
+        let Some(frame) = record.frame() else { continue };
+        if frame.tracking_quality <= 0. || !frame.pose.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let pose = crate::live::pose_guard::decode(frame.pose.map(f64::from));
+        let points: Vec<_> = frame.points.iter().map(|p| pose.transform_point(p.map(f64::from))).collect();
+        let rays = points.iter().map(|&p| scan_slam::math::normalize(scan_slam::math::sub(pose.t, p))).collect();
+        t.push(frame.timestamp_us, false, points, rays, None, vec![], None);
+    }
+    r.cursor = t.cursor;
+    r.voxel = 0.1;
+    r.band = 0.2;
+    if std::env::var_os("ODS_FUSION_V2").is_some() {
+        r.v2 = Some(scan_api::FusionV2::default());
+    } else {
+        r.support = 2;
+    }
+    s.timelines.insert(r.source, Arc::new(Mutex::new(t)));
+    fusion::preview(&mut s, &mut a, r, Default::default()).unwrap();
+    let preview = a.fusion_preview.unwrap();
+    eprintln!("{} frames, {} surface points, {} MiB TSDF", preview.frames, preview.full, preview.bytes >> 20);
+    assert_eq!(preview.frames, r.cursor);
+    assert!(preview.full > 0);
+}
+
+#[test]
+fn ultra_requires_original_laser_frames() {
+    let (mut s, mut a, mut r) = fixture(1);
+    r.v2 = Some(scan_api::FusionV2 {
+        ultra: true,
+        isolated: false,
+        outliers: false,
+        ..Default::default()
+    });
+    Arc::get_mut(&mut s.timelines[&r.source].lock().unwrap().frames[0])
+        .unwrap()
+        .laser = None;
+    let error = handle_mesh_cmd(
+        &mut s,
+        &mut a,
+        &mut vec![],
+        MeshCmd::FusionPreview(r, Default::default()),
+    )
+    .unwrap_err();
+    assert!(error.contains("Laser"), "{error}");
+    assert!(a.fusion_preview.is_none());
+}
+
+#[test]
+fn ultra_fine_grid_uses_journal_not_coarse_preview() {
+    let (mut s, mut a, mut r) = fixture(1);
+    // A small synthetic part in the journal, deliberately unrelated to the
+    // 12 mm preview so that resampling the latter would fail this check.
+    for frame in &mut s.timelines[&r.source].lock().unwrap().frames {
+        for p in &mut Arc::get_mut(frame).unwrap().points {
+            *p = p.map(|x| x * 0.1);
+        }
+    }
+    r.voxel = 0.02;
+    r.band = 0.06;
+    r.v2 = Some(scan_api::FusionV2 {
+        ultra: true,
+        isolated: false,
+        outliers: false,
+        radius_mm: 0.05,
+        supported: false,
+    });
+    let result = handle_mesh_cmd(
+        &mut s,
+        &mut a,
+        &mut vec![],
+        MeshCmd::FusionPreview(r, Default::default()),
+    );
+    if scan_api::memory::MemoryReading::read()
+        .is_none_or(|m| m.available_mib * 1048576 <= 16_000_000_000)
+    {
+        assert!(result.unwrap_err().contains("RAM"));
+        eprintln!("Ultra: RAM gate only; not enough available memory for 20 µm");
+        return;
+    }
+    result.unwrap();
+    cmd(&mut s, &mut a, MeshCmd::FusionApply(r));
+    let id = a.active_node.unwrap();
+    let cloud = &s.clouds[&id];
+    assert!(!cloud.positions.is_empty());
+    assert!(cloud.positions.iter().all(|p| p[0].abs() < 0.7));
+    assert_eq!(
+        s.merged_sources[&id][0]
+            .volume
+            .lock()
+            .unwrap()
+            .voxel_size_mm,
+        0.02
+    );
+    eprintln!(
+        "Ultra 20 µm: {} points from two synthetic frames",
+        cloud.positions.len()
+    );
+}
+
 #[test]
 fn fusion_graph() {
     let shape: Vec<_> = (0..180)
@@ -38,6 +150,7 @@ fn fusion_wall() {
     assert_eq!(fusion::owners(&p, &n, 1., 0.05), [0, 0, 2, 3]);
 }
 use crate::timeline::{LaserDetail, Timeline};
+mod crop;
 use scan_api::{FusionRequest, MeshCmd, MeshGoals, NoiseFilter, ProjectCmd};
 use std::sync::Mutex;
 fn fixture(n: usize) -> (SceneStore, AppStateSnapshot, FusionRequest) {
@@ -113,6 +226,8 @@ fn fixture(n: usize) -> (SceneStore, AppStateSnapshot, FusionRequest) {
             raster: 0.,
             optimize: false,
             robust: false,
+            v2: None,
+            local_normals: false,
             balance: false,
         },
     )
@@ -275,6 +390,93 @@ fn fusion_cut_evidence_excludes_deleted_halo_before_raster() {
     let history: serde_json::Value = serde_json::from_slice(&record[27..]).unwrap();
     let saved: [f32; 4] = serde_json::from_value(history["evidence"].clone()).unwrap();
     assert_eq!(saved, cut.evidence);
+}
+
+#[test]
+fn fusion_v2_separate_radius_reproducible_without_mutating_source() {
+    let (mut s, mut a, mut r) = fixture(1);
+    let input = s.clouds[&r.source].clone();
+    r.local_normals = true;
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    let v1 = a.fusion_preview.clone().unwrap();
+    r.v2 = Some(scan_api::FusionV2::default());
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    let v2 = a.fusion_preview.clone().unwrap();
+    assert_ne!(v1.cloud.positions.len(), 0);
+    assert!(v1.cloud.positions != v2.cloud.positions);
+    assert_eq!(v2.isolated_removed, 0);
+    let rev = v2.cloud.revision;
+    cmd(&mut s, &mut a, MeshCmd::FusionModel(r, rev));
+    assert_eq!(a.parametric[0].fusion.unwrap().v2, r.v2);
+    assert!(Arc::ptr_eq(&input, &s.clouds[&r.source]));
+}
+
+#[test]
+fn fusion_v2_does_not_inherit_live_noise_pruning() {
+    let (mut s, mut a, mut r) = fixture(0);
+    {
+        let mut t = s.timelines[&r.source].lock().unwrap();
+        t.noise = NoiseFilter::Strict;
+        for i in 1..=185 {
+            t.push(
+                i,
+                i == 185,
+                vec![[25., 0., 0.]],
+                vec![[0., 0., 1.]],
+                None,
+                vec![],
+                None,
+            );
+        }
+        r.cursor = t.cursor;
+    }
+    r.v2 = Some(scan_api::FusionV2 {
+        isolated: false,
+        outliers: false,
+        ..Default::default()
+    });
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    assert!(a.fusion_preview.unwrap().cloud.positions.len() > 1000);
+}
+
+#[test]
+fn fusion_v2_rejects_bad_radius_and_one_frame() {
+    for (n, radius) in [(0, 0.35), (1, 0.), (1, f32::NAN), (1, 1.1)] {
+        let (mut s, mut a, mut r) = fixture(n);
+        r.v2 = Some(scan_api::FusionV2 {
+            radius_mm: radius,
+            ..Default::default()
+        });
+        assert!(fusion::preview(&mut s, &mut a, r, Default::default()).is_err());
+        assert!(a.fusion_preview.is_none());
+    }
+}
+
+#[test]
+fn fusion_local_normals_changes_geometry_without_mutating_source() {
+    let (mut s, mut a, mut r) = fixture(1);
+    let input = s.clouds[&r.source].clone();
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    let classic = a.fusion_preview.clone().unwrap();
+    r.local_normals = true;
+    cmd(&mut s, &mut a, MeshCmd::FusionPreview(r, Default::default()));
+    let fit = a.fusion_preview.clone().unwrap();
+    assert!(classic.cloud.positions != fit.cloud.positions);
+    assert_eq!(fit.frames, classic.frames);
+    cmd(&mut s, &mut a, MeshCmd::FusionApply(r));
+    assert!(Arc::ptr_eq(&input, &s.clouds[&r.source]));
+    let record = fusion::recipe(&s, a.active_node.unwrap()).unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&record[27..]).unwrap();
+    assert_eq!(history["local_normals"], true);
+}
+
+#[test]
+fn fusion_local_normals_rejects_single_frame() {
+    let (mut s, mut a, mut r) = fixture(0);
+    r.local_normals = true;
+    let error = fusion::preview(&mut s, &mut a, r, Default::default()).unwrap_err();
+    assert!(error.contains("zwei Frames"), "{error}");
+    assert!(a.fusion_preview.is_none());
 }
 
 #[test]
@@ -499,6 +701,8 @@ fn fusion_real_project() {
         optimize: false,
         raster: 0.,
         robust: false,
+        v2: None,
+        local_normals: false,
         balance: false,
     };
     let before = a.scene.len();

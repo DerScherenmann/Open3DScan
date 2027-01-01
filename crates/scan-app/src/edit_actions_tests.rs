@@ -181,6 +181,60 @@ fn cloud_category_hosts_fusion_without_mesh_controls() {
 }
 
 #[test]
+fn fusion_ultra_inspector_uses_selected_grid_and_reports_preflight() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    let node = snap.scene[0].id;
+    snap.active_node = Some(node);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_cloud_revision = Some(42);
+    snap.timelines.push(ScanTimeline {
+        node, cursor: 2, frames: 3, voxel_mm: 0.137, noise: NoiseFilter::Classic,
+        steps: Arc::new([0, 0, 1].into_iter().map(|parent| ScanStep {
+            parent, timestamp_us: 0, sample: vec![], laser: None,
+        }).collect()),
+    });
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(snap));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())), WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Edit;
+    press(&mut app, &ctx, "Fusionsmodell");
+    press(&mut app, &ctx, "Ultra Detail");
+    let tool = ribbon::catalog::Tool::FusionCloud;
+    assert!(app.edit_panel.parameters(tool).get("v2").is_none());
+    state.lock().unwrap().timelines[0].cursor = 3;
+    app_frame(&mut app, &ctx);
+    press(&mut app, &ctx, "Ultra Detail");
+    assert!(app_frame(&mut app, &ctx).contains("Laser"));
+    let weighted = app.edit_panel.parameters(tool);
+    assert_eq!(weighted["v2"]["supported"], true);
+    press(&mut app, &ctx, "Nach Messstützung gewichten");
+    assert!(app.edit_panel.parameters(tool)["v2"].get("supported").is_none());
+    assert!(app.edit_panel.restore(tool, &weighted));
+    assert_eq!(app.edit_panel.parameters(tool), weighted);
+    assert!(control.lock().unwrap().edits.is_empty());
+    press(&mut app, &ctx, "Vorschau berechnen");
+    let r = match control.lock().unwrap().edits.as_slice() {
+        [UiCommand::Mesh(MeshCmd::FusionPreview(r, _))] => *r,
+        edits => panic!("{edits:?}"),
+    };
+    assert_eq!((r.source, r.cursor, r.voxel, r.band), (node, 3, 0.137, 3. * 0.137));
+    assert_eq!((r.support, r.raster), (1, 0.));
+    assert!(!r.filter && !r.optimize && !r.robust && !r.balance);
+    let v = r.v2.unwrap();
+    assert!(v.ultra && !v.isolated && !v.outliers && v.valid_for(r.voxel));
+    control.lock().unwrap().events.push(BackendEvent::ToastError("Ultra Detail: Laser fehlt".into()));
+    let frame = app_frame(&mut app, &ctx);
+    assert!(frame.contains("Ultra Detail: Laser fehlt") && !frame.contains("Modell erstellen"));
+    press(&mut app, &ctx, "V2");
+    assert!(app.edit_panel.parameters(tool)["v2"].get("ultra").is_none());
+}
+
+#[test]
 fn fusion_inspector_targets_the_loaded_branch_and_explicit_preview() {
     for model in [false,true] {
     let mut snap = fixture();
@@ -219,7 +273,7 @@ fn fusion_inspector_targets_the_loaded_branch_and_explicit_preview() {
         _ => panic!("expected one preview"),
     };
     assert_eq!((r.source, r.cursor, r.revision), (node, 3, 42));
-    assert!(!r.optimize);
+    assert!(!r.optimize && r.v2.is_none());
     app.settings.saved.language = crate::preferences::Language::English;
     app.settings.saved.floating_tools = true;
     app_frame(&mut app, &ctx);
@@ -234,6 +288,12 @@ fn fusion_inspector_targets_the_loaded_branch_and_explicit_preview() {
     assert!(app.edit_panel.restore(tool, &preset));
     preset["voxel"] = serde_json::json!(0.0);
     assert!(!app.edit_panel.restore(tool, &preset));
+    if model {
+        press(&mut app, &ctx, "V2");
+        let frame = app_frame(&mut app, &ctx);
+        press(&mut app, &ctx, "Weight by measurement support");
+        assert!(frame.contains("Lateral radius") && !frame.contains("Local normals (test)"), "{frame}");
+    }
     press(&mut app, &ctx, "Compute preview");
     let (r, stop) = match control.lock().unwrap().edits.last().unwrap() {
         UiCommand::Mesh(MeshCmd::FusionPreview(r, stop)) => (*r, stop.clone()),
@@ -241,10 +301,14 @@ fn fusion_inspector_targets_the_loaded_branch_and_explicit_preview() {
     };
     state.lock().unwrap().fusion_preview = Some(Arc::new(FusionPreview {
         request:r, cloud:Default::default(), full:0, frames:2, bytes:0, rms:None,
-        pairs:0, quality:0., evidence:[0.;4],
+        pairs:0, quality:0., evidence:[0.;4], isolated_removed:7, outliers_removed:3,
     }));
     let frame = app_frame(&mut app, &ctx);
     assert!(frame.contains("Preview") && !frame.contains("Robust weighting"));
+    if model {
+        assert_eq!(r.v2, Some(FusionV2 {ultra: false, supported: true, radius_mm: 0.35, isolated: true, outliers: true}));
+        assert!(frame.contains("Isolated measurements: 7") && frame.contains("Local outliers: 3"), "{frame}");
+    }
     assert!(frame.contains("Create model"), "{frame}");
     press(&mut app, &ctx, "Show source for comparison");
     assert!(!app.edit_panel.show_fusion(&state.lock().unwrap()));

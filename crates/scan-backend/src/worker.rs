@@ -11,8 +11,52 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+type JobToken = Arc<AtomicBool>;
+thread_local! {
+    static CURRENT_JOB: std::cell::RefCell<Option<JobToken>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn job_checkpoint() -> Result<(), String> {
+    if CURRENT_JOB.with_borrow(|t| t.as_ref().is_some_and(|v| v.load(Ordering::Acquire))) {
+        return Err("Berechnung abgebrochen".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn with_job_token<T>(token: Option<JobToken>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<JobToken>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_JOB.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(CURRENT_JOB.replace(token));
+    f()
+}
+
+fn cancellation_for(cmd: &UiCommand) -> Option<JobToken> {
+    let cmd = match cmd {
+        UiCommand::WithCloudSource { command, .. } => command.as_ref(),
+        other => other,
+    };
+    match cmd {
+        UiCommand::Mesh(
+            MeshCmd::FusionPreview(..)
+            | MeshCmd::GoalMesh { .. }
+            | MeshCmd::PartMesh { .. }
+            | MeshCmd::WithHoleLimit { .. }
+            | MeshCmd::FeatureMesh { .. }
+            | MeshCmd::Precision { action: PrecisionAction::Mesh, .. }
+            | MeshCmd::Rebuild { .. }
+            | MeshCmd::FusionModel(..)
+            | MeshCmd::FusionApply(..),
+        ) => Some(Arc::new(AtomicBool::new(false))),
+        _ => None,
+    }
+}
+
 enum Request {
-    Command(UiCommand, Instant, Option<(u64, &'static str)>),
+    Command(UiCommand, Instant, Option<(u64, &'static str, Option<JobToken>)>),
     Snapshot,
     Stop,
 }
@@ -70,6 +114,7 @@ struct Snapshot {
 pub struct WorkerBackend {
     capture_stop: Arc<CaptureStop>,
     operation: Option<(u64, &'static str, Instant)>,
+    operation_cancel: Option<JobToken>,
     next_operation: u64,
     running_operation: Arc<AtomicU64>,
     tx: SyncSender<Request>,
@@ -154,12 +199,16 @@ impl WorkerBackend {
                     {
                         continue;
                     }
-                    if let Some((id, _)) = operation {
+                    if let Some((id, _, _)) = operation {
                         worker_running.store(*id, Ordering::Release);
                     }
                     backend.record_timing(Stage::CommandWait, queued.elapsed());
                     let start = Instant::now();
-                    let result = backend.send(c.clone());
+                    let token = operation.as_ref().and_then(|op| op.2.clone());
+                    let result = with_job_token(token, || {
+                        job_checkpoint()?;
+                        backend.send(c.clone())
+                    });
                     trim.note(c);
                     if result.is_ok() {
                         backend.recovery.note(c);
@@ -176,7 +225,7 @@ impl WorkerBackend {
                         mesh_revisions.clear();
                     }
                     backend.record_timing(Stage::CommandRun, start.elapsed());
-                    if let Some((id, label)) = operation {
+                    if let Some((id, label, _)) = operation {
                         completed_operation = *id;
                         match &result {
                             Ok(()) if matches!(c, UiCommand::Mesh(scan_api::MeshCmd::FuseAndMesh { .. }
@@ -185,6 +234,9 @@ impl WorkerBackend {
                                 "{label} completed ({:.1}s)",
                                 start.elapsed().as_secs_f32()
                             )),
+                            Err(error) if error == "Berechnung abgebrochen" || error == "Vorschau abgebrochen" => {
+                                backend.report_info(format!("{label}: {error}"));
+                            }
                             Err(error) => backend.report_error(format!("{label} failed: {error}")),
                         }
                     } else if let Err(e) = result {
@@ -265,6 +317,7 @@ impl WorkerBackend {
         Self {
             capture_stop,
             operation: None,
+            operation_cancel: None,
             next_operation: 1,
             running_operation,
             tx,
@@ -289,6 +342,8 @@ impl ScannerBackend for WorkerBackend {
                 if !self.disconnected {
                     self.disconnected = true;
                     self.state.active_job = None;
+                    self.state.job_cancel = None;
+                    self.operation_cancel = None;
                     let label = self.operation.take().map(|(_, label, _)| label).unwrap_or("Backend view");
                     let message = format!("{label} failed: backend worker disconnected");
                     self.state.logs.push(LogEntry {
@@ -313,6 +368,7 @@ impl ScannerBackend for WorkerBackend {
             } else {
                 "Wartet"
             };
+            state.job_cancel = self.operation_cancel.clone();
             state.active_job = Some(JobProgress {
                 label: format!(
                     "{phase}: {label} · {:.0}s · Bearbeitung gesperrt; Kamera frei",
@@ -331,7 +387,16 @@ impl ScannerBackend for WorkerBackend {
         if self.disconnected {
             return Err("Backend worker crashed or disconnected; restart the application".into());
         }
-        if matches!(c, UiCommand::Mesh(scan_api::MeshCmd::CancelJob | scan_api::MeshCmd::FusionCancel)) {
+        if matches!(c, UiCommand::Mesh(MeshCmd::CancelJob)) {
+            let stop = if self.operation.is_some() {
+                self.operation_cancel.as_ref()
+            } else {
+                self.state.job_cancel.as_ref()
+            }.ok_or("No cancellable job running")?;
+            stop.store(true, Ordering::Release);
+            return Ok(());
+        }
+        if matches!(c, UiCommand::Mesh(MeshCmd::FusionCancel)) {
             return self.tx.try_send(Request::Command(c, Instant::now(), None))
                 .map_err(|e| format!("Backend busy/disconnected: {e}"));
         }
@@ -374,11 +439,12 @@ impl ScannerBackend for WorkerBackend {
             _ => None,
         };
         let queued = Instant::now();
-        let ticket = label.map(|label| (self.next_operation, label));
+        let ticket = label.map(|label| (self.next_operation, label, cancellation_for(&c)));
         self.tx
-            .try_send(Request::Command(c, queued, ticket))
+            .try_send(Request::Command(c, queued, ticket.clone()))
             .map_err(|e| format!("Backend busy/disconnected: {e}"))?;
-        if let Some((id, label)) = ticket {
+        if let Some((id, label, token)) = ticket {
+            self.operation_cancel = token;
             self.operation = Some((id, label, queued));
             self.next_operation += 1;
         }
@@ -418,6 +484,7 @@ impl WorkerBackend {
             .is_some_and(|(id, _, _)| next.completed_operation >= id)
         {
             self.operation = None;
+            self.operation_cancel = None;
         }
         self.clouds.extend(next.clouds);
         self.meshes.extend(next.meshes);
@@ -460,6 +527,38 @@ impl Default for WorkerBackend {
 mod tests {
     use super::*;
     use scan_io::project::{ProjectNode, ProjectNodeKind, RaptorProject};
+
+    #[test]
+    fn cancel_mesh_bypasses_fifo_and_does_not_cancel_next_or_capture() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = WorkerBackend::spawn(move || {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+            LiveScannerBackend::offline()
+        });
+        let hardware = worker.capture_stop.begin_session().unwrap();
+        let goal = || UiCommand::Mesh(MeshCmd::GoalMesh {
+            source: SceneNodeId(1),
+            goals: Default::default(),
+            topology: None,
+            method: None,
+        });
+        worker.send(goal()).unwrap();
+        let first = worker.snapshot().job_cancel.unwrap();
+        worker.send(UiCommand::Mesh(MeshCmd::CancelJob)).unwrap();
+        assert!(first.load(Ordering::Acquire));
+        assert!(!hardware.load(Ordering::Acquire));
+        tx.send(()).unwrap();
+        let done = wait_idle(&mut worker);
+        assert!(done.job_cancel.is_none());
+        assert!(done.logs.iter().any(|e| e.message.contains("abgebrochen")));
+        worker.send(goal()).unwrap();
+        let second = worker.snapshot().job_cancel.unwrap();
+        assert!(!second.load(Ordering::Acquire));
+        assert!(!Arc::ptr_eq(&first, &second));
+        wait_idle(&mut worker);
+        worker.send(UiCommand::Project(ProjectCmd::NewProject)).unwrap();
+        assert!(worker.snapshot().job_cancel.is_none());
+    }
 
     #[test]
     fn disarm_signals_capture_even_while_worker_is_blocked_and_queue_is_full() {

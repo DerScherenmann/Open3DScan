@@ -15,6 +15,8 @@ use std::{
 };
 
 const SIGNATURE: &[u8; 8] = b"O3DTLOG1";
+// Header + zero or more 56-byte fill footprints, no measurement frame.
+const SURFACE: &[u8; 8] = b"O3DTSRF1";
 const MAX_RECORD: usize = 56_000_000; // 1M colored laser samples + 65535 markers
 const INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE: usize = 16;
@@ -40,6 +42,7 @@ impl Clone for Journal {
 struct Record {
     header: Header,
     frame: Option<Arc<Frame>>,
+    holes: Option<Arc<[MarkerHole]>>,
     quota: ssd::Reservation,
     ack: Option<mpsc::Sender<PathBuf>>,
 }
@@ -126,8 +129,8 @@ impl Timeline {
         }
         let tx = j.writer.as_ref().unwrap();
         let stopped = || fail("Timeline journal writer stopped");
-        let mut reserve = |frame| {
-            let reservation = ssd::reserve(size(frame) as u64);
+        let mut reserve = |bytes: usize| {
+            let reservation = ssd::reserve(bytes as u64);
             j.quota_blocked = reservation.is_none();
             reservation.ok_or_else(|| QUOTA_WARNING.to_owned())
         };
@@ -148,7 +151,8 @@ impl Timeline {
                     ..header
                 },
                 frame: Some(f.clone()),
-                quota: reserve(Some(f))?,
+                holes: None,
+                quota: reserve(size(Some(f)))?,
                 ack: None,
             };
             if flush {
@@ -169,7 +173,8 @@ impl Timeline {
         tx.send(Record {
             header,
             frame: None,
-            quota: reserve(None)?,
+            holes: self.final_holes.clone(),
+            quota: reserve(size(None) + 56 * self.final_holes.as_ref().map_or(0, |h| h.len()))?,
             ack: Some(ack),
         })
         .map_err(|_| stopped())?;
@@ -218,7 +223,7 @@ fn write_stream(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let len = size(r.frame.as_deref());
+        let len = size(r.frame.as_deref()) + 56 * r.holes.as_ref().map_or(0, |h| h.len());
         if len > MAX_RECORD
             || r.header.count > MAX_FRAMES
             || r.header.cursor == 0
@@ -228,7 +233,7 @@ fn write_stream(
         {
             return Err(bad());
         }
-        buf.extend_from_slice(SIGNATURE);
+        buf.extend_from_slice(if r.holes.is_some() { SURFACE } else { SIGNATURE });
         buf.extend_from_slice(&(len as u32).to_le_bytes());
         r.header.write(&mut buf)?;
         if let Some(f) = &r.frame {
@@ -246,6 +251,15 @@ fn write_stream(
                 return Err(bad());
             }
             write_frame(&mut buf, f, true)?;
+        }
+        if let Some(holes) = &r.holes {
+            if holes.iter().any(|m| {
+                !(0.5..=20.).contains(&m.inner_diameter_mm)
+                    || m.center_mm.iter().chain(&m.normal).any(|v| !v.is_finite() || v.abs() > 1e6)
+            }) {
+                return Err(bad());
+            }
+            write_holes(&mut buf, holes)?;
         }
         buf.extend_from_slice(&Sha256::digest(&buf));
         if buf.len() != len {
@@ -291,7 +305,8 @@ pub(super) fn read_stream(file: File, mut budget: u64) -> io::Result<Timeline> {
     while remaining >= 12 {
         let prefix = bytes::<12>(&mut input)?;
         let len = u32::from_le_bytes(prefix[8..].try_into().unwrap()) as usize;
-        if !prefix.starts_with(SIGNATURE) || !(size(None)..=MAX_RECORD).contains(&len) {
+        let surface = prefix.starts_with(SURFACE);
+        if !(surface || prefix.starts_with(SIGNATURE)) || !(size(None)..=MAX_RECORD).contains(&len) {
             return Err(bad());
         }
         // A crash can leave an incomplete final write. Never skip forward
@@ -334,7 +349,11 @@ pub(super) fn read_stream(file: File, mut budget: u64) -> io::Result<Timeline> {
         {
             return Err(bad());
         }
-        if !data.is_empty() {
+        t.final_holes = None;
+        if surface {
+            let count = data.len() / 56;
+            t.final_holes = Some(read_holes(&mut data, count)?.into());
+        } else if !data.is_empty() {
             t.frames
                 .push(Arc::new(read_frame(&mut data, t.frames.len(), true)?));
         }

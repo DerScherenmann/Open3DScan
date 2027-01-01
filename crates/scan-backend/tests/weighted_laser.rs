@@ -18,6 +18,9 @@ impl Drop for Pair {
     }
 }
 fn fixture(name: &str) -> Pair {
+    fixture_with_update(name, None)
+}
+fn fixture_with_update(name: &str, update_time: Option<i64>) -> Pair {
     let dir = std::env::temp_dir().join(format!("laser-replay-{name}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let raw = dir.join("pair.raptor-raw");
@@ -45,6 +48,29 @@ fn fixture(name: &str) -> Pair {
             .map(|i| LaserPlane::new(i, 1., 0., 0., -(i as f64)))
             .collect(),
     });
+    let mut active = active;
+    let sample = |t: f32| {
+        let mut bytes = vec![0; 44];
+        bytes[2..6].copy_from_slice(&t.to_le_bytes());
+        bytes[6..10].copy_from_slice(&t.to_le_bytes());
+        bytes
+    };
+    let mut warm = Vec::new();
+    if update_time.is_some() {
+        let mut c = decode_active_calibration(&active).unwrap();
+        for k in [&mut c.ir1_intrinsics, &mut c.ir2_intrinsics] {
+            k.width = 1920;
+            k.height = 1200;
+        }
+        c.ir1_to_ir2.translation[0] = -129.;
+        active = encode_active_calibration(&c);
+        c.ir1_to_ir2.translation[0] -= 0.002;
+        for k in [&mut c.ir1_intrinsics, &mut c.ir2_intrinsics] {
+            k.fx -= 0.03;
+            k.fy -= 0.03;
+        }
+        warm = encode_active_calibration(&c);
+    }
     let cal = Sha256::digest(&active).into();
     let mut w = RawWriter::create(File::create(&raw).unwrap()).unwrap();
     let mut put = |kind, sequence, timestamp_us, payload| {
@@ -59,6 +85,9 @@ fn fixture(name: &str) -> Pair {
         })
         .unwrap()
     };
+    if update_time.is_some() {
+        put(StreamKind::CalibBlob, scan_cal::raptor_temperature::CURRENT, 0, sample(28.));
+    }
     put(
         StreamKind::CalibBlob,
         ACTIVE_CALIBRATION_RECORD_ID,
@@ -69,6 +98,11 @@ fn fixture(name: &str) -> Pair {
     for seq in 0..3 {
         put(StreamKind::Ir1, seq, seq as i64 * 100, vec![1]);
         put(StreamKind::Ir2, seq + 20, seq as i64 * 100 + 1, vec![2]);
+    }
+    if let Some(time) = update_time {
+        let mut payload = sample(29.);
+        payload.extend_from_slice(&warm);
+        put(StreamKind::CalibBlob, scan_cal::raptor_temperature::UPDATE, time, payload);
     }
     w.write_end_record(400).unwrap();
     let mut writer = DerivedWriter::create(
@@ -107,7 +141,9 @@ fn fixture(name: &str) -> Pair {
             .write_observed(
                 &DerivedRecord::Frame(frame),
                 Some(&LaserEvidence {
-                    calibration_sha256: cal,
+                    calibration_sha256: if seq == 2 && update_time.is_some() {
+                        Sha256::digest(&warm).into()
+                    } else { cal },
                     ir2_seq: 20 + seq,
                     ir2_timestamp_us: seq as i64 * 100 + 1,
                     registration: if seq == 0 {
@@ -122,6 +158,15 @@ fn fixture(name: &str) -> Pair {
     }
     writer.finish().unwrap();
     Pair { raw, derived, cal }
+}
+#[test]
+fn thermal_replay_checks_first_affected_ir1_even_if_recorded_later() {
+    let run = |name, time| {
+        let pair = fixture_with_update(name, Some(time));
+        LaserReplay::open(&pair.raw, &pair.derived).unwrap().fuse(1., LaserMode::UniformRay)
+    };
+    assert_eq!(run("warm", 200).unwrap().frames, 2);
+    assert!(matches!(run("late", 201), Err(e) if e == "active calibration mismatch"));
 }
 #[test]
 fn measured_command_roundtrip() {

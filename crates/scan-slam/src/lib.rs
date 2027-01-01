@@ -2,12 +2,15 @@
 //! point-cloud editing (floor cut, outlier/island removal), and CAD metrology tools.
 
 pub mod blob_track;
+pub mod credibility;
 pub mod distance;
 pub mod editing;
 pub mod math;
 pub mod metrology;
 pub mod multiscan;
 pub mod reloc;
+pub mod fusion_v2;
+pub mod replay_normals;
 pub mod ssd;
 pub mod texture_track;
 pub mod tracker;

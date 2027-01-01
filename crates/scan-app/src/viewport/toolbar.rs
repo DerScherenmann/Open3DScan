@@ -7,6 +7,7 @@ use scan_api::{
 };
 
 use super::ViewportWidget;
+pub(super) mod overlap;
 use crate::controls::{Action, hint};
 use crate::icons::Icon;
 use crate::interaction::SplitAlignState;
@@ -14,9 +15,23 @@ use crate::preferences::Preferences;
 use crate::theme::{ACCENT_CYAN, STATUS_RED, TEXT_MUTED};
 use crate::ui_kit::{format_count, glass_frame, icon_toggle_button};
 
+pub(super) fn visible_overlap<'s, 'm>(
+    snap: &'s AppStateSnapshot,
+    lookup: impl FnOnce(SceneNodeId) -> Option<&'m scan_api::MeshBuffer>,
+) -> Option<&'s scan_api::OverlapMap> {
+    let map = snap.overlap_maps.iter().find(|m| Some(m.node) == snap.active_node)?;
+    (map.epoch == snap.project_epoch
+        && snap.active_node == Some(map.node)
+        && snap.timeline_preview.is_none()
+        && snap.scene.iter().any(|n| n.id == map.node && n.visible && n.kind == SceneNodeKind::Mesh)
+        && map.matches(map.node, lookup(map.node)?))
+        .then_some(map)
+}
+
 pub(super) struct ShadingControls<'a> {
+    overlap: bool,
     pub mode: ShadingMode,
-    prefs: &'a Preferences,
+    pub(super) prefs: &'a Preferences,
     has_quality: bool,
     preview: bool,
 }
@@ -30,7 +45,8 @@ impl<'a> ShadingControls<'a> {
     ) -> Self {
         let preview = snap.timeline_preview.is_some();
         // Split alignment displays a specific pair, not the scene's visibility mask.
-        let has_quality = !preview
+        let overlap = !split.active && visible_overlap(snap, |id| backend.mesh_buffer(id)).is_some();
+        let has_quality = overlap || !preview
             && snap.scene.iter().any(|node| {
                 let shown = if split.active {
                     split.left_node == Some(node.id) || split.right_node == Some(node.id)
@@ -57,6 +73,7 @@ impl<'a> ShadingControls<'a> {
             mode,
             prefs,
             has_quality,
+            overlap,
             preview,
         }
     }
@@ -86,6 +103,11 @@ impl<'a> ShadingControls<'a> {
                 response.on_disabled_hover_text(self.prefs.text(
                     "Die Zeitachsen-Vorschau verwendet eigene Farben.",
                     "The timeline preview uses its own colors.",
+                ));
+            } else if quality && self.overlap {
+                response.on_hover_text(self.prefs.text(
+                    "Mehrfachfusion: höchste Konfliktstufe in der direkten Rasterumgebung. Keine Maßabweichung.",
+                    "Multi-scan fusion: highest conflict level in the neighbouring cells. Not dimensional deviation.",
                 ));
             } else if quality {
                 response.on_hover_text(self.prefs.text(
@@ -127,8 +149,10 @@ impl ViewportWidget {
         selected_count: usize,
         shading: ShadingControls<'_>,
     ) {
-        // Keep whole-cloud controls and their confirmation buttons reachable.
-        if self.whole_cloud_tool && rect.width() < 550. {
+        let quality_map = show_selection_tools && !self.export_preview && self.offline_preview.is_none()
+            && shading.overlap && shading.mode == ShadingMode::ScanQuality;
+        // A newly created quality copy can still have Generate open on a narrow screen.
+        if self.whole_cloud_tool && rect.width() < 550. && !quality_map {
             return;
         }
         let toolbar_anchor = Pos2::new(rect.center().x, rect.bottom() - 14.0);
@@ -140,9 +164,32 @@ impl ViewportWidget {
                 glass_frame()
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
+                        if quality_map
+                            && let Some(map) = snap.overlap_maps.iter().find(|m| Some(m.node) == snap.active_node)
+                        {
+                            ui.set_width((rect.width() - 36.).clamp(170., 660.));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(format!("#{} · Δ {:.3} mm", map.source.0, map.tolerance_mm));
+                                for (i, label) in [
+                                    shading.prefs.text("Einzeln", "Single"),
+                                    shading.prefs.text("Einig", "Agree"),
+                                    shading.prefs.text("Bevorzugt", "Preferred"),
+                                    shading.prefs.text("Konfliktrand", "Conflict rim"),
+                                ].into_iter().enumerate() {
+                                    let [r, g, b] = scan_api::OverlapMap::color(i as u8);
+                                    ui.colored_label(egui::Color32::from_rgb(r,g,b), format!("● {label}"));
+                                }
+                            }).response.on_hover_text(format!("{}: {} / {} / {}",
+                                shading.prefs.text("Rasterpunkte: einig / bevorzugt / ungeklärt", "Voxels: agree / preferred / unresolved"),
+                                map.counts[0], map.counts[1], map.counts[2]));
+                            self.seam = overlap::controls(ui, snap, map, shading.prefs, commands);
+                        }
                         // Row 1 (non-Scan views only): Selection Tools
-                        if show_selection_tools && !self.whole_cloud_tool {
-                            ui.horizontal(|ui| {
+                        if show_selection_tools && !self.whole_cloud_tool && (!quality_map || rect.width() >= 700.) {
+                            if snap.selection_tool == SelectionTool::ConnectedBody {
+                                ui.set_width((rect.width() - 36.).clamp(170., 660.));
+                            }
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let cur = snap.selection_tool;
                                 if icon_toggle_button(
@@ -180,6 +227,15 @@ impl ViewportWidget {
                                     };
                                     commands
                                         .push(UiCommand::Scene(SceneCmd::SetSelectionTool(next)));
+                                }
+                                let body = cur == SelectionTool::ConnectedBody;
+                                let tr = |de, en| shading.prefs.text(de, en);
+                                if icon_toggle_button(ui, Icon::BodySelect, tr("Körper", "Body"), body, STATUS_RED)
+                                    .on_hover_text(tr("Körper anklicken · Umschalt zum Abwählen", "Click a body · Shift to deselect"))
+                                    .clicked()
+                                {
+                                    let next = if body { SelectionTool::None } else { SelectionTool::ConnectedBody };
+                                    commands.push(UiCommand::Scene(SceneCmd::SetSelectionTool(next)));
                                 }
                                 let is_brush = matches!(cur, SelectionTool::Brush { .. });
                                 if icon_toggle_button(
@@ -220,10 +276,17 @@ impl ViewportWidget {
                                 }
 
                                 ui.separator();
+                                if body {
+                                    ui.small(tr("Max. Abstand", "Max. gap"));
+                                    ui.add(egui::DragValue::new(&mut self.body_gap_mm)
+                                        .range(0.001..=1000.0).speed(0.01).suffix(" mm"))
+                                        .on_hover_text(tr("3D-Abstand zwischen Nachbarn. Größere Werte können getrennte Teile verbinden.",
+                                            "3D distance between neighbors. Larger values may connect separate parts."));
+                                }
                                 let mode_lbl = if self.selection_additive {
-                                    "+ Add"
+                                    tr("+ Dazu", "+ Add")
                                 } else {
-                                    "New"
+                                    tr("Neu", "New")
                                 };
                                 let mode_tip = if self.selection_additive {
                                     "Additive selection: each stroke adds to existing selection (hold Shift to deselect)"
@@ -245,7 +308,7 @@ impl ViewportWidget {
                                 if ui
                                     .add_enabled(
                                         active_cloud_id.is_some(),
-                                        egui::Button::new(RichText::new("Invert").size(11.5)),
+                                        egui::Button::new(RichText::new(tr("Umkehren", "Invert")).size(11.5)),
                                     )
                                     .clicked()
                                     && let Some(target) = active_cloud_id
@@ -257,7 +320,7 @@ impl ViewportWidget {
                                 if ui
                                     .add_enabled(
                                         selected_count > 0,
-                                        egui::Button::new(RichText::new("Clear").size(11.5)),
+                                        egui::Button::new(RichText::new(tr("Aufheben", "Clear")).size(11.5)),
                                     )
                                     .clicked()
                                     && let Some(target) = active_cloud_id
@@ -323,7 +386,7 @@ impl ViewportWidget {
                         }
 
                         // Row 2: Shading & View Controls
-                        ui.horizontal(|ui| {
+                        let view_controls = |ui: &mut egui::Ui| {
                             shading.buttons(ui, commands);
                             ui.separator();
                             if icon_toggle_button(ui, Icon::Grid, "", self.show_grid, ACCENT_CYAN)
@@ -418,7 +481,12 @@ impl ViewportWidget {
                                         .prefix("Pt "),
                                 );
                             }
-                        });
+                        };
+                        if quality_map {
+                            ui.horizontal_wrapped(view_controls);
+                        } else {
+                            ui.horizontal(view_controls);
+                        }
                     });
             });
     }

@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -47,6 +47,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.scan-slam]
+opt-level = 3
+
+# Keep the offline surface-distance and repair checks optimized in Studio dev builds.
+[profile.dev.package.scan-geom]
 opt-level = 3
 
 [profile.dev.package.scan-backend]

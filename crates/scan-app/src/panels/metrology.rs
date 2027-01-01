@@ -28,7 +28,7 @@ impl Default for MetrologyPanel {
             cylinder: MetrologyPickParams::default(),
             refit: MetrologyPickParams::default(),
             reference: None,
-            slice_axis: 1,
+            slice_axis: 2,
             slice_offset_mm: 20.0,
             step_path: String::new(),
         }

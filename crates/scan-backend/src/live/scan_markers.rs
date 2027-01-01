@@ -23,6 +23,7 @@ pub(crate) fn guard_marker_command(
             CaptureCmd::SaveGlobalMarkers(_)
                 | CaptureCmd::LoadGlobalMarkers(_)
                 | CaptureCmd::ClearGlobalMarkers
+                | CaptureCmd::SetTurntablePlane(_)
                 | CaptureCmd::SetMarkerMode(_)
                 | CaptureCmd::SetMarkerRole { .. }
         )
@@ -43,23 +44,84 @@ pub(crate) fn guard_marker_command(
 /// Frozen optical coordinates, never the active tracker. A fresh copy isolates
 /// evidence, exclusions and additions even when several scans use one setup.
 #[derive(Default)]
-pub(crate) struct MarkerSetup(GlobalMarkerMap);
+pub(crate) struct MarkerSetup {
+    active: GlobalMarkerMap,
+    original: Option<GlobalMarkerMap>,
+}
 
-pub(crate) fn optical(v: [f32; 3]) -> [f64; 3] {
-    [v[0] as f64, -(v[1] as f64), -(v[2] as f64)]
+pub(crate) fn optical<T: Into<f64>>([x, y, z]: [T; 3]) -> [f64; 3] {
+    // Inverse of the fixed optical → CAD map, for both points and normals.
+    [x.into(), -z.into(), y.into()]
+}
+
+#[test]
+fn turntable_mock_and_live_use_the_same_cad_axes() {
+    let mut setup = MarkerSetup::default();
+    setup.active.insert_frozen(optical([12., 24., 36.]), optical([0., 0., 1.]), 6.);
+    let marker = &setup.mock_references()[0];
+    assert_eq!(marker.position_mm, [12., 24., 36.]);
+    assert_eq!(marker.normal, [0., 0., 1.]);
+}
+
+#[test]
+fn turntable_fit_is_rigid_reversible_and_only_seeds_new_scans() {
+    use scan_slam::math::{norm, sub};
+    let mut b = LiveScannerBackend::disconnected();
+    for (x, y, error) in [(-50., -50., 0.1), (50., -50., -0.1),
+                           (-50., 50., -0.1), (50., 50., 0.1)] {
+        let p = [x + 20., 0.8*y - 0.6*error, 120. + 0.6*y + 0.8*error];
+        b.marker_setup.active.insert_frozen(optical(p), optical([0., -0.6, 0.8]), 6.);
+    }
+    let original = b.marker_setup.active.markers_world.clone();
+    b.state.reference_count = 4;
+    b.state.marker_mode = MarkerMode::Hybrid;
+    let toggle = |on| UiCommand::Capture(CaptureCmd::SetTurntablePlane(on));
+    b.send_inner(toggle(true)).unwrap();
+    assert!((b.state.turntable_plane_rms_mm.unwrap() - 0.1).abs() < 1e-8);
+    assert!(b.state.markers.is_empty());
+    b.begin_marker_scan();
+    assert_eq!(b.state.markers.len(), 4);
+    for (i, m) in b.state.markers.iter().enumerate() {
+        assert!((m.position_mm[2].abs() - 0.1).abs() < 1e-5);
+        assert!(m.normal[2] > 0.99999);
+        let distance = |p: &[[f64; 3]]| norm(sub(p[i], p[0]));
+        assert!((distance(&original) - distance(&b.marker_map.markers_world)).abs() < 1e-8);
+    }
+    b.state.device.session_state = ScanSessionState::Paused;
+    assert!(b.send_inner(toggle(false)).is_err());
+    b.state.device.session_state = ScanSessionState::Ready;
+    b.send_inner(toggle(false)).unwrap();
+    assert_eq!(b.marker_setup.active.markers_world, original);
+    assert!(b.state.turntable_plane_rms_mm.is_none());
+}
+
+#[test]
+fn turntable_rejects_collinear_and_mixed_height_maps_atomically() {
+    for heights in [[0.; 4], [0., 0., 0., 40.]] {
+        let mut setup = MarkerSetup::default();
+        for (i, z) in heights.into_iter().enumerate() {
+            let y = if heights[3] == 0. { 0. } else { (i % 2) as f64 * 70. };
+            setup.active.insert_frozen(optical([i as f64 * 30., y, z]), optical([0., 0., 1.]), 6.);
+        }
+        let before = setup.active.markers_world.clone();
+        let mut s = AppStateSnapshot::default();
+        assert!(setup.set_turntable_plane(&mut s, true).is_err());
+        assert_eq!(setup.active.markers_world, before);
+        assert!(s.turntable_plane_rms_mm.is_none());
+    }
 }
 
 impl MarkerSetup {
     pub(crate) fn mock_references(&self) -> Vec<DetectedMarker> {
-        let cad = |[x, y, z]: [f64; 3]| [x as f32, -y as f32, -z as f32];
-        self.0
+        let cad = |[x, y, z]: [f64; 3]| [x as f32, z as f32, -y as f32];
+        self.active
             .markers_world
             .iter()
             .enumerate()
             .map(|(i, &p)| DetectedMarker {
                 position_mm: cad(p),
-                normal: cad(self.0.normals_world[i]),
-                diameter_mm: self.0.diameters_world[i] as f32,
+                normal: cad(self.active.normals_world[i]),
+                diameter_mm: self.active.diameters_world[i] as f32,
                 curvature: [0.; 3],
                 image_uv: [0.5; 2],
                 distance_mm: 275.,
@@ -68,12 +130,64 @@ impl MarkerSetup {
             .collect()
     }
 
+    pub(crate) fn set_turntable_plane(
+        &mut self,
+        state: &mut AppStateSnapshot,
+        enabled: bool,
+    ) -> Result<(), String> {
+        use scan_slam::math::{cross, dot, norm, normalize, scale, sub};
+        if !enabled {
+            if let Some(original) = self.original.take() {
+                self.active = original;
+            }
+            state.turntable_plane_rms_mm = None;
+            return Ok(());
+        }
+        if self.original.is_some() {
+            return Ok(());
+        }
+        let map = &self.active;
+        if map.len() < 4 {
+            return Err("Drehteller: mindestens vier Vorlagenmarker laden".into());
+        }
+        // Fit all centers in optical coordinates. Never project the observations
+        // onto the plane: their measured heights must survive registration.
+        let ids: Vec<_> = (0..map.len() as u32).collect();
+        let (plane, stats) = scan_geom::gauss_fit::fit_plane(&map.markers_world, &ids)
+            .map_err(|e| format!("Drehtellerebene: {}", e.reason()))?;
+        let peak = stats.min_mm.abs().max(stats.max_mm.abs());
+        if !stats.rms_mm.is_finite() || peak > 1.0 {
+            return Err(format!("Drehteller: maximale Abweichung {peak:.3} mm (Grenze 1 mm). Nur Plattenmarker verwenden."));
+        }
+        // The marked side faces +Z. Retain the template's X heading in the
+        // plane rather than inferring a rotation axis from sticker distribution.
+        let mut z = plane.normal;
+        let facing = map.normals_world.iter().map(|&n| dot(n, z)).sum::<f64>() / map.len() as f64;
+        if facing.abs() < 0.1 {
+            return Err("Drehteller: Oberseite anhand der Markernormalen nicht eindeutig".into());
+        }
+        if facing < 0. { z = scale(z, -1.); }
+        let mut y = cross(z, [1., 0., 0.]);
+        if norm(y) < 1e-6 { y = cross(z, [0., 0., 1.]); }
+        let y = normalize(y);
+        let rotation = [cross(y, z), y, z];
+        let mut leveled = GlobalMarkerMap::new();
+        for (i, &p) in map.markers_world.iter().enumerate() {
+            let position = mat3_mul_vec(&rotation, sub(p, plane.point));
+            let normal = mat3_mul_vec(&rotation, map.normals_world[i]);
+            leveled.insert_frozen(optical(position), optical(normal), map.diameters_world[i]);
+        }
+        self.original = Some(std::mem::replace(&mut self.active, leveled));
+        state.turntable_plane_rms_mm = Some(stats.rms_mm);
+        Ok(())
+    }
+
     pub(crate) fn set_mode(
         &self,
         state: &mut AppStateSnapshot,
         mode: MarkerMode,
     ) -> Result<(), String> {
-        if mode != MarkerMode::Local && self.0.len() < 4 {
+        if mode != MarkerMode::Local && self.active.len() < 4 {
             return Err("Load at least four reference markers first".into());
         }
         state.marker_mode = mode;
@@ -100,12 +214,15 @@ impl MarkerSetup {
         }
         state.reference_count = map.len();
         state.marker_mode = MarkerMode::Hybrid;
-        self.0 = map;
+        self.active = map;
+        self.original = None;
+        state.turntable_plane_rms_mm = None;
         Ok(())
     }
 
     pub(crate) fn clear(&mut self, state: &mut AppStateSnapshot) {
-        self.0 = GlobalMarkerMap::new();
+        *self = Self::default();
+        state.turntable_plane_rms_mm = None;
         state.reference_count = 0;
         state.marker_mode = MarkerMode::Local;
     }
@@ -267,7 +384,7 @@ impl LiveScannerBackend {
         self.state.scan_marker_mode = mode;
         self.marker_map_preloaded = mode != MarkerMode::Local;
         self.marker_map = if self.marker_map_preloaded {
-            self.marker_setup.0.clone()
+            self.marker_setup.active.clone()
         } else {
             GlobalMarkerMap::new()
         };
@@ -279,7 +396,7 @@ impl LiveScannerBackend {
         self.visible_marker_indices.clear();
         // Never rotate a reusable frame by the scanner orientation at arming.
         self.gravity_locked = self.marker_map_preloaded;
-        self.gravity_rot = Pose3::identity().r;
+        self.gravity_rot = Z_UP;
         self.scan_start_rot = self.marker_map_preloaded.then_some(Pose3::identity().r);
         if self.marker_map_preloaded {
             self.world_origin_mm = Some([0.; 3]);

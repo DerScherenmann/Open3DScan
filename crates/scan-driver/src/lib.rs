@@ -6,11 +6,12 @@ pub mod raptor_fan;
 pub mod registry;
 pub mod traits;
 pub mod transport;
+pub mod webcam;
 
 pub use drivers::creality_raptor::{RAPTOR_PID, RAPTOR_VID};
 pub use registry::ScannerRegistry;
 pub use traits::{
-    CameraNode, CameraRole, CaptureRecord, DiscoveredScanner, EmitterState, RecordSink,
+    CameraNode, CameraRole, CaptureRecord, DiscoveredScanner, EmitterState, RecordBatchSink, RecordSink,
     ScannerComputeOverrides, ScannerDriver, ScannerSession, SessionConfig, SessionHealth,
     SessionPacket, monotonic_us,
 };

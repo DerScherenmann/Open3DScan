@@ -5,7 +5,7 @@ use serde_json::json;
 #[test]
 fn section_preset_roundtrips_and_rejects_invalid_edits_atomically() {
     let mut panel = MetrologyPanel::default();
-    let valid = json!({"axis":2, "offset_mm":-10.5});
+    let valid = json!({"axis":1, "offset_mm":-10.5});
     assert!(panel.restore(Tool::Section, &valid));
     for invalid in [
         json!({"axis":0, "offset_mm":201}),
@@ -19,7 +19,7 @@ fn section_preset_roundtrips_and_rejects_invalid_edits_atomically() {
     assert!(matches!(
         panel.slice(scan_api::SceneNodeId(5)),
         UiCommand::Metrology(MetrologyCmd::SliceCrossSection {
-            plane_normal: [0., 0., 1.],
+            plane_normal: [0., 1., 0.],
             offset_mm: -10.5,
             ..
         })
@@ -171,6 +171,7 @@ fn apply_dispatches_only_the_selected_operation() {
             [
                 UiCommand::Metrology(MetrologyCmd::SliceCrossSection {
                     target: SceneNodeId(1),
+                    plane_normal: [0., 0., 1.],
                     ..
                 })
             ]

@@ -1,4 +1,14 @@
-# CR-Scan Raptor — Factory Calibration Binary Formats
+# CR-Scan Raptor — Device Calibration Binary Formats
+
+### Gen 1 firmware 1.5.9 paired dump: profile selection
+
+Two independent 8192-byte containers, not one eight-entry table. At entry +16 the observed work-mode prefix occupies up to 16 bytes; trailing bytes after LAS_L_SCAN are not reliably zero. IR and RGB sizes start at +32 and +36.
+
+- 0x200000: LAS_L_SCAN full and 1520×1200, then CROSS_LAS_L_SCAN full and 1520×1200. Decoded geometry matches pairwise (0=2, 1=3). REA 7.2.0 static strings in lib_orbbec_scan.dll (hash in raptor-temperature.md), file window 67382600+2800, match this order and asymmetric crop (400 px from IR1 left, IR2 right). This does not prove runtime dispatch or cross-laser hardware.
+- 0x202000: LAS_L_SCAN 1920×1200, 1520×1200, 1320×1040, 960×600. Do not select by index across blocks. No evidence here of automatic fallback.
+- All seven sheets are identical across profiles **within** each block; only slots 0–3 of each ten-float record are populated. The two blocks differ.
+
+Reproduce with `ODS_RAPTOR_PROFILE_PAIR=/path/to/paired.bin cargo test -p scan-cal --test raptor_profiles -- --ignored --nocapture`. Projects synthetic A sheet points to IR1 and intersects identical pixels using each calibration. At Z=300 mm, Y=0, B minus A depth ranges from +0.659 to +1.122 mm. Sensitivity only, not a stereo pipeline result or ground truth.
 
 Decoded from live `raptor-cli dump-cal` captures (`2bc5:06a8`, FW `1.5.7`).
 

@@ -41,6 +41,51 @@ fn marker_scan() -> (LiveScannerBackend, SceneNodeId) {
 }
 
 #[test]
+fn scan_finish_only_after_stop_and_final_surface() {
+    let (mut b, id) = marker_scan();
+    b.active_scan_node = Some(id);
+    b.state.device.session_state = ScanSessionState::Paused;
+    b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+    b.notify_scan_finished();
+    assert!(!b.events.iter().any(|e| matches!(e, BackendEvent::ScanFinalized { .. })));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mesh = b.store.volumes[&id].lock().unwrap().extract_mesh(1.);
+    tx.send(FinalSurface { mesh, ..Default::default() }).unwrap();
+    b.final_surface = Some((id, rx));
+    b.poll_final_surface();
+    b.notify_scan_finished();
+    b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+    b.notify_scan_finished();
+    let finished: Vec<_> = b.events.iter().filter_map(|e| match e {
+        BackendEvent::ScanFinalized { epoch, node, revision, cursor } => Some((*epoch, *node, *revision, *cursor)),
+        _ => None,
+    }).collect();
+    assert_eq!(finished, [(b.state.project_epoch, id, b.store.clouds[&id].revision, 6)]);
+    let (epoch, source, revision, cursor) = finished[0];
+    let request = scan_api::FusionRequest {
+        epoch, source, revision, cursor, voxel: 0.4, band: 0.8, support: 1,
+        filter: false, raster: 0., optimize: false, local_normals: true,
+        v2: Some(scan_api::FusionV2 { ultra: false, supported: true, radius_mm: 0.35, isolated: false, outliers: false }),
+        robust: false, balance: false,
+    };
+    let bound = |cmd| UiCommand::WithCloudSource {
+        project_epoch: epoch, source, revision, command: Box::new(UiCommand::Mesh(cmd)),
+    };
+    let original = b.store.clouds[&id].clone();
+    b.send(bound(MeshCmd::FusionPreview(request, Default::default()))).unwrap();
+    let preview = b.snapshot().fusion_preview.unwrap();
+    assert_eq!(preview.frames, cursor);
+    b.send(bound(MeshCmd::FusionApply(request))).unwrap();
+    assert!(Arc::ptr_eq(&original, &b.store.clouds[&id]));
+    assert_eq!(b.store.clouds.len(), 2);
+    assert!(Arc::ptr_eq(&preview.cloud, &b.store.clouds[&b.state.active_node.unwrap()]));
+    assert!(b.snapshot().fusion_preview.is_none());
+    assert!(b.send(bound(MeshCmd::FusionApply(request))).is_err());
+    assert_eq!(b.store.clouds[&b.state.active_node.unwrap()].point_spacing_mm, 0.4);
+    assert!(b.store.meshes.is_empty());
+}
+
+#[test]
 fn global_setup_roundtrip_does_not_replace_selected_cloud() {
     let (mut b, id) = marker_scan();
     let original = b.store.clouds[&id].clone();
@@ -73,7 +118,7 @@ fn global_setup_requires_a_template_and_an_idle_scanner() {
 
 fn grow_map(b: &mut LiveScannerBackend) {
     let mut obs = b.marker_map.markers_world.clone();
-    obs.push([190., -27., 300.]);
+    obs.push([190., 300., 27.]);
     for _ in 0..8 {
         b.marker_map.track_local_with_prior(&obs, None, Some(Pose3::identity()), None,
             1., 1., 4, 8.).unwrap();
@@ -156,7 +201,7 @@ fn global_setup_selection_never_borrows_identical_cloud_quality_or_exclusions() 
     b.active_scan_node = Some(id);
     b.world_origin_mm = Some([0.; 3]);
     for m in &b.state.markers {
-        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), [0.,0.,-1.], 6.);
+        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), scan_markers::optical(m.normal), 6.);
     }
     b.send_inner(UiCommand::Scene(SceneCmd::SelectNode(Some(other)))).unwrap();
     assert!(b.snapshot().device.marker_assessments.is_empty());
@@ -234,7 +279,7 @@ fn idle_stop_without_timeline_preserves_manual_roles_and_geometry() {
     b.active_scan_node = Some(id);
     b.world_origin_mm = Some([0.; 3]);
     for m in &b.state.markers {
-        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), [0., 0., -1.], 6.);
+        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), scan_markers::optical(m.normal), 6.);
     }
     b.send(UiCommand::Capture(CaptureCmd::SetMarkerRole {
         epoch: b.state.project_epoch, node: id, expected: b.state.markers.clone(),
@@ -328,8 +373,7 @@ fn check_marker_delete_redo(b: &mut LiveScannerBackend, id: SceneNodeId) {
     b.active_scan_node = Some(id);
     b.world_origin_mm = Some([0.; 3]);
     for m in &b.state.markers {
-        let [x, y, z] = m.position_mm.map(f64::from);
-        b.marker_map.insert_frozen([x, -y, -z], [0., 0., -1.], 6.);
+        b.marker_map.insert_frozen(scan_markers::optical(m.position_mm), scan_markers::optical(m.normal), 6.);
     }
     let before = b.marker_map.markers_world.clone();
     b.send_inner(delete(b, vec![1])).unwrap();
@@ -367,10 +411,10 @@ fn scan_marker_delete_survives_reopen_seek_and_resume() {
     let p = b.prepare_resume(id, epoch).unwrap();
     b.resume_setup(p);
     assert_eq!(b.marker_map.len(), 5);
-    assert_eq!(b.marker_map.markers_world[1], [70., -2., 300.]);
+    assert_eq!(b.marker_map.markers_world[1], [70., 300., 2.]);
     let mut obs = b.marker_map.markers_world.clone();
-    obs.push([50., -27., 300.]);
-    obs.push([190., -27., 300.]);
+    obs.push([50., 300., 27.]);
+    obs.push([190., 300., 27.]);
     for _ in 0..8 {
         b.marker_map.track_local_with_prior(&obs, None, Some(Pose3::identity()), None,
             1., 1., 4, 8.).unwrap();
@@ -554,7 +598,7 @@ fn density_balance_preserves_cleanup_and_alignment_after_reopen() {
     assert_eq!(demo.point_cloud_buffer(demo.snapshot().active_node.unwrap()).unwrap().positions, aligned.positions);
     let r = scan_api::FusionRequest { source: id, epoch:b.state.project_epoch, cursor:6,
         revision:b.store.clouds[&id].revision, voxel:0.5, band:1., support:1, filter:false,
-        raster:0., optimize:false, robust:false, balance:false };
+        raster:0., optimize:false, robust:false, v2: None, local_normals: false, balance:false };
     b.send_inner(UiCommand::Mesh(scan_api::MeshCmd::FusionPreview(r, Default::default()))).unwrap();
     let p = b.snapshot().fusion_preview.unwrap();
     assert!(p.cloud.positions.iter().all(|v| v[1] > 15.));
@@ -677,7 +721,6 @@ fn timeline_real_recording() {
     let ssd = std::env::var_os("OPEN3DSCAN_SSD_DIR").is_some();
     if ssd { scan_slam::ssd::initialize().unwrap(); }
     let mut b = LiveScannerBackend::offline();
-    let plus = std::env::var_os("SCAN_LASER_PLUS").is_some();
     let mut elapsed = Vec::new();
     let mode = ScanMode::BlueLaser7Line;
     let id = b.store.alloc_id();
@@ -693,7 +736,7 @@ fn timeline_real_recording() {
     let mm = 0.1;
     b.state.device.live_resolution = ResolutionMode::Fixed { voxel_mm: mm };
     b.state.device.noise_filter = NoiseFilter::Classic;
-    b.ensure_capture_recording(if plus { crate::CaptureProfile::LaserPlus } else { crate::CaptureProfile::Classic }).unwrap();
+    b.ensure_capture_recording().unwrap();
     assert!(b.recorder.is_none() && b.derived_archive.is_none());
     b.pipeline.profile.tsdf.voxel_size_mm = mm;
     b.reset_live_fusion(mm).unwrap();
@@ -793,8 +836,8 @@ fn timeline_real_recording() {
             assert_eq!(recovered.store.clouds[&target].positions, b.store.clouds[&id].positions);
             eprintln!("SSD restored {} frames, journal bytes={}", restored.frames, journal.metadata().unwrap().len());
         }
-        assert!(t.steps.iter().all(|s| s.laser.is_some() == plus));
-        if plus {
+        assert!(t.steps.iter().all(|s| s.laser.is_some()));
+        {
             assert!(t.steps.iter().all(|s| s.laser.unwrap().counts.iter().sum::<u32>() > 0));
             assert!(t.steps.iter().any(|s| s.laser.unwrap().marker_rms_mm.is_some()));
         }
@@ -859,7 +902,7 @@ fn timeline_real_recording() {
     assert_eq!(n, 165);
     elapsed.sort_unstable();
     let dev = &b.state.device;
-    eprintln!("plus={plus} process_pair us median={} p95={} dropped={} rejected={} unpaired={} skipped_fusion={}",
+    eprintln!("process_pair us median={} p95={} dropped={} rejected={} unpaired={} skipped_fusion={}",
         elapsed[n/2], elapsed[n*95/100], dev.dropped_packets, dev.rejected_frames, dev.unpaired_frames, dev.skipped_fusion);
     std::fs::remove_file(path).unwrap();
 }

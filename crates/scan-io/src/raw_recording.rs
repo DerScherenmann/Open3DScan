@@ -133,8 +133,10 @@ impl CaptureConfig {
     }
 }
 
-/// Kind 13 schema 1: a camera timestamp is supplied by V4L2, never inferred
-/// to be a device exposure clock. Device exposure timing is unavailable.
+/// Kind 13: V4L2 (1), direct USB (2), V4L2 with optional UVCH metadata (3).
+/// `uvc_pts` identifies the direct clock domain only. Read a supplemental
+/// device stamp from the original timing payload via `v4l2_pts`.
+/// Neither clock is a verified device exposure time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureTiming {
     pub stream: StreamKind,
@@ -142,6 +144,9 @@ pub struct CaptureTiming {
     pub host_receipt_us: i64,
     pub transport_timestamp_us: i64,
     pub transport_flags: u32,
+    pub uvc_pts: Option<u32>,
+    /// Genuine UVCH sample, if present. Does not select direct USB pairing.
+    pub v4l2_pts: Option<u32>,
 }
 impl CaptureTiming {
     pub fn encode(&self) -> Vec<u8> {
@@ -150,10 +155,21 @@ impl CaptureTiming {
         p.extend_from_slice(&self.host_receipt_us.to_le_bytes());
         p.extend_from_slice(&self.transport_timestamp_us.to_le_bytes());
         p.extend_from_slice(&self.transport_flags.to_le_bytes());
+        if let Some(pts) = self.uvc_pts {
+            p[0] = 2;
+            p[2] = 0;
+            p.extend_from_slice(&pts.to_le_bytes());
+        } else if let Some(pts) = self.v4l2_pts {
+            p[0] = 3;
+            p.extend_from_slice(&pts.to_le_bytes());
+        }
         p
     }
     pub fn decode(p: &[u8]) -> io::Result<Self> {
-        if p.len() != 28 || p[0] != 1 || p[2] != 1 || p[3] != 0 {
+        let uvch = p.len() == 32 && matches!(p[..4], [3, 1 | 2, 1, 0]);
+        let direct = p.len() == 32 && matches!(p[..4], [2, 1 | 2, 0, 0])
+            && p[8..16] == p[16..24] && p[24..28] == [0; 4];
+        if !direct && !uvch && (p.len() != 28 || p[0] != 1 || p[2] != 1 || p[3] != 0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid CaptureTiming schema/clock flags",
@@ -173,6 +189,8 @@ impl CaptureTiming {
             host_receipt_us: i64::from_le_bytes(p[8..16].try_into().unwrap()),
             transport_timestamp_us: i64::from_le_bytes(p[16..24].try_into().unwrap()),
             transport_flags: u32::from_le_bytes(p[24..28].try_into().unwrap()),
+            uvc_pts: direct.then(|| u32::from_le_bytes(p[28..32].try_into().unwrap())),
+            v4l2_pts: uvch.then(|| u32::from_le_bytes(p[28..32].try_into().unwrap())),
         })
     }
     pub fn to_record(self) -> RawRecord {
@@ -461,128 +479,8 @@ mod tests {
     }
 }
 
-/// Disk writes run outside capture threads. Queue overflow is an error, never a silent gap.
-#[derive(Clone)]
-pub struct RawRecordSink {
-    tx: std::sync::mpsc::SyncSender<RawRecord>,
-    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-}
-impl RawRecordSink {
-    /// Latched producer overflow or asynchronous disk-write failure.
-    pub fn failure(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
-    }
-
-    /// Invalidate completion after an acquisition/control failure. Preserve the
-    /// first cause, so subsequent secondary errors cannot erase the diagnosis.
-    pub fn fail(&self, reason: impl Into<String>) {
-        self.error
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| reason.into());
-    }
-
-    pub fn submit(&self, record: RawRecord) -> io::Result<()> {
-        if record.kind == StreamKind::RecordingEnd {
-            self.fail("RecordingEnd is reserved for successful recorder finalization");
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "producer cannot seal raw recording",
-            ));
-        }
-        if let Some(e) = self.error.lock().unwrap().as_ref() {
-            return Err(io::Error::other(e.clone()));
-        }
-        self.tx.try_send(record).map_err(|e| {
-            let message = format!("raw recorder queue: {e}");
-            *self.error.lock().unwrap() = Some(message.clone());
-            io::Error::other(message)
-        })
-    }
-}
-
-pub struct RawRecorder {
-    sink: Option<RawRecordSink>,
-    worker: Option<std::thread::JoinHandle<io::Result<()>>>,
-    complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    end_timestamp_us: std::sync::Arc<std::sync::atomic::AtomicI64>,
-}
-impl RawRecorder {
-    /// Never overwrite a previous recording.
-    pub fn create(path: &std::path::Path) -> io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        Self::with_writer(std::io::BufWriter::new(file), 32)
-    }
-
-    /// Bounded asynchronous transport writer, also permitting deterministic I/O
-    /// fault injection. Full queues are terminal errors, never silent loss.
-    pub fn with_writer<W: Write + Send + 'static>(inner: W, capacity: usize) -> io::Result<Self> {
-        if capacity == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "raw queue capacity must be positive",
-            ));
-        }
-        let mut writer = RawWriter::create(inner)?;
-        writer.flush()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<RawRecord>(capacity);
-        let error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-        let worker_error = error.clone();
-        let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_complete = complete.clone();
-        let end_timestamp_us = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-        let worker_end_timestamp = end_timestamp_us.clone();
-        let worker = std::thread::spawn(move || {
-            let result = (|| {
-                for rec in rx {
-                    writer.write_record(&rec)?;
-                }
-                if let Some(e) = worker_error.lock().unwrap().as_ref() {
-                    return Err(io::Error::other(e.clone()));
-                }
-                if worker_complete.load(std::sync::atomic::Ordering::Acquire) {
-                    writer.write_end_record(worker_end_timestamp.load(std::sync::atomic::Ordering::Acquire))
-                } else {
-                    writer.flush()
-                }
-            })();
-            if let Err(e) = &result {
-                *worker_error.lock().unwrap() = Some(format!("{e}"));
-            }
-            result
-        });
-        Ok(Self {
-            sink: Some(RawRecordSink { tx, error }),
-            worker: Some(worker),
-            complete,
-            end_timestamp_us,
-        })
-    }
-    pub fn sink(&self) -> RawRecordSink {
-        self.sink.as_ref().unwrap().clone()
-    }
-    /// Legacy finalization without a measured end clock (timestamp 0 = unavailable).
-    /// Live acquisition must use `finish_at` with its measured host timestamp.
-    pub fn finish(self) -> io::Result<()> {
-        self.finish_at(0)
-    }
-    /// All externally cloned sinks must be dropped before finishing. The caller
-    /// supplies a measured host-monotonic finalization timestamp, not device time.
-    pub fn finish_at(mut self, timestamp_us: i64) -> io::Result<()> {
-        self.end_timestamp_us.store(timestamp_us, std::sync::atomic::Ordering::Release);
-        self.complete
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.sink.take();
-        self.worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| io::Error::other("raw writer panicked"))?
-    }
-}
+mod recorder;
+pub use recorder::{RawRecorder, RawRecordSink};
 
 #[cfg(test)]
 mod corruption_tests {
@@ -595,6 +493,8 @@ mod corruption_tests {
             host_receipt_us: 4_125,
             transport_timestamp_us: 4_000,
             transport_flags: 0x2040,
+            uvc_pts: None,
+            v4l2_pts: None,
         };
         let payload = timing.encode();
         assert_eq!(&payload[..4], &[1, 1, 1, 0]);
@@ -609,6 +509,40 @@ mod corruption_tests {
         let mut fabricated = payload;
         fabricated[2] |= 2;
         assert!(CaptureTiming::decode(&fabricated).is_err());
+    }
+    #[test]
+    fn uvch_preserves_kernel_and_receipt_without_claiming_direct_transport() {
+        let mut p = vec![3, 2, 1, 0];
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(&234i64.to_le_bytes());
+        p.extend_from_slice(&123i64.to_le_bytes());
+        p.extend_from_slice(&0x2000u32.to_le_bytes());
+        p.extend_from_slice(&u32::MAX.to_le_bytes());
+        let t = CaptureTiming::decode(&p).unwrap();
+        assert_eq!((t.host_receipt_us, t.transport_timestamp_us), (234, 123));
+        assert_eq!(t.uvc_pts, None);
+        assert_eq!(t.v4l2_pts, Some(u32::MAX));
+        assert_eq!(t.encode(), p);
+        p[2] = 0;
+        assert!(CaptureTiming::decode(&p).is_err());
+        p[2] = 1;
+        p.pop();
+        assert!(CaptureTiming::decode(&p).is_err());
+    }
+    #[test]
+    fn bulk_timing_preserves_wrapping_pts_without_exposure_claim() {
+        let mut p = vec![2, 2, 0, 0];
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(&123i64.to_le_bytes().repeat(2));
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(CaptureTiming::decode(&p).unwrap().encode(), p);
+        assert!(CaptureTiming::decode(&p[..28]).is_err());
+        for i in [1, 2, 3, 16, 24] {
+            let mut bad = p.clone();
+            bad[i] ^= 1;
+            assert!(CaptureTiming::decode(&bad).is_err());
+        }
     }
     struct FailOnce {
         bytes: Vec<u8>,
@@ -727,7 +661,25 @@ mod corruption_tests {
 
 #[cfg(test)]
 mod recorder_tests {
+    mod stalls;
     use super::*;
+    #[test]
+    fn buffered_batch_over_budget_is_rejected_whole_and_never_sealed() {
+        let path = std::env::temp_dir().join(format!("raw-budget-{}", std::process::id()));
+        assert!(RawRecorder::create_buffered(&path, 0).is_err());
+        let recorder = RawRecorder::create_buffered(&path, 400).unwrap();
+        let sink = recorder.sink();
+        let mut camera = sample();
+        camera.kind = StreamKind::Ir1;
+        let mut timing = sample();
+        timing.kind = StreamKind::CaptureTiming;
+        assert!(sink.submit_batch(vec![camera, timing]).is_err());
+        assert!(sink.failure().unwrap().contains("bytes"));
+        assert_eq!(sink.queue_stats(), (0, 0, 400, 0.0));
+        assert!(recorder.finish().is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn producer_cannot_forge_a_successful_async_end_marker() {
         let output = SharedOutput(Default::default());
@@ -865,24 +817,37 @@ mod recorder_tests {
     }
     #[test]
     fn overflowing_queue_remains_an_error_even_after_it_is_drained() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let sink = RawRecordSink {
-            tx,
-            error: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        };
-        let record = RawRecord {
-            kind: StreamKind::Imu,
-            width: 0,
-            height: 0,
-            fourcc: 0,
-            sequence: 1,
-            timestamp_us: 2,
-            payload: vec![3],
-        };
-        sink.submit(record.clone()).unwrap();
-        assert!(sink.submit(record.clone()).is_err());
-        rx.recv().unwrap();
-        assert!(sink.submit(record).is_err());
+        let output = SharedOutput(Default::default());
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let recorder = RawRecorder::with_writer(
+            GatedOutput {
+                output: output.clone(),
+                entered,
+                release,
+                gated: false,
+                fail: false,
+            },
+            2,
+        )
+        .unwrap();
+        let sink = recorder.sink();
+        sink.submit(sample()).unwrap();
+        waiting.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        sink.submit(sample()).unwrap();
+        // One slot left: a two-record batch must not consume it partially.
+        assert!(sink.submit_batch(vec![sample(), sample()]).is_err());
+        assert_eq!(sink.queue_records(), (1, 1, 2));
+        let cause = sink.failure().unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(recorder.finish().unwrap_err().to_string(), cause);
+        assert_eq!(sink.queue_stats().0, 0);
+        assert_eq!(sink.submit(sample()).unwrap_err().to_string(), cause);
+        let data = output.0.lock().unwrap();
+        let mut reader = RawReader::open(data.as_slice()).unwrap();
+        assert_eq!(reader.next_record().unwrap(), Some(sample()));
+        assert_eq!(reader.next_record().unwrap(), Some(sample()));
+        assert_eq!(reader.next_record().unwrap(), None);
     }
 }
 

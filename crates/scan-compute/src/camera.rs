@@ -10,18 +10,22 @@ pub struct OrbitCamera {
     pub orientation: [f32; 4],
     pub distance: f32,
     pub fov_y_rad: f32,
+    /// Parallel rays matching the perspective scale on the pivot plane.
+    pub orthographic: bool,
     pub near: f32,
     pub far: f32,
 }
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        let q_yaw = quat_from_axis_angle([0.0, 1.0, 0.0], 0.65);
-        let q_pitch = quat_from_axis_angle([1.0, 0.0, 0.0], -0.42);
+        // Front is viewed from -Y. Elevate above XY, then orbit around world +Z.
+        let q_yaw = quat_from_axis_angle([0.0, 0.0, 1.0], 0.65);
+        let q_pitch = quat_from_axis_angle([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2 - 0.42);
         Self {
-            target: [0.0, 20.0, 0.0],
+            target: [0.0, 0.0, 20.0],
             orientation: quat_normalize(quat_mul(q_yaw, q_pitch)),
             distance: 260.0,
+            orthographic: false,
             fov_y_rad: 45.0_f32.to_radians(),
             near: 1.0,
             far: 10_000.0,
@@ -74,10 +78,12 @@ impl OrbitCamera {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { orthographic: self.orthographic, ..Self::default() };
     }
 
     /// Smoothly position the camera so it looks from `eye` toward `target` with preferred `up`.
+    /// CAD snaps (`blend = 1`): pass +Z for sides and +Y for top/bottom. A parallel
+    /// +Z hint at either pole also snaps to +Y rather than retaining arbitrary roll.
     /// Uses smooth parallel transport near zenith/nadir and shortest-arc SLERP so orbiting
     /// around or over an object never flips 180° or spins 270° the wrong way.
     pub fn set_look_at(&mut self, eye: [f32; 3], target: [f32; 3], up: [f32; 3], blend: f32) {
@@ -112,7 +118,9 @@ impl OrbitCamera {
             normalize(proj(fallback))
         };
 
-        let true_up = if pref_len > 0.35 {
+        let true_up = if blend >= 1.0 && pref_len < 1e-4 && back[2].abs() > 0.99999 {
+            [0.0, 1.0, 0.0]
+        } else if pref_len > 0.35 {
             [
                 pref_proj[0] / pref_len,
                 pref_proj[1] / pref_len,
@@ -176,7 +184,23 @@ impl OrbitCamera {
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> [[f32; 4]; 4] {
+        if self.orthographic {
+            let s = 1. / (self.distance * (self.fov_y_rad * 0.5).tan());
+            let nf = 1. / (self.near - self.far);
+            return [
+                [s / aspect.max(0.05), 0., 0., 0.],
+                [0., s, 0., 0.],
+                [0., 0., nf, 0.],
+                [0., 0., self.near * nf, 1.],
+            ];
+        }
         perspective_rh_zo(self.fov_y_rad, aspect.max(0.05), self.near, self.far)
+    }
+
+    /// Tie-break picking candidates by distance along the viewing ray.
+    pub fn pick_depth_squared(&self, p: [f32; 3]) -> f32 {
+        let delta = sub(self.eye(), p);
+        if self.orthographic { dot(delta, self.back()).powi(2) } else { dot(delta, delta) }
     }
 
     pub fn view_proj(&self, aspect: f32) -> [[f32; 4]; 4] {
@@ -373,6 +397,67 @@ pub fn mat4_mul_vec4(m: [[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orthographic_scale_matches_pivot_and_ignores_depth() {
+        let mut c = OrbitCamera { orientation: [1.,0.,0.,0.], target: [0.;3], distance: 100., ..Default::default() };
+        let uv = |c: &OrbitCamera, z| c.project_point_uv([10., 8., z], 1.6).unwrap();
+        let mid = uv(&c, 0.);
+        assert!(uv(&c, 50.)[0] > mid[0]);
+        c.orthographic = true;
+        for z in [-100., 0., 50.] {
+            let p = uv(&c, z);
+            assert!((p[0]-mid[0]).abs()<1e-6 && (p[1]-mid[1]).abs()<1e-6);
+        }
+        assert!(c.project_point_uv([0.,0.,101.],1.).is_none());
+        c.reset();
+        assert!(c.orthographic);
+    }
+
+    #[test]
+    fn default_and_reset_frame_xy_ground_from_above_front_right() {
+        let mut cam = OrbitCamera::default();
+        for _ in 0..2 {
+            assert_eq!(cam.target, [0.0, 0.0, 20.0]);
+            let [x, y, z] = cam.back();
+            assert!(x > 0.0 && y < 0.0 && z > 0.0);
+            assert!(cam.right()[2].abs() < 1e-5 && cam.up()[2] > 0.0);
+            let orientation = cam.orientation;
+            cam.fit_bounds([[-20., -10., 0.], [40., 50., 80.]]);
+            assert_eq!(cam.target, [10., 20., 40.]);
+            assert_eq!(cam.orientation, orientation);
+            cam.orbit(120., 60.);
+            cam.reset();
+        }
+    }
+
+    #[test]
+    fn cad_snaps_project_right_and_up_without_reflection() {
+        let mut cam = OrbitCamera::default();
+        let x = [1., 0., 0.];
+        let y = [0., 1., 0.];
+        let z = [0., 0., 1.];
+        let neg = |v: [f32; 3]| v.map(|c| -c);
+        for (back, right, up) in [
+            (neg(y), x, z),
+            (x, y, z),
+            (y, neg(x), z),
+            (neg(x), neg(y), z),
+            (z, x, y),
+            (neg(z), neg(x), y),
+        ] {
+            for hint in [up, z] {
+                cam.orbit(75., -50.);
+                cam.set_look_at(back.map(|c| c * 100.), [0.; 3], hint, 1.);
+                assert!(dot(cam.back(), back) > 0.99999);
+                assert!(dot(cross(cam.right(), cam.up()), back) > 0.99999);
+                let [rx, ry] = cam.project_point_uv(right, 1.).unwrap();
+                let [ux, uy] = cam.project_point_uv(up, 1.).unwrap();
+                assert!(rx > 0.5 && (ry - 0.5).abs() < 1e-5, "{back:?} {hint:?}");
+                assert!(uy < 0.5 && (ux - 0.5).abs() < 1e-5);
+            }
+        }
+    }
 
     #[test]
     fn orbit_camera_projects_target_to_center() {
